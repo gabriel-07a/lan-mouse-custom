@@ -136,6 +136,17 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
 - Os dois PCs precisam desta versão; com versões antigas nada muda. Detalhes em
   [DOC.md](DOC.md#keyboard-locks-caps-lock--num-lock).
 
+### Depois de suspender o notebook
+
+- Suspender (ou bloquear a tela) invalida a sessão que o GNOME dá ao Lan Mouse
+  para mover o mouse. Antes, o outro PC continuava "conectado" mas nada
+  chegava, até clicar em Reativar. Agora a sessão volta sozinha: em 2 s, e
+  depois em 5, 10, 30 e 60 s se o GNOME ainda não estiver pronto (sem abrir a
+  janela de permissão, que fica lembrada). Uma sessão negada por você continua
+  esperando o Reativar.
+- Clicar em **Conectar** também religa a captura ou a emulação que tiver
+  parado, então reconectar sempre resolve.
+
 ### Atualizações pelo próprio app
 
 - Em **Configurações → Atualizações**, o app procura versão nova no GitHub ao

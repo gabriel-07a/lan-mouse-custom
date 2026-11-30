@@ -197,6 +197,8 @@ pub struct Service {
     peer_layouts: HashMap<ClientHandle, crate::edge_map::LayoutParts>,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
+    /// the emulation backend ran (or tried to) and stopped
+    emulation_stopped: bool,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// Capabilities advertised by incoming peers (from Hello), used to gate
@@ -394,6 +396,7 @@ impl Service {
                 CursorHide::new()
             },
             emulation_status: Default::default(),
+            emulation_stopped: false,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             incoming_peer_caps,
@@ -686,6 +689,22 @@ impl Service {
                 self.auto_activated_clients.remove(&handle);
                 self.set_client_active(handle, active);
                 self.save_config();
+                // Connecting again must fix a stuck PC, not only redial: a
+                // backend that stopped (a portal session lost across a
+                // suspend) is started again as well.
+                if active {
+                    // Only a backend that ran and stopped: one that never
+                    // started waits for the first input, so a click here
+                    // does not open the portal dialog before it is needed.
+                    if self.emulation_stopped {
+                        log::info!("connect requested: restarting input emulation");
+                        self.emulation.reenable();
+                    }
+                    if self.capture_status == Status::Disabled {
+                        log::info!("connect requested: restarting input capture");
+                        self.capture.reenable();
+                    }
+                }
             }
             FrontendRequest::AuthorizeKey(desc, fp) => {
                 self.add_authorized_key(desc, fp);
@@ -1192,6 +1211,7 @@ impl Service {
             },
             EmulationEvent::EmulationDisabled => {
                 self.emulation_status = Status::Disabled;
+                self.emulation_stopped = true;
                 self.notify_frontend(FrontendEvent::AbsoluteSensitivity(
                     self.config.absolute_pointer_sensitivity(),
                 ));
@@ -1199,6 +1219,7 @@ impl Service {
             }
             EmulationEvent::EmulationEnabled => {
                 self.emulation_status = Status::Enabled;
+                self.emulation_stopped = false;
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
             }
             EmulationEvent::ReleaseNotify => {

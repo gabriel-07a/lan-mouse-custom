@@ -1356,6 +1356,40 @@ fn coalesce_queued_motion(
     Event::Pointer(PointerEvent::Motion { time, dx, dy })
 }
 
+/// Automatic restarts of an emulation backend that stopped on its own.
+///
+/// A session that dies (suspend/resume, screen lock) is started again after
+/// a growing delay; a run of quick failures gives up and waits for the user,
+/// so a broken portal can never loop. A session that ran for a while resets
+/// the count.
+#[derive(Debug, Default)]
+struct Recovery {
+    attempts: usize,
+}
+
+impl Recovery {
+    const DELAYS: [Duration; 5] = [
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ];
+    /// A session that lasted this long was healthy: its failure starts over.
+    const HEALTHY: Duration = Duration::from_secs(60);
+
+    /// The delay before the next attempt after a session that ran for
+    /// `ran`, or `None` when the automatic attempts ran out.
+    fn after_failure(&mut self, ran: Duration) -> Option<Duration> {
+        if ran >= Self::HEALTHY {
+            self.attempts = 0;
+        }
+        let delay = Self::DELAYS.get(self.attempts).copied()?;
+        self.attempts += 1;
+        Some(delay)
+    }
+}
+
 impl EmulationTask {
     async fn run(mut self) {
         // Creating the emulation backend can present a portal permission dialog
@@ -1399,44 +1433,82 @@ impl EmulationTask {
             }
         }
 
+        let mut recovery = Recovery::default();
         loop {
-            if let Err(e) = self.do_emulation(warmup.take()).await {
-                if e.cancelled_by_user() {
-                    log::warn!(
-                        "input emulation permission was denied; automatic retries are disabled - enable emulation again to retry"
-                    );
-                } else {
-                    log::warn!(
-                        "input emulation could not start ({e}); automatic retries are disabled - enable emulation again to retry"
-                    );
-                }
-                // Tell the frontend/peers the truth: input cannot be injected
-                // until the user enables emulation again (a denied portal
-                // permission must not keep advertising an active backend).
-                self.event_tx
-                    .send(EmulationEvent::EmulationDisabled)
-                    .ok()
-                    .unwrap_or_default();
-                if e.cancelled_by_user() {
-                    // A denied request invalidates the token anyway. Remove it
-                    // so the next app start never opens an unsolicited dialog.
-                    input_emulation::clear_remote_desktop_consent();
-                }
-            }
+            let started = Instant::now();
+            let result = self.do_emulation(warmup.take()).await;
             if self.exit_requested.get() {
                 break;
             }
-            // wait for an explicit enable request (automatic wake-ups are
-            // deliberately dropped while blocked)
+            let retry_in = match result {
+                Ok(()) => None,
+                Err(e) if e.cancelled_by_user() => {
+                    log::warn!(
+                        "input emulation permission was denied; automatic retries are disabled - enable emulation again to retry"
+                    );
+                    // A denied request invalidates the token anyway. Remove it
+                    // so the next app start never opens an unsolicited dialog.
+                    input_emulation::clear_remote_desktop_consent();
+                    None
+                }
+                Err(e) => match recovery.after_failure(started.elapsed()) {
+                    // The session died or could not start for another reason:
+                    // a suspend/resume or a screen lock invalidates the GNOME
+                    // RemoteDesktop session. A new one restores the saved
+                    // consent without a dialog, so start it again by itself.
+                    Some(delay) => {
+                        log::warn!(
+                            "input emulation stopped ({e}); restarting it in {} s (attempt {})",
+                            delay.as_secs(),
+                            recovery.attempts
+                        );
+                        Some(delay)
+                    }
+                    None => {
+                        log::warn!(
+                            "input emulation could not start ({e}) after {} automatic attempts; enable emulation again to retry",
+                            recovery.attempts
+                        );
+                        None
+                    }
+                },
+            };
+            // Tell the frontend/peers the truth: input cannot be injected
+            // until a new session is up (a denied portal permission must not
+            // keep advertising an active backend).
+            self.event_tx
+                .send(EmulationEvent::EmulationDisabled)
+                .ok()
+                .unwrap_or_default();
+            // Wait for the retry delay (any input or warm-up from a peer
+            // retries at once) or, with no automatic retry, for an explicit
+            // enable request.
+            let deadline = retry_in.map(|delay| tokio::time::Instant::now() + delay);
             loop {
-                match next_proxy_request(&mut self.request_rx, &mut self.peeked_request)
-                    .await
-                    .expect("channel closed")
-                {
-                    ProxyRequest::Reenable => break,
+                let request = match deadline {
+                    Some(deadline) => tokio::select! {
+                        request = next_proxy_request(&mut self.request_rx, &mut self.peeked_request) => request,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                    },
+                    None => {
+                        next_proxy_request(&mut self.request_rx, &mut self.peeked_request).await
+                    }
+                };
+                match request.expect("channel closed") {
+                    ProxyRequest::Reenable => {
+                        self.allow_portal = true;
+                        recovery = Recovery::default();
+                        break;
+                    }
                     ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::WarmUp => { /* never retry a portal dialog automatically */ }
+                    ProxyRequest::Input(event, addr) if deadline.is_some() => {
+                        warmup = Some((event, addr));
+                        break;
+                    }
+                    ProxyRequest::WarmUp if deadline.is_some() => break,
+                    // never open a portal dialog again on its own after the
+                    // automatic attempts ran out
+                    ProxyRequest::Input(..) | ProxyRequest::WarmUp => {}
                     ProxyRequest::RemoteEnter { edge, along } => {
                         self.pending_remote = Some((edge, along));
                     }
@@ -1444,8 +1516,11 @@ impl EmulationTask {
                     ProxyRequest::SetAbsoluteSensitivity(gain) => {
                         self.absolute_sensitivity = gain;
                     }
-                    ProxyRequest::Remove(..) | ProxyRequest::Open(..) => {
-                        /* emulation inactive => ignore */
+                    ProxyRequest::Remove(addr) => {
+                        self.closed.insert(addr);
+                    }
+                    ProxyRequest::Open(addr) => {
+                        self.closed.remove(&addr);
                     }
                 }
             }
@@ -1873,6 +1948,105 @@ mod edge_return_guard_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_backs_off_gives_up_and_starts_over_after_a_healthy_session() {
+        let mut recovery = Recovery::default();
+        let quick = Duration::from_secs(1);
+        let delays: Vec<_> = (0..5).map(|_| recovery.after_failure(quick)).collect();
+        assert_eq!(
+            delays,
+            Recovery::DELAYS
+                .iter()
+                .copied()
+                .map(Some)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            recovery.after_failure(quick),
+            None,
+            "a broken portal must not loop"
+        );
+        // A session that worked for a while (a whole lunch break) starts over.
+        assert_eq!(
+            recovery.after_failure(Duration::from_secs(3600)),
+            Some(Recovery::DELAYS[0])
+        );
+    }
+
+    /// A backend whose session ends on the first event, like a GNOME
+    /// RemoteDesktop session invalidated by a suspend.
+    struct DiesOnFirstEvent {
+        dies: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl input_emulation::Emulation for DiesOnFirstEvent {
+        async fn consume(
+            &mut self,
+            _event: Event,
+            _handle: EmulationHandle,
+        ) -> Result<(), input_emulation::EmulationError> {
+            if self.dies {
+                Err(input_emulation::EmulationError::EndOfStream)
+            } else {
+                Ok(())
+            }
+        }
+        async fn create(&mut self, _handle: EmulationHandle) {}
+        async fn destroy(&mut self, _handle: EmulationHandle) {}
+        async fn terminate(&mut self) {}
+    }
+
+    async fn next_event(proxy: &mut EmulationProxy) -> EmulationEvent {
+        tokio::time::timeout(Duration::from_secs(10), proxy.event())
+            .await
+            .expect("an emulation event")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_session_lost_across_a_suspend_starts_again_by_itself() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let created = Rc::new(Cell::new(0usize));
+                let factory: EmulationFactory = {
+                    let created = created.clone();
+                    Rc::new(move || {
+                        created.set(created.get() + 1);
+                        InputEmulation::from_backend(Box::new(DiesOnFirstEvent {
+                            dies: created.get() == 1,
+                        }))
+                    })
+                };
+                let mut proxy =
+                    EmulationProxy::with_factory(None, Some(factory), Rc::new(Cell::new(None)));
+                proxy.warm_up();
+                assert!(matches!(
+                    next_event(&mut proxy).await,
+                    EmulationEvent::EmulationEnabled
+                ));
+                let peer: SocketAddr = "127.0.0.1:4242".parse().expect("addr");
+                proxy.consume(
+                    Event::Pointer(PointerEvent::Motion {
+                        time: 0,
+                        dx: 1.0,
+                        dy: 0.0,
+                    }),
+                    peer,
+                );
+                // The session dies, is reported as such, and comes back.
+                loop {
+                    match next_event(&mut proxy).await {
+                        EmulationEvent::EmulationDisabled => continue,
+                        EmulationEvent::EmulationEnabled => break,
+                        _ => panic!("unexpected emulation event"),
+                    }
+                }
+                assert_eq!(created.get(), 2, "a second session was started");
+                proxy.terminate().await;
+            })
+            .await;
+    }
 
     #[test]
     fn session_addrs_match_by_full_fingerprint_identity() {
