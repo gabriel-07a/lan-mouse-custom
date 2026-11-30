@@ -1041,7 +1041,9 @@ unsafe fn handle_mouse_delta(dx: i32, dy: i32, speed: f64, absolute: bool) {
             let _ = try_send_event(
                 pos,
                 CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
-                    time: 0,
+                    // when the hook got it, for the service's diagnostics
+                    // (cleared before the motion leaves this PC)
+                    time: crate::capture_clock_us(),
                     dx: dx as f64 / scale,
                     dy: dy as f64 / scale,
                 })),
@@ -1146,7 +1148,11 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
             {
                 let _ = try_send_event(
                     pos,
-                    CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time: 0, dx, dy })),
+                    CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+                        time: crate::capture_clock_us(),
+                        dx,
+                        dy,
+                    })),
                 );
             }
         }
@@ -1230,6 +1236,18 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_INPUT => {
+            if ACTIVE_CLIENT.get().is_some() {
+                // how long the input waited in this thread's queue (the
+                // message time is when Windows posted it; tick resolution)
+                let waited = unsafe {
+                    windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(
+                        windows::Win32::UI::WindowsAndMessaging::GetMessageTime() as u32,
+                    )
+                };
+                if waited < 60_000 {
+                    crate::note_input_queue_delay_ms(waited);
+                }
+            }
             unsafe { process_raw_input(lparam) };
             // The system must be allowed to perform its raw-input cleanup.
             unsafe { DefWindowProcW(hwnd, uint, wparam, lparam) }

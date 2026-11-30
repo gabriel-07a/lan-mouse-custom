@@ -1619,6 +1619,12 @@ impl EmulationTask {
             }
             self.trace_last_input = Some(now);
         }
+        let (dist, src) = match event {
+            Event::Pointer(PointerEvent::Motion { time, dx, dy }) => {
+                (dx.hypot(dy), (time != 0).then_some(time))
+            }
+            _ => (0.0, None),
+        };
         let handle = self.handle_for(emulation, addr).await;
         let inject_started = Instant::now();
         let result = emulation
@@ -1630,7 +1636,7 @@ impl EmulationTask {
             if window.stats.expired(now) {
                 self.flush_handoff_window();
             } else {
-                window.stats.event(now, Some(inject_us as u64));
+                window.stats.motion(now, Some(inject_us as u64), dist, src);
             }
         }
         if handoff_trace::enabled()

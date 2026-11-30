@@ -48,6 +48,21 @@ def gaps(stats):
     return ", ".join(f"{w['gap']}ms@{w['at']}" for w in worst[:4]) or "-"
 
 
+def gap_cause(worst):
+    """Why one gap of the controller's capture happened, from its details."""
+    gap, src, burst = worst.get("gap", 0), worst.get("src"), worst.get("burst", 0)
+    before, jump = worst.get("before"), worst.get("jump", 0)
+    if src is not None and src < gap * 0.5:
+        return f"the input existed but waited {gap - src} ms (busy capture/service thread)"
+    if burst >= 3:
+        return "held back and released in a burst (busy thread)"
+    if before is not None and before >= 0.5 and jump >= 10:
+        return "cut in the middle of a fast move, then a jump (mouse radio dropout)"
+    if before is not None and before < 0.3:
+        return "the hand slowed down before it (a pause)"
+    return "nothing came from the mouse (pause or radio dropout)"
+
+
 def verdict(receiver, controller):
     if not receiver.get("slow"):
         return "ok"
@@ -55,11 +70,33 @@ def verdict(receiver, controller):
         return "stall (no controller log to tell why)"
     capture, send = controller.get("capture", {}), controller.get("send", {})
     worst = receiver.get("gap_max_us", 0)
+    hook = controller.get("hook_to_service_us") or {}
+    if hook.get("max", 0) >= worst * 0.5:
+        return f"sender stall: motion waited up to {hook['max'] / 1000:.0f} ms between the OS hook and the service"
+    if controller.get("os_queue_max_ms", 0) * 1000 >= worst * 0.5:
+        return f"sender stall: input waited {controller['os_queue_max_ms']} ms in the OS queue (capture thread busy)"
     if capture.get("gap_max_us", 0) >= worst * 0.8:
-        return "hand paused (the OS delivered no motion either)"
+        top = (capture.get("worst_gaps_ms") or [{}])[0]
+        return "at the source: " + gap_cause(top)
     if send.get("gap_max_us", 0) >= worst * 0.8:
         return "sender stall (captured, sent late)"
     return "network (captured and sent on time, arrived late)"
+
+
+def worst_details(stats):
+    out = []
+    for w in (stats.get("worst_gaps_ms") or [])[:3]:
+        bits = [f"{w['gap']}ms@{w['at']}"]
+        if w.get("src") is not None:
+            bits.append(f"src {w['src']}")
+        if w.get("burst"):
+            bits.append(f"burst {w['burst']}")
+        if w.get("before") is not None:
+            bits.append(f"before {w['before']}px/ms")
+        if "jump" in w:
+            bits.append(f"jump {w['jump']}px")
+        out.append(" ".join(bits))
+    return "; ".join(out) or "-"
 
 
 def main():
@@ -109,7 +146,11 @@ def main():
         if ctrl:
             cap, snd = ctrl.get("capture", {}), ctrl.get("send", {})
             print(f"  captured : {cap.get('events')} OS events, gap max {fmt_ms(cap.get('gap_max_us'))} ms; "
-                  f"worst {gaps(cap)}")
+                  f"worst {worst_details(cap)}")
+            hook = ctrl.get("hook_to_service_us")
+            if hook:
+                print(f"  windows  : hook->service p50 {fmt_ms(hook.get('p50'))} max {fmt_ms(hook.get('max'))} ms; "
+                      f"OS queue max {ctrl.get('os_queue_max_ms')} ms")
             print(f"  sent     : {snd.get('events')} packets, gap max {fmt_ms(snd.get('gap_max_us'))} ms; "
                   f"send max {snd.get('work_max_us')} µs; Enter->Ack {fmt_ms(ctrl.get('enter_ack_us'))} ms")
         print(f"  verdict  : {verdict(rec, ctrl)}")
@@ -134,6 +175,14 @@ def main():
             latest[r["_file"]] = r
         for path, r in latest.items():
             print(f"  {path}: wifi {json.dumps(r.get('wifi'))}; {r.get('tuning')}")
+    stalls = [r for r in recs if r["kind"] == "loop.stall"]
+    if stalls:
+        by_file = {}
+        for r in stalls:
+            by_file.setdefault(r["_file"], []).append(r["late_ms"])
+        print("service event-loop stalls (>= 50 ms):")
+        for path, lates in by_file.items():
+            print(f"  {path}: {len(lates)}, worst {max(lates)} ms")
     events = [r for r in recs if r["kind"] in ("clock.jump", "backend.restart", "link.down")]
     if events:
         print("events:")

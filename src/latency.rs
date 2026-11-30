@@ -41,6 +41,11 @@ const LOOP_LAG_TICK: Duration = Duration::from_millis(10);
 /// motion event, so anything above it is a visible stutter.
 const LOOP_LAG_WARN: Duration = Duration::from_millis(10);
 
+/// A late wake-up this long is written to the connection log.
+const LOOP_STALL_LOG: Duration = Duration::from_millis(50);
+/// ... at most this many per reporting interval.
+const LOOP_STALLS_LOGGED_PER_REPORT: u32 = 30;
+
 /// At most one report per this interval, so a busy period cannot flood the log.
 const LOOP_LAG_REPORT_EVERY: Duration = Duration::from_secs(10);
 
@@ -77,13 +82,25 @@ impl LoopLag {
 pub(crate) async fn watch_loop_lag() {
     let mut lag = LoopLag::default();
     let mut last_report = Instant::now();
+    let mut logged_stalls = 0u32;
     loop {
         let scheduled = Instant::now() + LOOP_LAG_TICK;
         tokio::time::sleep_until(scheduled.into()).await;
         let now = Instant::now();
-        lag.record(now.saturating_duration_since(scheduled));
+        let late = now.saturating_duration_since(scheduled);
+        lag.record(late);
+        // A stall long enough to be felt goes into the connection log with
+        // its time, to line it up with the hand-off that stuttered.
+        if late >= LOOP_STALL_LOG && logged_stalls < LOOP_STALLS_LOGGED_PER_REPORT {
+            logged_stalls += 1;
+            crate::conn_log::record(
+                "loop.stall",
+                serde_json::json!({ "late_ms": late.as_millis() as u64 }),
+            );
+        }
         if now.saturating_duration_since(last_report) >= LOOP_LAG_REPORT_EVERY {
             last_report = now;
+            logged_stalls = 0;
             if let Some((late, worst)) = lag.take() {
                 log::warn!(
                     "event loop stalled {late} time(s) in the last {} s, worst {:.1} ms: \

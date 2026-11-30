@@ -38,6 +38,37 @@ mod dummy;
 
 pub type CaptureHandle = u64;
 
+/// Origin of the timestamps the Windows backend puts on motion events (µs,
+/// wrapping `u32`). It is the same process-wide monotonic clock the service
+/// reads, so the service can tell how long an event waited between the OS
+/// hook and its own handling. Other backends stamp with their own clocks.
+pub fn capture_clock_origin() -> std::time::Instant {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+static INPUT_QUEUE_DELAY_MAX_MS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// The longest a mouse input message waited in the OS queue before the
+/// Windows backend handled it, in ms, since the last call (which resets it).
+/// A long wait means the capture thread was busy while the input existed.
+/// Always 0 on other systems.
+pub fn take_input_queue_delay_ms() -> u32 {
+    INPUT_QUEUE_DELAY_MAX_MS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_input_queue_delay_ms(ms: u32) {
+    INPUT_QUEUE_DELAY_MAX_MS.fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Now on the [`capture_clock_origin`] clock, µs (wrapping).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn capture_clock_us() -> u32 {
+    capture_clock_origin().elapsed().as_micros() as u32
+}
+
 /// One monitor of this desktop, in the coordinates the capture backend uses
 /// for the crossing coordinate (`along`): physical pixels of the virtual
 /// desktop on Windows, logical pixels on Wayland.

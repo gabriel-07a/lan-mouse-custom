@@ -252,6 +252,22 @@ struct ControllerWindow {
     ack_us: Option<u64>,
     capture: crate::handoff_stats::WindowStats,
     send: crate::handoff_stats::WindowStats,
+    /// how long each motion waited between the OS hook and this task, µs
+    /// (Windows only)
+    queue_us: Vec<u64>,
+}
+
+/// Whether `backend` stamps motion with [`input_capture::capture_clock_origin`].
+fn stamps_with_service_clock(backend: input_capture::Backend) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(backend, input_capture::Backend::Windows)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = backend;
+        false
+    }
 }
 
 impl Capture {
@@ -1677,8 +1693,20 @@ impl CaptureTask {
         capture: &mut InputCapture,
         event: (CaptureHandle, CaptureEvent),
     ) -> Result<(), CaptureError> {
-        let (handle, event) = event;
+        let (handle, mut event) = event;
         log::trace!("({handle}): {event:?}");
+        // The Windows backend stamps motion with the time its hook got it
+        // (diagnostics only): keep the stamp for the hand-off log and send
+        // the motion without it, as before.
+        let mut hook_stamp = None;
+        if stamps_with_service_clock(capture.backend()) {
+            if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, .. })) =
+                &mut event
+            {
+                hook_stamp = (*time != 0).then_some(*time);
+                *time = 0;
+            }
+        }
 
         // The capture may have been destroyed between the backend queueing the
         // event and this task consuming it (see get_pos); ignore stale events
@@ -1860,6 +1888,7 @@ impl CaptureTask {
             self.handoff_leading_until = Some(handoff_began + HANDOFF_POSITION_GUARD);
             self.handoff_begin_at = Some(handoff_began);
             self.flush_handoff_window();
+            input_capture::take_input_queue_delay_ms();
             self.handoff_window = Some(ControllerWindow {
                 client: handle,
                 peer: self.conn.peer_addr(handle).map(|addr| addr.to_string()),
@@ -1868,6 +1897,7 @@ impl CaptureTask {
                 ack_us: None,
                 capture: crate::handoff_stats::WindowStats::new(handoff_began),
                 send: crate::handoff_stats::WindowStats::new(handoff_began),
+                queue_us: Vec::new(),
             });
             if handoff_trace::enabled() {
                 self.trace_window_until =
@@ -2053,7 +2083,15 @@ impl CaptureTask {
                     if window.capture.expired(now) {
                         self.flush_handoff_window();
                     } else {
-                        window.capture.event(now, None);
+                        // libei stamps with its own clock (a source time
+                        // only); the Windows hook with this process's
+                        let src = hook_stamp.or((time != 0).then_some(time));
+                        window.capture.motion(now, None, dx.hypot(dy), src);
+                        if let Some(stamp) = hook_stamp {
+                            let waited =
+                                input_capture::capture_clock_origin().elapsed().as_micros() as u32;
+                            window.queue_us.push(u64::from(waited.wrapping_sub(stamp)));
+                        }
                     }
                 }
                 if handoff_trace::enabled()
@@ -2294,6 +2332,13 @@ impl CaptureTask {
         });
         fields["capture"] = window.capture.summary();
         fields["send"] = window.send.summary();
+        if !window.queue_us.is_empty() {
+            fields["os_queue_max_ms"] =
+                serde_json::json!(input_capture::take_input_queue_delay_ms());
+            let mut queue = window.queue_us;
+            let (p50, _, p99, max) = crate::conn_log::percentiles_us(&mut queue);
+            fields["hook_to_service_us"] = serde_json::json!({"p50": p50, "p99": p99, "max": max});
+        }
         crate::conn_log::record("handoff.controller", fields);
     }
 
