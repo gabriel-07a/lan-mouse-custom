@@ -19,7 +19,10 @@ use std::{
     collections::HashSet,
     fmt,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -262,6 +265,12 @@ pub(crate) struct ScreenState {
     edge_contact: Option<EdgeContact>,
     /// a peer drives this screen and has not moved the pointer yet
     awaiting_first_motion: bool,
+    /// the OS input sessions of this PC (shared with the backends, which
+    /// check it without taking the screen lock)
+    sessions: Arc<Sessions>,
+    /// capture / emulation backends the service created (one per attempt)
+    pub(crate) capture_sessions: usize,
+    pub(crate) emulation_sessions: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -300,9 +309,46 @@ impl ScreenState {
             edge_return: None,
             edge_contact: None,
             awaiting_first_motion: false,
+            sessions: Arc::default(),
+            capture_sessions: 0,
+            emulation_sessions: 0,
         }
     }
 
+    /// Close the lid: the input sessions of this PC die, like the portal
+    /// sessions GNOME invalidates on a suspend, and new ones fail until
+    /// [`Self::resume`].
+    pub(crate) fn suspend(&mut self) {
+        self.sessions.suspended.store(true, Ordering::SeqCst);
+        self.sessions.epoch.fetch_add(1, Ordering::SeqCst);
+        self.captured = None;
+        self.end_remote();
+        // wakes the capture stream, which then sees its session is gone
+        self.capture_tx = None;
+    }
+
+    /// Open the lid: new input sessions work again (the old ones stay dead).
+    pub(crate) fn resume(&mut self) {
+        self.sessions.suspended.store(false, Ordering::SeqCst);
+    }
+}
+
+/// OS input sessions of a PC: a backend bound to an older epoch is dead (what
+/// a suspend does to the GNOME portal sessions), and while suspended every
+/// session fails, new ones included.
+#[derive(Debug, Default)]
+struct Sessions {
+    epoch: AtomicU64,
+    suspended: AtomicBool,
+}
+
+impl Sessions {
+    fn alive(&self, epoch: u64) -> bool {
+        !self.suspended.load(Ordering::SeqCst) && self.epoch.load(Ordering::SeqCst) == epoch
+    }
+}
+
+impl ScreenState {
     pub(crate) fn shared(self) -> SharedScreen {
         Arc::new(Mutex::new(self))
     }
@@ -666,6 +712,8 @@ fn to_position(edge: PointerEdge) -> Position {
 pub(crate) struct SimCapture {
     screen: SharedScreen,
     events: UnboundedReceiver<(Position, CaptureEvent)>,
+    sessions: Arc<Sessions>,
+    epoch: u64,
 }
 
 impl SimCapture {
@@ -673,12 +721,20 @@ impl SimCapture {
     /// recreated OS backend takes over the barriers.
     pub(crate) fn new(screen: SharedScreen) -> Self {
         let (tx, events) = unbounded_channel();
-        {
+        let sessions = {
             let mut state = lock(&screen);
             state.capture_tx = Some(tx);
             state.captured = None;
+            state.capture_sessions += 1;
+            state.sessions.clone()
+        };
+        let epoch = sessions.epoch.load(Ordering::SeqCst);
+        Self {
+            screen,
+            events,
+            sessions,
+            epoch,
         }
-        Self { screen, events }
     }
 }
 
@@ -686,6 +742,10 @@ impl Stream for SimCapture {
     type Item = Result<(Position, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if !self.sessions.alive(self.epoch) {
+            // the OS invalidated this capture session
+            return Poll::Ready(Some(Err(CaptureError::EndOfStream)));
+        }
         self.events.poll_recv(cx).map(|event| event.map(Ok))
     }
 }
@@ -754,17 +814,33 @@ impl input_capture::Capture for SimCapture {
 /// Fake emulation backend bound to one virtual screen.
 pub(crate) struct SimEmulation {
     screen: SharedScreen,
+    sessions: Arc<Sessions>,
+    epoch: u64,
 }
 
 impl SimEmulation {
     pub(crate) fn new(screen: SharedScreen) -> Self {
-        Self { screen }
+        let sessions = {
+            let mut state = lock(&screen);
+            state.emulation_sessions += 1;
+            state.sessions.clone()
+        };
+        let epoch = sessions.epoch.load(Ordering::SeqCst);
+        Self {
+            screen,
+            sessions,
+            epoch,
+        }
     }
 }
 
 #[async_trait]
 impl input_emulation::Emulation for SimEmulation {
     async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
+        if !self.sessions.alive(self.epoch) {
+            // the OS invalidated this session (GNOME after a suspend)
+            return Err(EmulationError::EndOfStream);
+        }
         let mut state = lock(&self.screen);
         match event {
             Event::Pointer(PointerEvent::Motion { dx, dy, .. }) => state.injected_motion(dx, dy),

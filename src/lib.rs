@@ -28,6 +28,7 @@ mod net_tests;
 mod net_tuning;
 #[cfg(test)]
 mod qa;
+mod recovery;
 mod reset;
 pub mod service;
 mod service_core;

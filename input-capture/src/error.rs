@@ -78,6 +78,17 @@ pub enum CaptureCreationError {
     MacOS(#[from] MacosCaptureCreationError),
 }
 
+impl InputCaptureError {
+    /// The user denied the capture permission (a portal dialog): it must not
+    /// be asked again on its own.
+    pub fn cancelled_by_user(&self) -> bool {
+        match self {
+            Self::Create(e) => e.cancelled_by_user(),
+            Self::Capture(_) => false,
+        }
+    }
+}
+
 impl CaptureCreationError {
     /// request was intentionally denied by the user
     #[cfg(libei)]

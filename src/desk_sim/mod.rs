@@ -51,6 +51,8 @@ mod random_walk;
 #[cfg(test)]
 mod scenarios;
 #[cfg(test)]
+mod suspend_scenarios;
+#[cfg(test)]
 mod switch_scenarios;
 
 use std::{
@@ -796,9 +798,25 @@ fn position_name(side: Position) -> &'static str {
 
 /// A free loopback UDP port. The listener binds it a moment later; the tiny
 /// race is acceptable for the simulator (the listener has no port-0 API).
+/// A UDP port for a simulated service, free right now.
+///
+/// The port is only bound later by the service, so a port the OS handed out
+/// for `:0` could be taken in between by another test's socket ("Address
+/// already in use"). The ports come from a counter below the ephemeral range
+/// (32768+ on Linux), which `:0` binds never use; each test process starts at
+/// its own offset, and a port that is busy anyway is skipped.
 fn free_udp_port() -> u16 {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|socket| socket.local_addr())
-        .map(|addr| addr.port())
-        .expect("free udp port")
+    use std::sync::atomic::{AtomicU16, Ordering};
+    const FIRST: u16 = 20_000;
+    const SPAN: u16 = 12_000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % u32::from(SPAN)) as u16;
+    for _ in 0..SPAN {
+        let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN;
+        let port = FIRST + offset;
+        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free udp port between {FIRST} and {}", FIRST + SPAN);
 }

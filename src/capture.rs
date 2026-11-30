@@ -1130,17 +1130,59 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
+        let mut recovery = crate::recovery::Recovery::default();
         loop {
-            if let Err(e) = self.do_capture().await {
-                log::warn!("input capture exited: {e}");
+            let started = Instant::now();
+            let result = self.do_capture().await;
+            if self.cancellation_token.is_cancelled() {
+                return;
             }
+            // The backend stopped under the service (a portal session lost
+            // across a suspend, hooks dropped, the display server gone): start
+            // it again by itself, unless the user denied the permission.
+            let retry_in = match result {
+                Err(e) if e.cancelled_by_user() => {
+                    log::warn!(
+                        "input capture permission was denied; enable capture again to retry"
+                    );
+                    None
+                }
+                result => {
+                    let why = match &result {
+                        Err(e) => e.to_string(),
+                        Ok(()) => "the backend closed".to_string(),
+                    };
+                    match recovery.after_failure(started.elapsed()) {
+                        Some(delay) => {
+                            log::warn!(
+                                "input capture stopped ({why}); restarting it in {} s (attempt {})",
+                                delay.as_secs(),
+                                recovery.attempts
+                            );
+                            Some(delay)
+                        }
+                        None => {
+                            log::warn!(
+                                "input capture stopped ({why}) after {} automatic restarts; enable capture again to retry",
+                                recovery.attempts
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            let deadline = retry_in.map(|delay| tokio::time::Instant::now() + delay);
             loop {
                 tokio::select! {
+                    _ = async { tokio::time::sleep_until(deadline.expect("guarded")).await }, if deadline.is_some() => break,
                     r = self.request_rx.recv() => match r.expect("channel closed") {
                         CaptureRequest::Connect(h) => self.conn.ensure_connected(h),
                         CaptureRequest::Disconnect(h) => self.conn.disconnect(h).await,
                         CaptureRequest::DropTransport(h) => self.conn.drop_transport(h).await,
-                        CaptureRequest::Reenable => break,
+                        CaptureRequest::Reenable => {
+                            recovery = crate::recovery::Recovery::default();
+                            break;
+                        }
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
                         CaptureRequest::Release => { /* nothing to do */ }

@@ -1356,40 +1356,6 @@ fn coalesce_queued_motion(
     Event::Pointer(PointerEvent::Motion { time, dx, dy })
 }
 
-/// Automatic restarts of an emulation backend that stopped on its own.
-///
-/// A session that dies (suspend/resume, screen lock) is started again after
-/// a growing delay; a run of quick failures gives up and waits for the user,
-/// so a broken portal can never loop. A session that ran for a while resets
-/// the count.
-#[derive(Debug, Default)]
-struct Recovery {
-    attempts: usize,
-}
-
-impl Recovery {
-    const DELAYS: [Duration; 5] = [
-        Duration::from_secs(2),
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-        Duration::from_secs(30),
-        Duration::from_secs(60),
-    ];
-    /// A session that lasted this long was healthy: its failure starts over.
-    const HEALTHY: Duration = Duration::from_secs(60);
-
-    /// The delay before the next attempt after a session that ran for
-    /// `ran`, or `None` when the automatic attempts ran out.
-    fn after_failure(&mut self, ran: Duration) -> Option<Duration> {
-        if ran >= Self::HEALTHY {
-            self.attempts = 0;
-        }
-        let delay = Self::DELAYS.get(self.attempts).copied()?;
-        self.attempts += 1;
-        Some(delay)
-    }
-}
-
 impl EmulationTask {
     async fn run(mut self) {
         // Creating the emulation backend can present a portal permission dialog
@@ -1433,7 +1399,7 @@ impl EmulationTask {
             }
         }
 
-        let mut recovery = Recovery::default();
+        let mut recovery = crate::recovery::Recovery::default();
         loop {
             let started = Instant::now();
             let result = self.do_emulation(warmup.take()).await;
@@ -1497,7 +1463,7 @@ impl EmulationTask {
                 match request.expect("channel closed") {
                     ProxyRequest::Reenable => {
                         self.allow_portal = true;
-                        recovery = Recovery::default();
+                        recovery = crate::recovery::Recovery::default();
                         break;
                     }
                     ProxyRequest::Terminate => return,
@@ -1948,31 +1914,6 @@ mod edge_return_guard_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recovery_backs_off_gives_up_and_starts_over_after_a_healthy_session() {
-        let mut recovery = Recovery::default();
-        let quick = Duration::from_secs(1);
-        let delays: Vec<_> = (0..5).map(|_| recovery.after_failure(quick)).collect();
-        assert_eq!(
-            delays,
-            Recovery::DELAYS
-                .iter()
-                .copied()
-                .map(Some)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            recovery.after_failure(quick),
-            None,
-            "a broken portal must not loop"
-        );
-        // A session that worked for a while (a whole lunch break) starts over.
-        assert_eq!(
-            recovery.after_failure(Duration::from_secs(3600)),
-            Some(Recovery::DELAYS[0])
-        );
-    }
 
     /// A backend whose session ends on the first event, like a GNOME
     /// RemoteDesktop session invalidated by a suspend.
