@@ -418,7 +418,11 @@ pub fn unpack(bundle: &[u8], root: &Path) -> Result<Vec<PathBuf>, Error> {
             let target = dir.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
             match &entry.data {
                 None => std::fs::create_dir_all(&target).map_err(io)?,
-                Some(data) => std::fs::write(&target, data).map_err(io)?,
+                Some(data) => {
+                    std::fs::write(&target, data).map_err(io)?;
+                    #[cfg(windows)]
+                    mark_from_elsewhere(&target);
+                }
             }
         }
         std::fs::write(&complete, b"").map_err(io)?;
@@ -429,6 +433,27 @@ pub fn unpack(bundle: &[u8], root: &Path) -> Result<Vec<PathBuf>, Error> {
         .map(|entry| dir.join(&entry.path))
         .collect())
 }
+
+/// Tag a received file the way browsers tag downloads: a `Zone.Identifier`
+/// stream naming the Internet zone. Windows then warns before running a
+/// received program and Office opens received documents in Protected View;
+/// the tag follows the file when it is pasted elsewhere on NTFS. Best effort:
+/// a volume without alternate streams (FAT, some network shares) keeps the
+/// file untagged.
+#[cfg(windows)]
+fn mark_from_elsewhere(path: &Path) {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    if let Err(e) = std::fs::write(&stream, ZONE_IDENTIFIER) {
+        log::warn!(
+            "clipboard: cannot mark {} as received from another PC: {e}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(windows)]
+const ZONE_IDENTIFIER: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 
 /// Where received files are extracted: `~/.cache/lan-mouse/received` on
 /// Linux, `%LOCALAPPDATA%\lan-mouse\received` on Windows.
@@ -568,6 +593,24 @@ mod tests {
         let entries = decode(&pack(&[src.join("dir")], 1 << 20).unwrap()).unwrap();
         let names: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(names, vec!["dir", "dir/real.txt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn received_files_are_marked_as_from_the_internet_zone() {
+        let src = temp("motw-src");
+        std::fs::write(src.join("setup.exe"), b"MZ").unwrap();
+        std::fs::create_dir_all(src.join("dir")).unwrap();
+        let bundle = pack(&[src.join("setup.exe"), src.join("dir")], 1 << 20).unwrap();
+        let dest = temp("motw-dest");
+        let paths = unpack(&bundle, &dest).unwrap();
+        let mut stream = paths[0].as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        assert_eq!(std::fs::read(&stream).unwrap(), ZONE_IDENTIFIER);
+        // folders carry no mark (Windows only checks files)
+        let mut dir_stream = paths[1].as_os_str().to_owned();
+        dir_stream.push(":Zone.Identifier");
+        assert!(std::fs::read(&dir_stream).is_err());
     }
 
     #[test]
