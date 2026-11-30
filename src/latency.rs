@@ -49,6 +49,28 @@ const LOOP_STALLS_LOGGED_PER_REPORT: u32 = 30;
 /// At most one report per this interval, so a busy period cannot flood the log.
 const LOOP_LAG_REPORT_EVERY: Duration = Duration::from_secs(10);
 
+/// While a peer is connected, an extra probe goes out this often between the
+/// measured ones. Its answer comes back too, so both PCs' Wi-Fi radios keep
+/// traffic flowing and never sit in a power-save doze when motion starts
+/// (a doze adds up to a beacon interval, ~100 ms, to the first packets).
+/// About 40 small datagrams a second each way, ~3 KB/s.
+pub(crate) const KEEP_AWAKE_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Sequence numbers of the extra probes have this bit set and are never
+/// registered, so their answers do not enter the statistics.
+pub(crate) const KEEP_AWAKE_SEQ: u32 = 1 << 31;
+
+static KEEP_AWAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the keep-awake traffic on or off (setting `keep_wifi_awake`).
+pub(crate) fn set_keep_awake(on: bool) {
+    KEEP_AWAKE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn keep_awake() -> bool {
+    KEEP_AWAKE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A probe round trip this slow is written to the connection log
 /// (`rtt.spike`): above ~10 ms the cursor on the other PC feels behind.
 pub(crate) const RTT_SPIKE: Duration = Duration::from_millis(15);
@@ -219,7 +241,8 @@ impl ProbeTracker {
     pub(crate) fn begin(&mut self, now: Instant) -> u32 {
         self.expire(now);
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
+        // never collides with the unregistered keep-awake probes
+        self.next_seq = self.next_seq.wrapping_add(1) & !KEEP_AWAKE_SEQ;
         self.outstanding.push_back((seq, now));
         seq
     }
@@ -286,6 +309,29 @@ mod tests {
         lag.record(Duration::from_millis(3));
         assert_eq!(lag.take(), Some((2, Duration::from_millis(40))));
         assert_eq!(lag.take(), None);
+    }
+
+    #[test]
+    fn keep_awake_probes_never_enter_the_statistics() {
+        let base = Instant::now();
+        let mut tracker = ProbeTracker::default();
+        let seq = tracker.begin(base);
+        assert_eq!(
+            seq & KEEP_AWAKE_SEQ,
+            0,
+            "measured probes never carry the bit"
+        );
+        // the answer to an extra probe is ignored
+        assert_eq!(tracker.complete(KEEP_AWAKE_SEQ | 7, at(base, 3)), None);
+        assert_eq!(
+            tracker.complete(seq, at(base, 4)),
+            Some(Duration::from_millis(4))
+        );
+        assert_eq!(tracker.rtt().len(), 1);
+        // the counter wraps without reaching the extra probes' range
+        tracker.next_seq = KEEP_AWAKE_SEQ - 1;
+        assert_eq!(tracker.begin(base) & KEEP_AWAKE_SEQ, 0);
+        assert_eq!(tracker.begin(base), 0);
     }
 
     #[test]

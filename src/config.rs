@@ -106,6 +106,9 @@ struct ConfigToml {
     /// Windows: send the motion with the system pointer acceleration
     /// ("Enhance pointer precision") instead of raw counts; off by default
     windows_pointer_acceleration: Option<bool>,
+    /// keep the Wi-Fi radios of both PCs awake with a tiny constant traffic
+    /// while a peer is connected; defaults to true
+    keep_wifi_awake: Option<bool>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     /// known devices with identity and permission policies (config v2)
@@ -1488,6 +1491,20 @@ impl Config {
         self.config_toml
             .get_or_insert_with(Default::default)
             .windows_pointer_acceleration = on.then_some(true);
+    }
+
+    /// Keep the Wi-Fi radios awake while a peer is connected (default on).
+    pub fn keep_wifi_awake(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.keep_wifi_awake)
+            .unwrap_or(true)
+    }
+
+    pub fn set_keep_wifi_awake(&mut self, on: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .keep_wifi_awake = (!on).then_some(false);
     }
 
     pub fn set_drag_across(&mut self, policy: lan_mouse_ipc::DragAcross) {

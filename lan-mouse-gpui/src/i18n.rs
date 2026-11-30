@@ -92,6 +92,10 @@ impl Language {
                 "Remove" => "Remover",
                 "Side" => "Lado",
                 "Screens" => "Telas",
+                "Keep the Wi-Fi awake" => "Manter o Wi-Fi acordado",
+                "While another PC is connected, a tiny constant traffic (about 3 KB/s) keeps both PCs' Wi-Fi radios from dozing, so motion never waits for them to wake up; on Linux the Wi-Fi power save is also turned off. Turn it off to compare, or to save battery." => {
+                    "Enquanto outro PC está conectado, um tráfego mínimo constante (uns 3 KB/s) não deixa o Wi-Fi dos dois PCs cochilar, então o movimento nunca espera o rádio acordar; no Linux a economia de energia do Wi-Fi também é desligada. Desligue para comparar ou para poupar bateria."
+                }
                 "Collect logs from both PCs" => "Coletar logs dos dois PCs",
                 "Collecting logs…" => "Coletando logs…",
                 "Open reports folder" => "Abrir pasta dos relatórios",

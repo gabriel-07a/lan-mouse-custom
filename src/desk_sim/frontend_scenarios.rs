@@ -463,3 +463,33 @@ async fn collecting_logs_fetches_the_other_pcs_report() {
         })
         .await;
 }
+
+/// The "keep the Wi-Fi awake" switch is on by default, stored and announced.
+#[tokio::test(flavor = "current_thread")]
+async fn the_keep_wifi_awake_setting_round_trips() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            let desk = a_and_b().await;
+            let (mut events, mut requests) = frontend(&desk, "A").await;
+            send(&mut requests, FrontendRequest::Sync).await;
+            let initial =
+                expect_event(&mut events, "the keep-awake setting", |event| match event {
+                    FrontendEvent::KeepWifiAwake(on) => Some(*on),
+                    _ => None,
+                })
+                .await;
+            assert!(initial, "on by default");
+            for on in [false, true] {
+                send(&mut requests, FrontendRequest::SetKeepWifiAwake(on)).await;
+                let now = expect_event(&mut events, "keep-awake changed", |event| match event {
+                    FrontendEvent::KeepWifiAwake(now) if *now == on => Some(*now),
+                    _ => None,
+                })
+                .await;
+                assert_eq!(now, on);
+                assert_eq!(crate::latency::keep_awake(), on);
+            }
+        })
+        .await;
+}

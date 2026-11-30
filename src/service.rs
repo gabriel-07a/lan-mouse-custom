@@ -334,6 +334,7 @@ impl Service {
         emulation.set_absolute_sensitivity(config.absolute_pointer_sensitivity());
         capture.set_drag_across(config.drag_across());
         input_capture::set_windows_os_acceleration(config.windows_pointer_acceleration());
+        crate::latency::set_keep_awake(config.keep_wifi_awake());
         let clipboard_enabled_initial = config.clipboard_enabled();
         let clipboard_enabled = Rc::new(Cell::new(clipboard_enabled_initial));
         let clipboard_limits = Rc::new(Cell::new(config.clipboard_limits()));
@@ -571,12 +572,16 @@ impl Service {
                         self.enforce_peer_compatibility(handle);
                         self.broadcast_client(handle);
                         self.note_link_changes();
-                        // Radio tuning only while a peer link is up.
-                        crate::net_tuning::set_link_active(
-                            self.client_manager.clients().iter().any(|(_, state)| {
-                                state.active_addr.is_some() || state.incoming_addr.is_some()
-                            }),
-                        );
+                        // Radio tuning only while a peer link is up, and
+                        // never from an isolated service (tests): it changes
+                        // the machine's network settings.
+                        if !self.isolated {
+                            crate::net_tuning::set_link_active(
+                                self.client_manager.clients().iter().any(|(_, state)| {
+                                    state.active_addr.is_some() || state.incoming_addr.is_some()
+                                }),
+                            );
+                        }
                         if crate::net_tuning::take_changed() {
                             let diagnostics = self.diagnostics();
                             log::info!(
@@ -691,7 +696,9 @@ impl Service {
             // defensively for a capture that is still marked active.
             self.capture.release();
         }
-        crate::net_tuning::set_link_active(false);
+        if !self.isolated {
+            crate::net_tuning::set_link_active(false);
+        }
         loop_lag.abort();
         log::debug!("terminating capture ...");
         self.capture.terminate().await;
@@ -888,6 +895,14 @@ impl Service {
                 input_capture::set_windows_os_acceleration(on);
                 self.save_config();
                 self.notify_frontend(FrontendEvent::WindowsPointerAcceleration(on));
+            }
+            FrontendRequest::SetKeepWifiAwake(on) => {
+                self.config.set_keep_wifi_awake(on);
+                crate::latency::set_keep_awake(on);
+                log::info!("keep Wi-Fi awake: {on}");
+                crate::conn_log::record("setting", serde_json::json!({ "keep_wifi_awake": on }));
+                self.save_config();
+                self.notify_frontend(FrontendEvent::KeepWifiAwake(on));
             }
             FrontendRequest::CollectLogs => self.collect_logs(),
             FrontendRequest::CreateDiagnosticReport => match self.diagnostic_report() {
@@ -1722,6 +1737,7 @@ impl Service {
         self.notify_frontend(FrontendEvent::PairingActive(pairing_active));
         self.notify_frontend(FrontendEvent::DragAcross(self.config.drag_across()));
         self.notify_frontend(FrontendEvent::LocalDisplays(self.local_displays.clone()));
+        self.notify_frontend(FrontendEvent::KeepWifiAwake(self.config.keep_wifi_awake()));
         self.notify_frontend(FrontendEvent::WindowsPointerAcceleration(
             self.config.windows_pointer_acceleration(),
         ));
@@ -1863,6 +1879,7 @@ impl Service {
             serde_json::json!({
                 "wifi": crate::net_tuning::wifi_snapshot(),
                 "tuning": crate::net_tuning::summary(),
+                "keep_wifi_awake": crate::latency::keep_awake(),
                 "capture": format!("{:?}", self.capture_status),
                 "emulation": format!("{:?}", self.emulation_status),
             }),

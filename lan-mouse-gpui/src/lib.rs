@@ -863,6 +863,8 @@ struct Dashboard {
     drag_across: lan_mouse_ipc::DragAcross,
     /// Windows: motion sent to peers follows the system acceleration
     windows_pointer_acceleration: bool,
+    /// keep the Wi-Fi radios awake while a peer is connected (service setting)
+    keep_wifi_awake: bool,
     clipboard_status: ClipboardStatus,
     pairing_active: bool,
     pairing_review: Vec<DeviceView>,
@@ -1103,6 +1105,7 @@ impl Dashboard {
             absolute_sensitivity: 100,
             drag_across: Default::default(),
             windows_pointer_acceleration: false,
+            keep_wifi_awake: true,
             clipboard_status: ClipboardStatus::default(),
             pairing_active: false,
             pairing_review: Vec::new(),
@@ -1252,6 +1255,54 @@ impl Dashboard {
             )))
     }
 
+    fn render_keep_wifi_awake(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let choice = |on: bool| {
+            if self.keep_wifi_awake == on {
+                (ACCENT, 0x081018)
+            } else {
+                (0x1d2430, TEXT)
+            }
+        };
+        let (on_bg, on_fg) = choice(true);
+        let (off_bg, off_fg) = choice(false);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT))
+                            .child(self.tr("Keep the Wi-Fi awake")),
+                    )
+                    .child(self.action_button(
+                        "keep-wifi-awake-on",
+                        self.tr("On"),
+                        on_bg,
+                        on_fg,
+                        cx,
+                        |this, _, _, _| this.send(FrontendRequest::SetKeepWifiAwake(true)),
+                    ))
+                    .child(self.action_button(
+                        "keep-wifi-awake-off",
+                        self.tr("Off"),
+                        off_bg,
+                        off_fg,
+                        cx,
+                        |this, _, _, _| this.send(FrontendRequest::SetKeepWifiAwake(false)),
+                    )),
+            )
+            .child(div().w_full().text_xs().text_color(rgb(MUTED)).child(self.tr(
+                "While another PC is connected, a tiny constant traffic (about 3 KB/s) keeps both PCs' Wi-Fi radios from dozing, so motion never waits for them to wake up; on Linux the Wi-Fi power save is also turned off. Turn it off to compare, or to save battery.",
+            )))
+    }
+
     fn tr(&self, english: &'static str) -> &'static str {
         self.language.tr(english)
     }
@@ -1375,6 +1426,7 @@ impl Dashboard {
             }
             FrontendEvent::DragAcross(policy) => self.drag_across = policy,
             FrontendEvent::LocalDisplays(displays) => self.local_displays = displays,
+            FrontendEvent::KeepWifiAwake(on) => self.keep_wifi_awake = on,
             FrontendEvent::WindowsPointerAcceleration(on) => {
                 self.windows_pointer_acceleration = on;
             }
@@ -3973,6 +4025,7 @@ impl Dashboard {
             .when(cfg!(windows) || demo::enabled(), |this| {
                 this.child(self.render_windows_acceleration(cx))
             })
+            .child(self.render_keep_wifi_awake(cx))
             .child(
                 div()
                     .flex()

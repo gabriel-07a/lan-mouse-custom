@@ -660,17 +660,26 @@ impl ConnectionSender {
     }
 }
 
-/// Mark a UDP socket for low latency.
+/// DSCP CS6 (48) in the TOS byte.
 ///
-/// `IP_TOS`/`IPV6_TCLASS` with DSCP EF (46) puts the packets in the WMM
-/// voice queue on Wi-Fi and in the priority queue on routers that honour
-/// DiffServ, which cuts bufferbloat jitter when the network is busy.
+/// Wi-Fi picks one of four WMM queues from the DSCP: the voice queue waits
+/// the least for the air and does not aggregate frames, which is what keeps
+/// the round trip low on a busy channel. EF (46), used before, lands in the
+/// voice queue only with the RFC 8325 mapping; routers and drivers still on
+/// the legacy `DSCP >> 3` rule put it in the video queue. CS6 is user
+/// priority 6 (voice) under both, and the Windows QoS voice flow marks its
+/// traffic CS7 for the same queue.
+pub(crate) const LOW_LATENCY_TOS: u8 = 48 << 2;
+
+/// Mark a UDP socket for low latency: [`LOW_LATENCY_TOS`] puts its packets in
+/// the WMM voice queue on Wi-Fi and in the priority queue on routers that
+/// honour DiffServ, which cuts jitter when the network is busy.
 pub(crate) fn configure_low_latency_udp(socket: &UdpSocket) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         let fd = socket.as_raw_fd();
-        let tos: libc::c_int = 0xB8; // DSCP EF (46) << 2
+        let tos = libc::c_int::from(LOW_LATENCY_TOS);
         unsafe {
             let _ = libc::setsockopt(
                 fd,
@@ -695,7 +704,7 @@ pub(crate) fn configure_low_latency_udp(socket: &UdpSocket) {
             IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_TCLASS, SOCKET, setsockopt,
         };
         let raw = SOCKET(socket.as_raw_socket() as usize);
-        let tos: i32 = 0xB8; // DSCP EF (46) << 2
+        let tos = i32::from(LOW_LATENCY_TOS);
         let bytes = tos.to_ne_bytes();
         unsafe {
             // IPv4 and IPv6 sockets: the irrelevant call fails harmlessly.
@@ -1445,18 +1454,33 @@ async fn send_hello_once(ctx: &ConnCtx, addr: SocketAddr, conn: &ArcConn) {
 /// keepalive loop.
 async fn latency_probe(ctx: ConnCtx, handle: ClientHandle, active: ActiveConnection) {
     const PUBLISH_EVERY: u32 = 4;
-    let mut tick = tokio::time::interval(crate::latency::PROBE_INTERVAL);
+    // measured probes every PROBE_INTERVAL; with keep-awake on, unregistered
+    // ones on the ticks in between
+    let per_probe = (crate::latency::PROBE_INTERVAL.as_millis()
+        / crate::latency::KEEP_AWAKE_INTERVAL.as_millis())
+    .max(1) as u32;
+    let mut tick = tokio::time::interval(crate::latency::KEEP_AWAKE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks = 0u32;
+    let mut beat = 0u32;
     loop {
         tick.tick().await;
         if !ctx.is_current(handle, active.generation) {
             return;
         }
-        if ctx
+        beat = beat.wrapping_add(1);
+        let supported = ctx
             .client_manager
-            .peer_supports(handle, lan_mouse_proto::capabilities::LATENCY_PROBE)
-        {
+            .peer_supports(handle, lan_mouse_proto::capabilities::LATENCY_PROBE);
+        if !beat.is_multiple_of(per_probe) {
+            if supported && crate::latency::keep_awake() {
+                let seq = crate::latency::KEEP_AWAKE_SEQ | (beat & !crate::latency::KEEP_AWAKE_SEQ);
+                let (buf, len) = ProtoEvent::LatencyProbe(seq).into();
+                let _ = active.conn.send(&buf[..len]).await;
+            }
+            continue;
+        }
+        if supported {
             let seq = ctx
                 .latency
                 .borrow_mut()

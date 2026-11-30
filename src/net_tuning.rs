@@ -1,9 +1,9 @@
 //! OS-level tuning that keeps input latency low and steady on Wi-Fi.
 //!
 //! Everything here is best effort: a failure is logged and the service keeps
-//! running with the OS defaults. Only Windows needs explicit tuning; on Linux
-//! the DSCP mark set in `connect::configure_low_latency_udp` already selects
-//! the WMM voice queue and timers are precise by default.
+//! running with the OS defaults. On Linux the DSCP mark set in
+//! `connect::configure_low_latency_udp` selects the WMM voice queue and
+//! timers are precise by default; Windows needs explicit tuning.
 //!
 //! What was applied is recorded so diagnostics can show it (`doctor`, the
 //! Settings page): "the Wi-Fi tuning did not help" and "the Wi-Fi tuning was
@@ -51,9 +51,156 @@ fn parse_proc_net_wireless(text: &str) -> Vec<serde_json::Value> {
 pub(crate) fn init_process() {}
 
 /// Tell the OS whether a peer link is up, so radio tuning is only applied
-/// while Lan Mouse is actually in use.
+/// while Lan Mouse is actually in use. On Linux: with "keep Wi-Fi awake" on,
+/// make sure the Wi-Fi power save is off (see [`linux_wifi`]).
 #[cfg(not(windows))]
-pub(crate) fn set_link_active(_active: bool) {}
+pub(crate) fn set_link_active(active: bool) {
+    if active && crate::latency::keep_awake() {
+        linux_wifi::ensure_power_save_off();
+    }
+}
+
+/// Wi-Fi power save on Linux.
+///
+/// A dozing radio holds the first packets after a quiet moment for up to a
+/// beacon interval. Turning it off needs privileges at the driver level, but
+/// NetworkManager lets the desktop user change a connection profile. It
+/// cannot apply the setting live ("can't reapply"), so the profile is changed
+/// and takes effect at the next connection: never a reconnect behind the
+/// user's back.
+#[cfg(not(windows))]
+pub(crate) mod linux_wifi {
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Not checked more often than this (links report state every second).
+    const CHECK_EVERY: Duration = Duration::from_secs(120);
+
+    static STATE: Mutex<(Option<Instant>, Option<String>)> = Mutex::new((None, None));
+
+    /// What was found or done, for the diagnostics summary.
+    pub(crate) fn status() -> Option<String> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+
+    pub(crate) fn ensure_power_save_off() {
+        {
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if state.0.is_some_and(|at| at.elapsed() < CHECK_EVERY) {
+                return;
+            }
+            state.0 = Some(Instant::now());
+        }
+        // external commands: off the service thread
+        std::thread::spawn(|| {
+            let status = check_and_fix();
+            if let Some(status) = &status {
+                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if state.1.as_ref() != Some(status) {
+                    log::info!("Wi-Fi power save: {status}");
+                    crate::conn_log::record(
+                        "net.tuning",
+                        serde_json::json!({ "wifi_power_save": status }),
+                    );
+                }
+                state.1 = Some(status.clone());
+            }
+        });
+    }
+
+    fn output(program: &str, args: &[&str]) -> Option<String> {
+        Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn check_and_fix() -> Option<String> {
+        let devices = output(
+            "nmcli",
+            &["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"],
+        )?;
+        let mut notes = Vec::new();
+        for (device, connection) in connected_wifi(&devices) {
+            let on = output("iw", &["dev", &device, "get", "power_save"])
+                .map(|text| text.contains(": on"));
+            if on == Some(false) {
+                notes.push(format!("off on {device}"));
+                continue;
+            }
+            let profile = output(
+                "nmcli",
+                &[
+                    "-g",
+                    "802-11-wireless.powersave",
+                    "connection",
+                    "show",
+                    &connection,
+                ],
+            )
+            .unwrap_or_default();
+            if profile.trim() == "disable" {
+                notes.push(format!("off in \"{connection}\" from its next connection"));
+                continue;
+            }
+            let changed = output(
+                "nmcli",
+                &[
+                    "connection",
+                    "modify",
+                    &connection,
+                    "802-11-wireless.powersave",
+                    "2",
+                ],
+            )
+            .is_some();
+            notes.push(if changed {
+                format!("turned off in \"{connection}\" (from its next connection)")
+            } else {
+                format!("on in \"{connection}\" (could not change it)")
+            });
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// `nmcli -t` lines `device:type:state:connection`, `:` in values
+    /// escaped as `\:`: the connected Wi-Fi devices and their connection.
+    pub(crate) fn connected_wifi(text: &str) -> Vec<(String, String)> {
+        text.lines()
+            .filter_map(|line| {
+                let fields = split_terse(line);
+                match fields.as_slice() {
+                    [device, kind, state, connection]
+                        if kind == "wifi" && state == "connected" && !connection.is_empty() =>
+                    {
+                        Some((device.clone(), connection.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn split_terse(line: &str) -> Vec<String> {
+        let mut fields = vec![String::new()];
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        fields.last_mut().expect("one field").push(next);
+                    }
+                }
+                ':' => fields.push(String::new()),
+                c => fields.last_mut().expect("one field").push(c),
+            }
+        }
+        fields
+    }
+}
 
 /// Ask the OS to prioritise the datagrams of a connected UDP socket.
 #[cfg(not(windows))]
@@ -122,7 +269,10 @@ pub(crate) fn summary() -> String {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         describe(&status)
     } else {
-        "voice priority (DSCP EF); Wi-Fi tuning is Windows-only".to_string()
+        match linux_wifi::status() {
+            Some(wifi) => format!("voice priority (DSCP CS6) · Wi-Fi power save {wifi}"),
+            None => "voice priority (DSCP CS6)".to_string(),
+        }
     }
 }
 
@@ -502,6 +652,22 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn connected_wifi_devices_are_read_from_nmcli() {
+        let text = "wlp128s20f3:wifi:connected:GABRIEL 5G\n\
+                    enp130s0:ethernet:unavailable:\n\
+                    wlan1:wifi:disconnected:\n\
+                    wlan2:wifi:connected:Casa\\:5G\n";
+        assert_eq!(
+            linux_wifi::connected_wifi(text),
+            vec![
+                ("wlp128s20f3".to_string(), "GABRIEL 5G".to_string()),
+                ("wlan2".to_string(), "Casa:5G".to_string()),
+            ]
+        );
+    }
 
     #[test]
     fn proc_net_wireless_gives_the_signal_of_each_interface() {

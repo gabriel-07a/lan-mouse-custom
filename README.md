@@ -151,6 +151,17 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   agora": acima disso o cursor no outro PC atrasa, e no Wi-Fi a causa quase
   sempre é a rede (picos de 40–120 ms até o roteador), não o Lan Mouse. Cada
   pico acima de 15 ms fica no registro com o horário (`rtt.spike`).
+- **Rede o mais rápida possível pelo próprio software:**
+  - os pacotes vão na fila de **voz** do Wi-Fi (DSCP CS6 no Linux, voz no
+    Windows), a que menos espera pelo ar, em roteadores antigos e novos;
+  - **Manter o Wi-Fi acordado** (Configurações, ligado por padrão): com outro
+    PC conectado, um tráfego mínimo constante (~3 KB/s) não deixa o rádio
+    dos dois PCs cochilar; no Linux o Lan Mouse também desliga a economia de
+    energia do Wi-Fi no perfil da rede (vale a partir da próxima conexão: o
+    NetworkManager não aplica isso sem reconectar, e o Lan Mouse nunca
+    derruba a rede sozinho). Desligue para comparar ou poupar bateria;
+  - o resto depende da rede: cabo em um dos PCs, ponto de acesso fixo
+    (BSSID) e, no roteador, WMM ligado, TWT e band steering desligados.
 - `scripts/analyze-connection-log.py <arquivos>` junta os dois lados e
   aponta, em cada handoff lento, se foi a mão que parou, o PC que manda
   ou a rede.

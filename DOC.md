@@ -357,6 +357,26 @@ acknowledgements and retransmission as a copy, but outside the clipboard
 `scripts/analyze-connection-log.py <files>` lines up both sides and lists
 the stalled hand-offs with their likely cause.
 
+## Keeping the round trip low
+
+- **WMM voice queue**: outgoing link sockets are marked DSCP CS6 (48) on
+  Linux; Windows uses its QoS2 voice flow (CS7). CS6 is user priority 6
+  (AC_VO) under both the legacy `DSCP >> 3` mapping and RFC 8325, unlike EF
+  (46), which legacy mappings put in AC_VI. AC_VO has the shortest
+  contention window and no frame aggregation.
+- **Keep the Wi-Fi awake** (`keep_wifi_awake`, default on; Settings,
+  `SetKeepWifiAwake`): while a link is up, an unregistered `LatencyProbe`
+  (sequence bit 31 set) goes out every 25 ms between the measured probes; the
+  peer answers it, so both radios keep traffic flowing and never doze when
+  motion starts. The answers are ignored by the statistics. On Linux the
+  service also checks the Wi-Fi power save (`iw`) and, if it is on, turns it
+  off in the NetworkManager profile (`802-11-wireless.powersave 2`), which
+  applies from the next connection: NetworkManager cannot reapply it live
+  and the service never reconnects behind the user's back. Isolated
+  (test) services never touch the network settings.
+- Beyond software: a cable on one PC, a fixed access point (BSSID) and, on
+  the router, WMM on, TWT and band steering off.
+
 ## Symmetric roles
 Every instance runs both a listener and an outgoing connection, so *server* and
 *client* above only describe who initiates a given DTLS session — not a fixed

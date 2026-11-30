@@ -830,6 +830,9 @@ pub enum FrontendEvent {
     /// Windows: the motion sent to peers follows the system pointer
     /// acceleration
     WindowsPointerAcceleration(bool),
+    /// the Wi-Fi radios are kept awake with a tiny constant traffic while a
+    /// peer is connected
+    KeepWifiAwake(bool),
     /// a diagnostic report was written to this file
     DiagnosticReport(String),
     /// the diagnostic logs of a connected PC arrived and were saved here
@@ -1045,6 +1048,8 @@ pub enum FrontendRequest {
     /// Windows: make the motion sent to peers follow the system pointer
     /// acceleration ("Enhance pointer precision")
     SetWindowsPointerAcceleration(bool),
+    /// keep the Wi-Fi radios awake while a peer is connected
+    SetKeepWifiAwake(bool),
     /// write a diagnostic report of this PC (answered with `DiagnosticReport`)
     CreateDiagnosticReport,
     /// write this PC's report and fetch the logs of every connected PC that
