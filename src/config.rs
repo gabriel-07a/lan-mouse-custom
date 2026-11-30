@@ -192,6 +192,9 @@ struct TomlClient {
     sensitivity: Option<u16>,
     /// pinned SHA-256 fingerprint of the peer certificate
     fingerprint: Option<String>,
+    /// how a crossing point maps onto this client's edge (proportional when
+    /// absent)
+    edge_mapping: Option<lan_mouse_ipc::EdgeMapping>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -588,6 +591,8 @@ pub struct ConfigClient {
     pub sensitivity: u16,
     /// pinned SHA-256 fingerprint of the peer certificate, if known
     pub fingerprint: Option<String>,
+    /// how a crossing point maps onto this client's edge
+    pub edge_mapping: lan_mouse_ipc::EdgeMapping,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -617,6 +622,7 @@ impl From<TomlClient> for ConfigClient {
             leave_hook,
             sensitivity,
             fingerprint,
+            edge_mapping: toml.edge_mapping.unwrap_or_default(),
         }
     }
 }
@@ -643,6 +649,8 @@ impl From<ConfigClient> for TomlClient {
             Some(client.sensitivity)
         };
         let fingerprint = client.fingerprint;
+        let edge_mapping = (client.edge_mapping != lan_mouse_ipc::EdgeMapping::default())
+            .then_some(client.edge_mapping);
         Self {
             hostname,
             host_name,
@@ -654,6 +662,7 @@ impl From<ConfigClient> for TomlClient {
             leave_hook,
             sensitivity,
             fingerprint,
+            edge_mapping,
         }
     }
 }
@@ -1514,6 +1523,7 @@ mod tests {
             leave_hook: None,
             sensitivity: None,
             fingerprint: None,
+            edge_mapping: None,
         }
     }
 
@@ -1764,6 +1774,7 @@ mod tests {
             leave_hook: None,
             sensitivity: None,
             fingerprint: None,
+            edge_mapping: None,
         };
         let matching_ips = HashSet::from(["10.0.0.7".parse().expect("ip")]);
         // absent flag: never auto-connect, even when the peer matches
@@ -1813,6 +1824,7 @@ mod tests {
             leave_hook: None,
             sensitivity: None,
             fingerprint: Some(fingerprint.to_string()),
+            edge_mapping: None,
         };
         assert!(client_requests_startup(
             &client,

@@ -43,6 +43,7 @@ fn client_for(
         enter_hook: None,
         leave_hook: None,
         sensitivity: 100,
+        edge_mapping: Default::default(),
         fingerprint,
     });
     (manager, handle)

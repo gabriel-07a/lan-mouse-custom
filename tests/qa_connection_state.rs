@@ -53,6 +53,7 @@ fn state() -> ClientState {
         peer_app_version: None,
         compatibility: lan_mouse_ipc::PeerCompatibility::Unknown,
         latency: Default::default(),
+        peer_displays: Vec::new(),
     }
 }
 

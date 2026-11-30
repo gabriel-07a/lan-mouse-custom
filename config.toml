@@ -19,6 +19,10 @@ position = "right"
 hostname = "iridium"
 # activate this client immediately when lan-mouse is started
 activate_on_startup = true
+# optional: how the crossing point maps onto this client's edge.
+# "proportional" (default) keeps the relative position; "literal" places the
+# screens pixel for pixel, the client's edge starting `offset` px along ours
+# edge_mapping = { mode = "literal", offset = 120 }
 # optional list of (known) ip addresses
 ips = ["192.168.178.156"]
 

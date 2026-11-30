@@ -91,6 +91,7 @@ impl Language {
                 "Edit" => "Editar",
                 "Remove" => "Remover",
                 "Side" => "Lado",
+                "Screens" => "Telas",
                 "left" => "esquerda",
                 "right" => "direita",
                 "top" => "topo",

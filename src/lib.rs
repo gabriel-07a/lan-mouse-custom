@@ -15,6 +15,7 @@ mod diagnostic_report;
 mod discovery;
 mod dns;
 pub mod doctor;
+mod edge_map;
 mod emergency_release;
 mod emulation;
 pub mod emulation_test;

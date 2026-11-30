@@ -1,0 +1,308 @@
+//! Screen layout shared between peers and the literal edge mapping.
+//!
+//! Every crossing coordinate on the wire (`EnterAt` / `LeaveAt` `along`) is a
+//! fraction of the *sender's* desktop edge: 0.0 = top/left end of its bounding
+//! box, 1.0 = bottom/right end. Used as is, leaving at the middle of one
+//! desktop enters at the middle of the other (the proportional mapping).
+//!
+//! The literal mapping places the peer's desktop pixel for pixel next to
+//! this one, at an offset the user picks in the screen layout. The capture
+//! side converts its own fraction into the peer's before sending `EnterAt`,
+//! and the peer's `LeaveAt` fraction back into its own, so the peer needs no
+//! knowledge of the mapping (and legacy peers keep working).
+//!
+//! Peers that advertise `DISPLAY_LAYOUT` send their monitors as
+//! [`ProtoEvent::Display`] parts; [`LayoutParts`] puts them back together.
+
+use lan_mouse_ipc::{DisplayRect, EdgeMapping, Position};
+use lan_mouse_proto::ProtoEvent;
+
+/// Monitors shared at most; the rest of a larger desk is left out.
+pub(crate) const MAX_DISPLAYS: usize = 16;
+
+/// Bounding box `(x, y, width, height)` of a desktop.
+pub(crate) fn bounding_box(displays: &[DisplayRect]) -> Option<(i64, i64, i64, i64)> {
+    let mut usable = displays.iter().filter(|d| d.width > 0 && d.height > 0);
+    let first = usable.next()?;
+    let (mut left, mut top) = (i64::from(first.x), i64::from(first.y));
+    let mut right = left + i64::from(first.width);
+    let mut bottom = top + i64::from(first.height);
+    for d in usable {
+        left = left.min(i64::from(d.x));
+        top = top.min(i64::from(d.y));
+        right = right.max(i64::from(d.x) + i64::from(d.width));
+        bottom = bottom.max(i64::from(d.y) + i64::from(d.height));
+    }
+    Some((left, top, right - left, bottom - top))
+}
+
+/// Length of the desktop edge facing `pos`: the height for a peer on the
+/// left or right, the width for one above or below.
+fn edge_length(displays: &[DisplayRect], pos: Position) -> Option<f64> {
+    let (_, _, width, height) = bounding_box(displays)?;
+    let length = match pos {
+        Position::Left | Position::Right => height,
+        Position::Top | Position::Bottom => width,
+    };
+    (length > 0).then_some(length as f64)
+}
+
+/// Pixel-for-pixel conversion between this desktop's edge fraction and the
+/// peer's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiteralEdge {
+    local_len: f64,
+    peer_len: f64,
+    offset: f64,
+}
+
+impl LiteralEdge {
+    /// The conversion for a peer at `pos`, or `None` when the mapping is
+    /// proportional or a layout is unknown (the fraction then passes through
+    /// unchanged).
+    pub(crate) fn new(
+        mapping: EdgeMapping,
+        pos: Position,
+        local: &[DisplayRect],
+        peer: &[DisplayRect],
+    ) -> Option<Self> {
+        let EdgeMapping::Literal { offset } = mapping else {
+            return None;
+        };
+        Some(Self {
+            local_len: edge_length(local, pos)?,
+            peer_len: edge_length(peer, pos)?,
+            offset: f64::from(offset),
+        })
+    }
+
+    /// Our crossing fraction as the peer's. A crossing beyond the shared
+    /// stretch enters at its nearest end.
+    pub(crate) fn toward_peer(&self, along: f32) -> f32 {
+        let pixel = f64::from(along.clamp(0.0, 1.0)) * self.local_len;
+        ((pixel - self.offset) / self.peer_len).clamp(0.0, 1.0) as f32
+    }
+
+    /// The peer's exit fraction as ours.
+    pub(crate) fn back_from_peer(&self, along: f32) -> f32 {
+        let pixel = self.offset + f64::from(along.clamp(0.0, 1.0)) * self.peer_len;
+        (pixel / self.local_len).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// The capture backend's monitors in the IPC type.
+pub(crate) fn local_displays() -> Vec<DisplayRect> {
+    input_capture::local_displays()
+        .into_iter()
+        .map(|d| DisplayRect {
+            x: d.x,
+            y: d.y,
+            width: d.width,
+            height: d.height,
+        })
+        .collect()
+}
+
+/// The events that share `displays` with a peer.
+pub(crate) fn display_events(generation: u8, displays: &[DisplayRect]) -> Vec<ProtoEvent> {
+    let displays = &displays[..displays.len().min(MAX_DISPLAYS)];
+    let count = displays.len() as u8;
+    displays
+        .iter()
+        .enumerate()
+        .map(|(index, d)| ProtoEvent::Display {
+            generation,
+            index: index as u8,
+            count,
+            x: d.x,
+            y: d.y,
+            width: d.width.min(u32::from(u16::MAX)) as u16,
+            height: d.height.min(u32::from(u16::MAX)) as u16,
+        })
+        .collect()
+}
+
+/// One received [`ProtoEvent::Display`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DisplayPart {
+    generation: u8,
+    index: u8,
+    count: u8,
+    rect: DisplayRect,
+}
+
+impl DisplayPart {
+    pub(crate) fn from_event(event: ProtoEvent) -> Option<Self> {
+        let ProtoEvent::Display {
+            generation,
+            index,
+            count,
+            x,
+            y,
+            width,
+            height,
+        } = event
+        else {
+            return None;
+        };
+        Some(Self {
+            generation,
+            index,
+            count,
+            rect: DisplayRect {
+                x,
+                y,
+                width: u32::from(width),
+                height: u32::from(height),
+            },
+        })
+    }
+}
+
+/// Collects the parts of a peer's layout.
+#[derive(Debug, Default)]
+pub(crate) struct LayoutParts {
+    generation: Option<u8>,
+    parts: Vec<Option<DisplayRect>>,
+}
+
+impl LayoutParts {
+    /// Add a part; returns the whole layout once every part of its
+    /// generation arrived (again on every later part of it, as the peer
+    /// repeats its layout). A part of a new generation starts over.
+    pub(crate) fn add(&mut self, part: DisplayPart) -> Option<Vec<DisplayRect>> {
+        let count = usize::from(part.count);
+        if count == 0 || count > MAX_DISPLAYS || part.index >= part.count {
+            return None;
+        }
+        if self.generation != Some(part.generation) || self.parts.len() != count {
+            self.generation = Some(part.generation);
+            self.parts = vec![None; count];
+        }
+        self.parts[usize::from(part.index)] = Some(part.rect);
+        self.parts.iter().copied().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> DisplayRect {
+        DisplayRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn proportional_or_unknown_layouts_pass_the_fraction_through() {
+        let desk = [rect(0, 0, 1920, 1080)];
+        assert_eq!(
+            LiteralEdge::new(EdgeMapping::Proportional, Position::Right, &desk, &desk),
+            None
+        );
+        let literal = EdgeMapping::Literal { offset: 0 };
+        assert_eq!(LiteralEdge::new(literal, Position::Right, &desk, &[]), None);
+        assert_eq!(LiteralEdge::new(literal, Position::Right, &[], &desk), None);
+    }
+
+    #[test]
+    fn literal_mapping_keeps_the_pixel_row() {
+        // A 1440 px tall desk with a 1080 px tall laptop to its right, its top
+        // 200 px below ours.
+        let local = [rect(0, 0, 2560, 1440)];
+        let peer = [rect(0, 0, 1920, 1080)];
+        let map = LiteralEdge::new(
+            EdgeMapping::Literal { offset: 200 },
+            Position::Right,
+            &local,
+            &peer,
+        )
+        .unwrap();
+        // Our row 740 (fraction 740/1440) is the laptop's row 540: its middle.
+        let along = map.toward_peer(740.0 / 1440.0);
+        assert!((along - 0.5).abs() < 1e-4, "{along}");
+        // Above or below the shared stretch: its nearest end.
+        assert_eq!(map.toward_peer(0.0), 0.0);
+        assert_eq!(map.toward_peer(1.0), 1.0);
+        // And back: the laptop's middle is our row 740.
+        let back = map.back_from_peer(0.5);
+        assert!((back - 740.0 / 1440.0).abs() < 1e-4, "{back}");
+    }
+
+    #[test]
+    fn literal_mapping_uses_the_axis_of_the_side() {
+        // Peer below: the widths matter, a negative offset starts it before
+        // our left end.
+        let local = [rect(0, 0, 1920, 1080)];
+        let peer = [rect(-1920, 0, 1920, 1080), rect(0, 0, 1920, 1080)];
+        let map = LiteralEdge::new(
+            EdgeMapping::Literal { offset: -960 },
+            Position::Bottom,
+            &local,
+            &peer,
+        )
+        .unwrap();
+        // Our left end is pixel 960 of the 3840 px wide peer.
+        assert!((map.toward_peer(0.0) - 0.25).abs() < 1e-4);
+        assert!((map.toward_peer(1.0) - 0.75).abs() < 1e-4);
+        assert!((map.back_from_peer(0.5) - 0.5).abs() < 1e-4);
+        // A peer exit past our right end comes back at it.
+        assert_eq!(map.back_from_peer(1.0), 1.0);
+    }
+
+    #[test]
+    fn the_bounding_box_spans_offset_monitors() {
+        let desk = [rect(0, 0, 1920, 1080), rect(1920, -300, 2560, 1440)];
+        assert_eq!(bounding_box(&desk), Some((0, -300, 4480, 1440)));
+        assert_eq!(bounding_box(&[rect(5, 5, 0, 10)]), None);
+    }
+
+    #[test]
+    fn a_layout_survives_the_wire_and_out_of_order_parts() {
+        let desk = vec![rect(-1920, 120, 1920, 1080), rect(0, 0, 2560, 1440)];
+        let events = display_events(3, &desk);
+        assert_eq!(events.len(), 2);
+        let mut parts = LayoutParts::default();
+        let decoded: Vec<_> = events
+            .iter()
+            .rev()
+            .map(|e| DisplayPart::from_event(*e).unwrap())
+            .collect();
+        assert_eq!(parts.add(decoded[0]), None, "half a layout");
+        assert_eq!(parts.add(decoded[1]), Some(desk.clone()));
+        // Repeated parts keep answering with the complete layout.
+        assert_eq!(parts.add(decoded[0]), Some(desk));
+    }
+
+    #[test]
+    fn a_new_generation_never_mixes_with_the_old_one() {
+        let old = display_events(1, &[rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)]);
+        let new = display_events(2, &[rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)]);
+        let mut parts = LayoutParts::default();
+        parts.add(DisplayPart::from_event(old[0]).unwrap());
+        assert_eq!(parts.add(DisplayPart::from_event(new[1]).unwrap()), None);
+        assert_eq!(
+            parts.add(DisplayPart::from_event(new[0]).unwrap()),
+            Some(vec![rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)])
+        );
+    }
+
+    #[test]
+    fn malformed_parts_are_ignored() {
+        let mut parts = LayoutParts::default();
+        let part = |index, count| DisplayPart {
+            generation: 0,
+            index,
+            count,
+            rect: rect(0, 0, 10, 10),
+        };
+        assert_eq!(parts.add(part(0, 0)), None);
+        assert_eq!(parts.add(part(2, 2)), None);
+        assert_eq!(parts.add(part(0, MAX_DISPLAYS as u8 + 1)), None);
+        assert_eq!(DisplayPart::from_event(ProtoEvent::Ping), None);
+    }
+}

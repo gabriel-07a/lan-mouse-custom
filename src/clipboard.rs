@@ -847,6 +847,7 @@ mod tests {
             leave_hook: None,
             sensitivity: 100,
             fingerprint: None,
+            edge_mapping: Default::default(),
         });
         (manager, handle)
     }

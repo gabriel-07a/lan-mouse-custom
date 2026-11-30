@@ -189,6 +189,12 @@ pub struct Service {
     cursor_hide: CursorHide,
     /// Caps Lock / Num Lock sync with connected machines
     lock_sync: crate::lock_sync::LockSync,
+    /// this desktop's monitors as last reported by the capture backend
+    local_displays: Vec<lan_mouse_ipc::DisplayRect>,
+    /// bumped whenever [`Self::local_displays`] changes
+    display_generation: u8,
+    /// monitor layouts being received from peers
+    peer_layouts: HashMap<ClientHandle, crate::edge_map::LayoutParts>,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
     /// keep track of registered connections to avoid duplicate barriers
@@ -379,6 +385,9 @@ impl Service {
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
             lock_sync: crate::lock_sync::LockSync::new(lock_sync_mask),
+            local_displays: Vec::new(),
+            display_generation: 0,
+            peer_layouts: HashMap::new(),
             cursor_hide: if options.isolated {
                 CursorHide::with_path(None)
             } else {
@@ -445,6 +454,8 @@ impl Service {
         return_retry.tick().await;
         let mut lock_tick = tokio::time::interval(crate::lock_sync::POLL_INTERVAL);
         lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut display_tick = tokio::time::interval(DISPLAY_SHARE_INTERVAL);
+        display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut cursor_hide_tick = tokio::time::interval(crate::cursor_hide::HEARTBEAT_INTERVAL);
         cursor_hide_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // systemd `stop`, desktop logout and the Windows service wrapper use
@@ -475,6 +486,7 @@ impl Service {
                 event = self.capture.event() => self.handle_capture_event(event),
                 _ = cursor_hide_tick.tick() => self.cursor_hide.tick(),
                 _ = lock_tick.tick() => self.poll_locks(),
+                _ = display_tick.tick() => self.share_displays(),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 event = self.discovery_rx.recv() => self.handle_discovery_event(event),
                 event = self.announced_rx.recv() => {
@@ -766,6 +778,14 @@ impl Service {
                 self.update_pos(handle, pos);
                 self.save_config();
             }
+            FrontendRequest::UpdateEdgeMapping(handle, mapping) => {
+                if self.client_manager.set_edge_mapping(handle, mapping) {
+                    log::info!("client {handle}: crossing mapping {mapping:?}");
+                    self.refresh_edge_map(handle);
+                    self.save_config();
+                }
+                self.broadcast_client(handle);
+            }
             FrontendRequest::UpdateSensitivity(handle, sensitivity) => {
                 self.update_sensitivity(handle, sensitivity);
                 self.save_config();
@@ -913,6 +933,7 @@ impl Service {
                 leave_hook: c.leave_cmd,
                 sensitivity: c.sensitivity,
                 fingerprint: c.fingerprint,
+                edge_mapping: c.edge_mapping,
             })
             .collect();
         self.config.set_clients(clients);
@@ -1397,6 +1418,11 @@ impl Service {
             EmulationEvent::RemoteLocks { addr, locks } => {
                 self.apply_remote_locks(locks, &addr.to_string());
             }
+            EmulationEvent::RemoteDisplay { addr, part } => {
+                if let Some(handle) = self.client_for_incoming(addr) {
+                    self.add_peer_display(handle, part);
+                }
+            }
             EmulationEvent::InputCadence {
                 addr,
                 p50_us,
@@ -1510,6 +1536,7 @@ impl Service {
             ICaptureEvent::RemoteLocks(handle, locks) => {
                 self.apply_remote_locks(locks, &format!("client {handle}"));
             }
+            ICaptureEvent::RemoteDisplay(handle, part) => self.add_peer_display(handle, part),
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
                 self.cursor_hide.leave(handle);
@@ -1583,6 +1610,7 @@ impl Service {
             .is_some_and(PairingWindow::is_open);
         self.notify_frontend(FrontendEvent::PairingActive(pairing_active));
         self.notify_frontend(FrontendEvent::DragAcross(self.config.drag_across()));
+        self.notify_frontend(FrontendEvent::LocalDisplays(self.local_displays.clone()));
         self.notify_frontend(FrontendEvent::WindowsPointerAcceleration(
             self.config.windows_pointer_acceleration(),
         ));
@@ -1660,6 +1688,83 @@ impl Service {
         if supported {
             self.emulation.send_locks(addr, locks);
         }
+    }
+
+    /// Pick up a new local monitor layout and send the layout to the peers.
+    ///
+    /// Sent on every tick, not only on change: a peer that connects later (or
+    /// lost a datagram) gets it within one interval, and it is a few dozen
+    /// bytes.
+    fn share_displays(&mut self) {
+        let displays = crate::edge_map::local_displays();
+        if displays != self.local_displays {
+            self.local_displays = displays;
+            self.display_generation = self.display_generation.wrapping_add(1);
+            self.notify_frontend(FrontendEvent::LocalDisplays(self.local_displays.clone()));
+            for handle in self.client_manager.registered_clients() {
+                self.refresh_edge_map(handle);
+            }
+        }
+        if self.local_displays.is_empty() {
+            return;
+        }
+        let events = crate::edge_map::display_events(self.display_generation, &self.local_displays);
+        for handle in self.client_manager.registered_clients() {
+            let Some((_, state)) = self.client_manager.get_state(handle) else {
+                continue;
+            };
+            if state.active_addr.is_some() {
+                self.capture.send_displays(handle, events.clone());
+                continue;
+            }
+            let Some(addr) = state.incoming_addr else {
+                continue;
+            };
+            let supported = self
+                .incoming_peer_caps
+                .read()
+                .expect("lock")
+                .get(&addr)
+                .is_some_and(|caps| caps & lan_mouse_proto::capabilities::DISPLAY_LAYOUT != 0);
+            if supported {
+                self.emulation.send_displays(addr, events.clone());
+            }
+        }
+    }
+
+    /// A part of a peer's monitor layout arrived. The layout belongs to the
+    /// PC, so every client entry of the same certificate gets it.
+    fn add_peer_display(&mut self, handle: ClientHandle, part: crate::edge_map::DisplayPart) {
+        let Some(displays) = self.peer_layouts.entry(handle).or_default().add(part) else {
+            return;
+        };
+        let handles = match self.client_manager.fingerprint(handle) {
+            Some(fingerprint) => self
+                .client_manager
+                .all_handles_for_fingerprint(&fingerprint),
+            None => vec![handle],
+        };
+        for h in handles {
+            if self.client_manager.set_peer_displays(h, displays.clone()) {
+                log::info!("client {h}: peer desktop layout {displays:?}");
+                self.refresh_edge_map(h);
+                self.broadcast_client(h);
+            }
+        }
+    }
+
+    /// Tell the capture how crossings towards `handle` map onto its edge.
+    fn refresh_edge_map(&self, handle: ClientHandle) {
+        let Some((config, state)) = self.client_manager.get_state(handle) else {
+            return;
+        };
+        let map = crate::edge_map::LiteralEdge::new(
+            config.edge_mapping,
+            config.pos,
+            &self.local_displays,
+            &state.peer_displays,
+        );
+        self.capture.set_edge_map(handle, map);
     }
 
     /// A peer reported its lock state: toggle the local locks that differ.
@@ -3681,6 +3786,7 @@ impl Service {
             self.broadcast_client(handle);
             return;
         }
+        self.refresh_edge_map(handle);
         // Only the OUTGOING capture barrier follows this client position.
         //
         // A live incoming session's entry edge is decided by the peer
@@ -3869,6 +3975,9 @@ const RETURN_RETRY_INTERVAL: Duration = Duration::from_millis(300);
 /// Maximum number of retransmissions per hand-off episode. A peer that is
 /// alive but never confirms (legacy build) must not be spammed forever.
 const RETURN_MAX_ATTEMPTS: u32 = 8;
+
+/// How often this desktop's monitor layout is checked and sent to the peers.
+const DISPLAY_SHARE_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Return hand-offs waiting for the peer's `Leave` confirmation.
 ///

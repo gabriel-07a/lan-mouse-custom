@@ -39,6 +39,7 @@ fn client(ips: &[IpAddr], active: bool) -> ConfigClient {
         leave_hook: None,
         sensitivity: 100,
         fingerprint: None,
+        edge_mapping: Default::default(),
     }
 }
 

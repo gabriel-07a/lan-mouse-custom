@@ -38,6 +38,45 @@ mod dummy;
 
 pub type CaptureHandle = u64;
 
+/// One monitor of this desktop, in the coordinates the capture backend uses
+/// for the crossing coordinate (`along`): physical pixels of the virtual
+/// desktop on Windows, logical pixels on Wayland.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+static LOCAL_DISPLAYS: std::sync::Mutex<Vec<DisplayRect>> = std::sync::Mutex::new(Vec::new());
+
+/// The monitors the running capture backend last reported (empty until one
+/// has: the backend learns them when it installs its edges). Read by the
+/// service to share the desktop layout with peers.
+pub fn local_displays() -> Vec<DisplayRect> {
+    LOCAL_DISPLAYS
+        .lock()
+        .map(|displays| displays.clone())
+        .unwrap_or_default()
+}
+
+/// Record the desktop layout seen by a capture backend. Monitors without an
+/// area are left out.
+#[cfg_attr(not(any(libei, layer_shell, windows)), allow(dead_code))]
+pub(crate) fn publish_displays(displays: impl IntoIterator<Item = DisplayRect>) {
+    let displays: Vec<_> = displays
+        .into_iter()
+        .filter(|d| d.width > 0 && d.height > 0)
+        .collect();
+    if let Ok(mut current) = LOCAL_DISPLAYS.lock() {
+        if *current != displays {
+            log::info!("desktop layout: {displays:?}");
+            *current = displays;
+        }
+    }
+}
+
 /// Windows: send peers the motion with the system pointer acceleration
 /// ("Enhance pointer precision") instead of raw counts times the pointer
 /// speed. No effect on other systems.

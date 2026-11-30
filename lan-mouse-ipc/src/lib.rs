@@ -191,6 +191,36 @@ pub struct ClientConfig {
     /// learns and stores it.
     #[serde(default)]
     pub fingerprint: Option<String>,
+    /// How a crossing point on the shared edge maps onto the other screen.
+    #[serde(default)]
+    pub edge_mapping: EdgeMapping,
+}
+
+/// How the point where the pointer crosses the shared edge maps onto the
+/// other PC's edge.
+#[derive(Debug, Default, Eq, Hash, PartialEq, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "mode")]
+pub enum EdgeMapping {
+    /// The same fraction of the edge: leaving at the middle enters at the
+    /// middle, whatever the sizes of the two desktops.
+    #[default]
+    Proportional,
+    /// Pixel for pixel, as drawn in the screen layout: `offset` is where the
+    /// other desktop's edge starts, in pixels along this desktop's edge from
+    /// its top (left/right side) or left end (top/bottom side); negative when
+    /// it starts before. A crossing outside the shared stretch enters at its
+    /// nearest end.
+    Literal { offset: i32 },
+}
+
+/// One monitor of a desktop, in the coordinates that desktop's input
+/// backends use (physical pixels on Windows, logical pixels on Wayland).
+#[derive(Debug, Eq, Hash, PartialEq, Clone, Copy, Serialize, Deserialize)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 pub fn default_sensitivity() -> u16 {
@@ -208,6 +238,7 @@ impl Default for ClientConfig {
             leave_cmd: None,
             sensitivity: default_sensitivity(),
             fingerprint: None,
+            edge_mapping: EdgeMapping::default(),
         }
     }
 }
@@ -314,6 +345,10 @@ pub struct ClientState {
     /// latency percentiles of the link (probe round-trips and motion cadence)
     #[serde(default)]
     pub latency: LinkLatency,
+    /// Monitors of the peer's desktop, when it shared its layout
+    /// ([`lan_mouse_proto`] `DISPLAY_LAYOUT`); empty otherwise.
+    #[serde(default)]
+    pub peer_displays: Vec<DisplayRect>,
 }
 
 /// Latency percentiles of a peer link, in microseconds over a recent window.
@@ -783,6 +818,9 @@ pub enum FrontendEvent {
     AbsoluteSensitivity(u16),
     /// what a drag that reaches the edge does
     DragAcross(DragAcross),
+    /// monitors of this desktop as the input capture sees them (empty while
+    /// no capture backend has reported them)
+    LocalDisplays(Vec<DisplayRect>),
     /// Windows: the motion sent to peers follows the system pointer
     /// acceleration
     WindowsPointerAcceleration(bool),
@@ -988,6 +1026,8 @@ pub enum FrontendRequest {
     UpdatePosition(ClientHandle, Position),
     /// update the motion scale of a client, in percent
     UpdateSensitivity(ClientHandle, u16),
+    /// update how a crossing point maps onto the client's edge
+    UpdateEdgeMapping(ClientHandle, EdgeMapping),
     /// update the sensitivity of input received from peers through the
     /// absolute pointer (also used by backends that use absolute injection)
     SetAbsoluteSensitivity(u16),
@@ -1152,6 +1192,22 @@ mod tests {
     use serde::de::DeserializeOwned;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    #[test]
+    fn edge_mapping_defaults_to_proportional_and_round_trips() {
+        let legacy: ClientConfig = serde_json::from_value(serde_json::json!({
+            "hostname": null, "fix_ips": [], "port": 4242, "pos": "left",
+            "cmd": null, "leave_cmd": null
+        }))
+        .expect("a config without edge_mapping still decodes");
+        assert_eq!(legacy.edge_mapping, EdgeMapping::Proportional);
+        let literal = EdgeMapping::Literal { offset: -120 };
+        assert_eq!(
+            serde_json::to_value(literal).unwrap(),
+            serde_json::json!({"mode": "literal", "offset": -120})
+        );
+        assert_eq!(json_roundtrip(literal), literal);
+    }
+
     fn json_roundtrip<T>(value: T) -> T
     where
         T: Serialize + DeserializeOwned,
@@ -1254,10 +1310,17 @@ mod tests {
                 probe_loss_permille: Some(4),
                 ..Default::default()
             },
+            peer_displays: vec![DisplayRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }],
         };
         let decoded = json_roundtrip(state);
         assert!(decoded.auto_activated);
         assert_eq!(decoded.latency.rtt_p99_us, Some(9_000));
+        assert_eq!(decoded.peer_displays[0].x, -1920);
         assert_eq!(decoded.latency.probe_loss_permille, Some(4));
         assert_eq!(decoded.latency.recv_gap_p99_us, None);
         assert_eq!(decoded.rtt_ms, Some(12));

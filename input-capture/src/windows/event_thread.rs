@@ -1362,6 +1362,12 @@ fn enumerate_displays(display_rects: &mut Vec<RECT>, primary: &mut Option<RECT>)
     }
     *display_rects = state.0;
     *primary = state.1;
+    crate::publish_displays(display_rects.iter().map(|r| crate::DisplayRect {
+        x: r.left,
+        y: r.top,
+        width: u32::try_from(r.right - r.left).unwrap_or(0),
+        height: u32::try_from(r.bottom - r.top).unwrap_or(0),
+    }));
 }
 
 /// Physical pixels per logical (96 DPI) pixel on the monitor containing

@@ -80,6 +80,12 @@ pub mod capabilities {
     /// frame with an unknown format id, so files are left out of what is
     /// offered to a peer without this bit.
     pub const CLIPBOARD_FILES: u32 = 1 << 12;
+    /// The peer understands [`super::ProtoEvent::Display`] and shares its
+    /// monitor layout, so each side can draw the other's screens and map a
+    /// crossing pixel for pixel. Legacy peers close the connection on an
+    /// unknown event id, so the event must only be sent when the peer
+    /// advertised this bit.
+    pub const DISPLAY_LAYOUT: u32 = 1 << 13;
 }
 
 /// Bits of [`ProtoEvent::LockState`].
@@ -98,7 +104,8 @@ pub const CAPABILITIES: u32 = capabilities::ENTER_ACK
     | capabilities::VERSION_INFO
     | capabilities::LATENCY_PROBE
     | capabilities::LOCK_SYNC
-    | capabilities::CLIPBOARD_FILES;
+    | capabilities::CLIPBOARD_FILES
+    | capabilities::DISPLAY_LAYOUT;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
@@ -285,6 +292,20 @@ pub enum ProtoEvent {
     /// locks the sender can observe; only those bits of `on` are meaningful.
     /// Only sent to peers advertising [`capabilities::LOCK_SYNC`].
     LockState { known: u8, on: u8 },
+    /// One monitor of the sender's desktop, part `index` of a layout of
+    /// `count` monitors, in the coordinates its crossing coordinates use
+    /// (physical pixels on Windows, logical pixels on Wayland). `generation`
+    /// changes with every new layout so parts of two layouts are never mixed.
+    /// Only sent to peers advertising [`capabilities::DISPLAY_LAYOUT`].
+    Display {
+        generation: u8,
+        index: u8,
+        count: u8,
+        x: i32,
+        y: i32,
+        width: u16,
+        height: u16,
+    },
 }
 
 impl Display for ProtoEvent {
@@ -354,6 +375,18 @@ impl Display for ProtoEvent {
             ProtoEvent::LockState { known, on } => {
                 write!(f, "LockState(known={known:#04b}, on={on:#04b})")
             }
+            ProtoEvent::Display {
+                generation,
+                index,
+                count,
+                x,
+                y,
+                width,
+                height,
+            } => write!(
+                f,
+                "Display({generation}, {index}/{count}, {width}x{height}+{x}+{y})"
+            ),
         }
     }
 }
@@ -383,6 +416,7 @@ pub enum EventType {
     LatencyProbe = 21,
     LatencyReply = 22,
     LockState = 23,
+    Display = 24,
 }
 
 impl ProtoEvent {
@@ -414,6 +448,7 @@ impl ProtoEvent {
             ProtoEvent::LatencyProbe(_) => EventType::LatencyProbe,
             ProtoEvent::LatencyReply(_) => EventType::LatencyReply,
             ProtoEvent::LockState { .. } => EventType::LockState,
+            ProtoEvent::Display { .. } => EventType::Display,
         }
     }
 }
@@ -566,6 +601,15 @@ impl TryFrom<&[u8]> for ProtoEvent {
                 known: decode_u8(&mut buf)?,
                 on: decode_u8(&mut buf)?,
             }),
+            EventType::Display => Ok(Self::Display {
+                generation: decode_u8(&mut buf)?,
+                index: decode_u8(&mut buf)?,
+                count: decode_u8(&mut buf)?,
+                x: decode_i32(&mut buf)?,
+                y: decode_i32(&mut buf)?,
+                width: decode_u16(&mut buf)?,
+                height: decode_u16(&mut buf)?,
+            }),
         }
     }
 }
@@ -698,6 +742,23 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                     encode_u8(buf, len, known);
                     encode_u8(buf, len, on);
                 }
+                ProtoEvent::Display {
+                    generation,
+                    index,
+                    count,
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    encode_u8(buf, len, generation);
+                    encode_u8(buf, len, index);
+                    encode_u8(buf, len, count);
+                    encode_i32(buf, len, x);
+                    encode_i32(buf, len, y);
+                    encode_u16(buf, len, width);
+                    encode_u16(buf, len, height);
+                }
             }
         }
         (buf, len)
@@ -817,6 +878,15 @@ mod tests {
             ProtoEvent::LockState {
                 known: lock_bits::CAPS | lock_bits::NUM,
                 on: lock_bits::NUM,
+            },
+            ProtoEvent::Display {
+                generation: 7,
+                index: 1,
+                count: 2,
+                x: -1920,
+                y: 0x0102_0304,
+                width: 2560,
+                height: 1440,
             },
             ProtoEvent::Hello {
                 commit: *b"abcdefgh",
@@ -1154,6 +1224,7 @@ mod extra_tests {
         assert_eq!(EventType::LatencyProbe as u8, 21);
         assert_eq!(EventType::LatencyReply as u8, 22);
         assert_eq!(EventType::LockState as u8, 23);
+        assert_eq!(EventType::Display as u8, 24);
         assert_eq!(EventType::Ack as u8, 10);
         assert_eq!(EventType::Hello as u8, 11);
         // Clipboard frames reserve 12-15; new events must start at 16.
@@ -1208,6 +1279,7 @@ mod extra_tests {
             capabilities::LATENCY_PROBE,
             capabilities::LOCK_SYNC,
             capabilities::CLIPBOARD_FILES,
+            capabilities::DISPLAY_LAYOUT,
         ];
         for bit in bits {
             assert_ne!(bit, 0, "capability bits must be non-zero");
@@ -1234,6 +1306,7 @@ mod extra_tests {
                 | capabilities::LATENCY_PROBE
                 | capabilities::LOCK_SYNC
                 | capabilities::CLIPBOARD_FILES
+                | capabilities::DISPLAY_LAYOUT
         );
     }
 

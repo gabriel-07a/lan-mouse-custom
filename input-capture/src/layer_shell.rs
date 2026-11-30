@@ -458,6 +458,15 @@ impl State {
         };
         if output.has_xdg_info {
             output.info.replace(output.pending_info.clone());
+            crate::publish_displays(self.outputs.iter().filter_map(|o| {
+                let info = o.info.as_ref()?;
+                Some(crate::DisplayRect {
+                    x: info.position.0,
+                    y: info.position.1,
+                    width: u32::try_from(info.size.0).ok()?,
+                    height: u32::try_from(info.size.1).ok()?,
+                })
+            }));
             self.update_windows();
         }
     }

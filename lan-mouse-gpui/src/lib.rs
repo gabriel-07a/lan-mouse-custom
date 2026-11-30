@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod cursor_extension;
 mod demo;
 mod i18n;
+mod screen_layout;
 
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent,
@@ -327,6 +328,10 @@ struct PeerAggregate {
     endpoint: String,
     position: Position,
     sensitivity: u16,
+    /// how a crossing maps onto this peer's edge
+    edge_mapping: lan_mouse_ipc::EdgeMapping,
+    /// the monitors the peer shared (empty when unknown)
+    peer_displays: Vec<lan_mouse_ipc::DisplayRect>,
     active: bool,
     /// Every active member of this peer was activated by the service to
     /// complete an incoming session, not by the user: the outgoing link is
@@ -413,6 +418,13 @@ fn aggregate_peer(members: &[(ClientHandle, ClientConfig, ClientState)]) -> Opti
         endpoint,
         position: link_config.pos,
         sensitivity: first_config.sensitivity,
+        edge_mapping: link_config.edge_mapping,
+        peer_displays: members
+            .iter()
+            .map(|(_, _, state)| &state.peer_displays)
+            .find(|displays| !displays.is_empty())
+            .cloned()
+            .unwrap_or_default(),
         active: active_count > 0,
         auto_activated,
         alive: link_state.alive,
@@ -812,6 +824,10 @@ struct Dashboard {
     discovered: Vec<DiscoveredDevice>,
     add_dialog: Option<AddDeviceDialog>,
     settings_dialog: Option<SettingsDialog>,
+    /// open screen layout editor
+    layout_editor: Option<screen_layout::LayoutEditor>,
+    /// this desktop's monitors, as the service's capture sees them
+    local_displays: Vec<lan_mouse_ipc::DisplayRect>,
     add_focus: FocusHandle,
     address_rules: Vec<AddressRuleView>,
     authorized: std::collections::HashMap<String, String>,
@@ -883,6 +899,25 @@ impl Dashboard {
         let mut dashboard = Self::new_with_bridge(cx, local_commit, rx);
         if demo::page() == Some("add") {
             dashboard.add_device();
+        }
+        // The demo's events are applied later, so the editor is built from
+        // the demo's own placement of its first device.
+        match demo::page() {
+            Some("layout") => {
+                dashboard.layout_editor = Some(screen_layout::LayoutEditor::new(
+                    vec![0],
+                    Position::Right,
+                    lan_mouse_ipc::EdgeMapping::Literal { offset: -260 },
+                ))
+            }
+            Some("layout-proportional") => {
+                dashboard.layout_editor = Some(screen_layout::LayoutEditor::new(
+                    vec![0],
+                    Position::Right,
+                    lan_mouse_ipc::EdgeMapping::Proportional,
+                ))
+            }
+            _ => {}
         }
         if demo::page() == Some("network") {
             // the banner and status line a Network "Add" leaves behind
@@ -1000,6 +1035,8 @@ impl Dashboard {
             discovered: Vec::new(),
             add_dialog: None,
             settings_dialog: None,
+            layout_editor: None,
+            local_displays: Vec::new(),
             add_focus: cx.focus_handle(),
             address_rules: Vec::new(),
             authorized: std::collections::HashMap::new(),
@@ -1295,6 +1332,7 @@ impl Dashboard {
                 self.absolute_sensitivity = percent;
             }
             FrontendEvent::DragAcross(policy) => self.drag_across = policy,
+            FrontendEvent::LocalDisplays(displays) => self.local_displays = displays,
             FrontendEvent::WindowsPointerAcceleration(on) => {
                 self.windows_pointer_acceleration = on;
             }
@@ -2018,6 +2056,12 @@ impl Dashboard {
             );
         let go_to_handle = peer.primary;
         let edit_members = peer.members.clone();
+        let layout_members = peer.members.clone();
+        let layout_primary = peer.primary;
+        let layout_open = self
+            .layout_editor
+            .as_ref()
+            .is_some_and(|editor| editor.members.contains(&peer.primary));
         let position_members = peer.members.clone();
         let sensitivity_down_members = peer.members.clone();
         let sensitivity_up_members = peer.members.clone();
@@ -2270,6 +2314,24 @@ impl Dashboard {
                             .children(sides)
                     })
                     .child(self.action_button(
+                        "layout-client",
+                        self.tr("Screens"),
+                        0x1d2430,
+                        TEXT,
+                        cx,
+                        move |this, _, _, _| {
+                            if this
+                                .layout_editor
+                                .as_ref()
+                                .is_some_and(|editor| editor.members.contains(&layout_primary))
+                            {
+                                this.layout_editor = None;
+                            } else {
+                                this.open_layout_editor(&layout_members);
+                            }
+                        },
+                    ))
+                    .child(self.action_button(
                         "edit-client",
                         self.tr("Edit"),
                         0x1d2430,
@@ -2319,6 +2381,7 @@ impl Dashboard {
                         move |this, _, _, _| this.delete_peer(&delete_members),
                     )),
             )
+            .when(layout_open, |this| this.child(self.render_layout_editor(cx)))
             // A chart needs a few samples; one bar (or none) read as broken.
             .when(
                 self.metric_history

@@ -160,6 +160,8 @@ pub(crate) enum ICaptureEvent {
     ClientLeft(u64),
     /// A peer reported its keyboard lock state on the outgoing connection.
     RemoteLocks(CaptureHandle, crate::lock_sync::Locks),
+    /// A peer sent part of its monitor layout on the outgoing connection.
+    RemoteDisplay(CaptureHandle, crate::edge_map::DisplayPart),
     /// A switch hotkey was typed while driving `from` (see
     /// [`crate::switch_hotkey`]); the service picks the target PC.
     Switch {
@@ -214,6 +216,11 @@ enum CaptureRequest {
     SetDragAcross(lan_mouse_ipc::DragAcross),
     /// send this machine's keyboard lock state to the client
     SendLocks(CaptureHandle, crate::lock_sync::Locks),
+    /// share this machine's monitor layout with the client
+    SendDisplays(CaptureHandle, Vec<ProtoEvent>),
+    /// pixel-for-pixel crossing conversion for the client (`None` =
+    /// proportional)
+    SetEdgeMap(CaptureHandle, Option<crate::edge_map::LiteralEdge>),
     /// do not forward lock keys until the given instant (a lock key was just
     /// injected locally)
     SuppressLockKeys(Instant),
@@ -331,6 +338,28 @@ impl Capture {
     pub(crate) fn send_locks(&self, handle: CaptureHandle, locks: crate::lock_sync::Locks) {
         self.request_tx
             .send(CaptureRequest::SendLocks(handle, locks))
+            .ok()
+            .unwrap_or_default();
+    }
+
+    /// Share this machine's monitor layout with `handle` (only when the peer
+    /// advertised the display layout extension).
+    pub(crate) fn send_displays(&self, handle: CaptureHandle, events: Vec<ProtoEvent>) {
+        self.request_tx
+            .send(CaptureRequest::SendDisplays(handle, events))
+            .ok()
+            .unwrap_or_default();
+    }
+
+    /// Convert crossing coordinates for `handle` pixel for pixel (`None`:
+    /// pass them through, the proportional mapping).
+    pub(crate) fn set_edge_map(
+        &self,
+        handle: CaptureHandle,
+        map: Option<crate::edge_map::LiteralEdge>,
+    ) {
+        self.request_tx
+            .send(CaptureRequest::SetEdgeMap(handle, map))
             .ok()
             .unwrap_or_default();
     }
@@ -725,6 +754,8 @@ struct CaptureTask {
     last_enter_pair: Option<Instant>,
     /// per-client motion scale (1.0 = unchanged)
     sensitivity: HashMap<CaptureHandle, f64>,
+    /// literal crossing conversions; clients without one are proportional
+    edge_maps: HashMap<CaptureHandle, crate::edge_map::LiteralEdge>,
     /// capabilities allowed in the outgoing direction, per client
     outgoing_caps: HashMap<CaptureHandle, lan_mouse_ipc::Capabilities>,
     /// lock keys are not forwarded before this instant (see
@@ -810,6 +841,7 @@ impl CaptureTask {
             trace_last_motion: None,
             last_enter_pair: None,
             sensitivity: Default::default(),
+            edge_maps: Default::default(),
             remote_peer: None,
             remote_peer_since: None,
             drag_across: Default::default(),
@@ -1069,6 +1101,29 @@ impl CaptureTask {
         }
     }
 
+    /// Send the monitor layout to a peer that understands it.
+    async fn send_displays(&self, handle: CaptureHandle, events: Vec<ProtoEvent>) {
+        if !self
+            .conn
+            .peer_supports(handle, lan_mouse_proto::capabilities::DISPLAY_LAYOUT)
+        {
+            return;
+        }
+        for event in events {
+            if let Err(e) = self.conn.send_now(event, handle).await {
+                log::debug!("could not send the monitor layout to client {handle}: {e}");
+                return;
+            }
+        }
+    }
+
+    fn set_edge_map(&mut self, handle: CaptureHandle, map: Option<crate::edge_map::LiteralEdge>) {
+        match map {
+            Some(map) => self.edge_maps.insert(handle, map),
+            None => self.edge_maps.remove(&handle),
+        };
+    }
+
     async fn run(mut self) {
         loop {
             if let Err(e) = self.do_capture().await {
@@ -1100,6 +1155,10 @@ impl CaptureTask {
                         // Lock sync works while the capture backend is down
                         // (e.g. a machine that only receives input).
                         CaptureRequest::SendLocks(h, locks) => self.send_locks(h, locks).await,
+                        CaptureRequest::SendDisplays(h, events) => {
+                            self.send_displays(h, events).await
+                        }
+                        CaptureRequest::SetEdgeMap(h, map) => self.set_edge_map(h, map),
                         CaptureRequest::SuppressLockKeys(until) => {
                             self.lock_keys_suppressed_until = Some(until);
                         }
@@ -1240,6 +1299,14 @@ impl CaptureTask {
                             .unwrap_or_default();
                         continue;
                     }
+                    // So is the peer's monitor layout.
+                    if let Some(part) = crate::edge_map::DisplayPart::from_event(event) {
+                        self.event_tx
+                            .send(ICaptureEvent::RemoteDisplay(handle, part))
+                            .ok()
+                            .unwrap_or_default();
+                        continue;
+                    }
                     if let Some(active) = self.active_client {
                         if handle != active {
                             // we only care about events coming from the client we are currently connected to
@@ -1312,6 +1379,10 @@ impl CaptureTask {
                         },
                         ProtoEvent::LeaveAt { serial, along } => {
                             if self.active_client == Some(handle) {
+                                let along = self
+                                    .edge_maps
+                                    .get(&handle)
+                                    .map_or(along, |map| map.back_from_peer(along));
                                 log::info!(
                                     "releasing capture at return coordinate {along:.3} (LeaveAt({serial}))"
                                 );
@@ -1341,6 +1412,8 @@ impl CaptureTask {
                         self.outgoing_caps.insert(h, caps);
                     }
                     CaptureRequest::SendLocks(h, locks) => self.send_locks(h, locks).await,
+                    CaptureRequest::SendDisplays(h, events) => self.send_displays(h, events).await,
+                    CaptureRequest::SetEdgeMap(h, map) => self.set_edge_map(h, map),
                     CaptureRequest::SuppressLockKeys(until) => {
                         self.lock_keys_suppressed_until = Some(until);
                     }
@@ -1425,7 +1498,10 @@ impl CaptureTask {
             Some(along) if self.conn.peer_supports_edge_coordinate(handle) => ProtoEvent::EnterAt {
                 pos: opposite_pos,
                 serial: self.enter.serial(),
-                along,
+                along: self
+                    .edge_maps
+                    .get(&handle)
+                    .map_or(along, |map| map.toward_peer(along)),
             },
             _ => ProtoEvent::Enter {
                 pos: opposite_pos,
@@ -2633,6 +2709,7 @@ mod capture_handle_tests {
             leave_hook: None,
             sensitivity: 100,
             fingerprint: None,
+            edge_mapping: Default::default(),
         };
 
         let modern = ClientManager::default();
@@ -2659,6 +2736,55 @@ mod capture_handle_tests {
             task.enter_event(legacy_handle, ProtoPosition::Right),
             ProtoEvent::Enter { .. }
         ));
+    }
+
+    #[test]
+    fn a_literal_edge_map_converts_the_entry_coordinate() {
+        use crate::config::ConfigClient;
+        use lan_mouse_ipc::{DisplayRect, EdgeMapping};
+        use lan_mouse_proto::{CAPABILITIES, Position as ProtoPosition};
+
+        let manager = ClientManager::default();
+        let handle = manager.add_with_config(ConfigClient {
+            ips: std::collections::HashSet::new(),
+            hostname: None,
+            port: 4242,
+            pos: lan_mouse_ipc::Position::Right,
+            active: true,
+            enter_hook: None,
+            leave_hook: None,
+            sensitivity: 100,
+            fingerprint: None,
+            edge_mapping: Default::default(),
+        });
+        manager.set_peer_hello(handle, Some(*b"fork0000"), 1, CAPABILITIES, None);
+        let mut task = capture_task_with_manager(vec![], manager);
+        let rect = |width, height| DisplayRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // 1440 px tall here, a 1080 px tall peer whose top is 200 px lower.
+        let map = crate::edge_map::LiteralEdge::new(
+            EdgeMapping::Literal { offset: 200 },
+            lan_mouse_ipc::Position::Right,
+            &[rect(2560, 1440)],
+            &[rect(1920, 1080)],
+        );
+        task.set_edge_map(handle, map);
+        task.enter_along = Some(740.0 / 1440.0);
+        task.enter.begin(Instant::now(), Duration::from_secs(2));
+        match task.enter_event(handle, ProtoPosition::Left) {
+            ProtoEvent::EnterAt { along, .. } => assert!((along - 0.5).abs() < 1e-4, "{along}"),
+            other => panic!("expected EnterAt, got {other:?}"),
+        }
+        // Back to proportional: the fraction goes out unchanged.
+        task.set_edge_map(handle, None);
+        match task.enter_event(handle, ProtoPosition::Left) {
+            ProtoEvent::EnterAt { along, .. } => assert_eq!(along, 740.0 / 1440.0),
+            other => panic!("expected EnterAt, got {other:?}"),
+        }
     }
 
     /// The retry timer may be 25-100 ms away, so the first input after a lost

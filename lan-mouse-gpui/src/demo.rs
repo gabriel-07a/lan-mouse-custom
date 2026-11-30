@@ -9,7 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use lan_mouse_ipc::{
     AppVersion, ClientConfig, ClientState, DeviceView, DirectionPolicy, DiscoveredDevice,
-    FrontendEvent, HistoryEntry, LinkKind, PeerCompatibility, PendingView, Position, Status,
+    DisplayRect, EdgeMapping, FrontendEvent, HistoryEntry, LinkKind, PeerCompatibility,
+    PendingView, Position, Status,
 };
 
 pub(crate) fn enabled() -> bool {
@@ -24,6 +25,10 @@ pub(crate) fn page() -> Option<&'static str> {
         "settings" => Some("settings"),
         // the Devices page with the Add device dialog open
         "add" => Some("add"),
+        // the Devices page with the screen layout editor open (literal and
+        // proportional)
+        "layout" => Some("layout"),
+        "layout-proportional" => Some("layout-proportional"),
         _ => None,
     }
 }
@@ -75,6 +80,25 @@ pub(crate) fn events() -> Vec<FrontendEvent> {
 
     let mut bidirectional = connected(166, 3);
     bidirectional.incoming_addr = Some(SocketAddr::new(ip(166), 51544));
+    // A desktop with a 1080p monitor next to a taller 1440p one.
+    bidirectional.peer_displays = vec![
+        DisplayRect {
+            x: 0,
+            y: 180,
+            width: 1920,
+            height: 1080,
+        },
+        DisplayRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+    ];
+    let mut desktop = config("DESKTOP-GABRIEL", 166, Position::Right, &fp(1));
+    if page() == Some("layout") {
+        desktop.edge_mapping = EdgeMapping::Literal { offset: -260 };
+    }
 
     let mut old_version = connected(20, 41);
     old_version.peer_app_version = AppVersion::parse("0.2.18");
@@ -98,11 +122,7 @@ pub(crate) fn events() -> Vec<FrontendEvent> {
     };
 
     let clients = vec![
-        (
-            0,
-            config("DESKTOP-GABRIEL", 166, Position::Right, &fp(1)),
-            bidirectional,
-        ),
+        (0, desktop, bidirectional),
         (
             1,
             config(
@@ -212,5 +232,20 @@ pub(crate) fn events() -> Vec<FrontendEvent> {
         FrontendEvent::PortChanged(4242, None),
         FrontendEvent::CaptureStatus(Status::Enabled),
         FrontendEvent::EmulationStatus(Status::Enabled),
+        // A laptop panel (scaled) left of a 1440p monitor, lower edge offset.
+        FrontendEvent::LocalDisplays(vec![
+            DisplayRect {
+                x: 0,
+                y: 236,
+                width: 1536,
+                height: 960,
+            },
+            DisplayRect {
+                x: 1536,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ]),
     ]
 }

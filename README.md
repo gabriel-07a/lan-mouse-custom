@@ -113,6 +113,9 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
 - Um pacote recebido nunca escreve fora da pasta dele: caminhos com `..`,
   absolutos, com letra de unidade ou nomes que o Windows recusa (`CON`,
   `nul.txt`...) fazem o pacote inteiro ser rejeitado.
+- No Windows, os arquivos recebidos ganham a mesma marca de um download da
+  internet (`Zone.Identifier`): o Windows avisa antes de rodar um programa
+  recebido e o Office abre documentos no Modo de Exibição Protegido.
 - Funciona com o portal do GNOME, com o Wayland data-control (sway, KDE) e no
   Windows (`CF_HDROP`). No X11 só o texto continua sendo compartilhado.
 - Os dois PCs precisam desta versão: para um PC mais antigo a cópia vai sem
@@ -132,6 +135,26 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   `sync_num_lock = false` no `config.toml`.
 - Os dois PCs precisam desta versão; com versões antigas nada muda. Detalhes em
   [DOC.md](DOC.md#keyboard-locks-caps-lock--num-lock).
+
+### Telas: onde o outro PC fica na mesa
+
+- O botão **Telas** no card do dispositivo abre o desenho dos monitores deste
+  PC e do outro, no tamanho real. Arraste o outro PC para o lado onde ele fica;
+  ele gruda na borda mais próxima.
+- **Proporcional** (o padrão, como sempre foi): saindo no meio desta borda, o
+  cursor entra no meio da outra tela, seja qual for o tamanho delas.
+- **Literal**: as telas se encontram exatamente como no desenho, pixel por
+  pixel. Arraste o outro PC ao longo da borda para escolher onde; o trecho
+  verde é por onde o cursor passa, e além das pontas ele entra na ponta mais
+  próxima. Ao arrastar perto de topos, centros ou bases alinhados, ele encaixa.
+- Cada PC configura o seu sentido: o modo literal deste PC vale para o cursor
+  que sai daqui. Fica no `config.toml` como
+  `edge_mapping = { mode = "literal", offset = 120 }` (o `offset` é onde a
+  borda do outro PC começa, em pixels ao longo desta borda).
+- Para desenhar o outro PC, os dois precisam desta versão e estar conectados
+  (eles trocam os monitores pelo protocolo). Sem isso, o desenho mostra uma
+  tela genérica e o modo literal funciona como o proporcional. Detalhes em
+  [DOC.md](DOC.md#screen-layout-and-edge-mapping).
 
 ### Handoff de borda (melhoria posterior)
 

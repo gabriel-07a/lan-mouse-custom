@@ -286,6 +286,36 @@ keyboard in use.
 On GNOME the first injection may need the RemoteDesktop portal consent, like
 the first input received from a peer.
 
+## Screen layout and edge mapping
+
+Each crossing coordinate on the wire (`EnterAt` / `LeaveAt` `along`) is a
+fraction of the *sender's* desktop edge (its bounding box over all monitors:
+0.0 = top/left, 1.0 = bottom/right). Passed through unchanged, leaving at the
+middle of one desktop enters at the middle of the other: the **proportional**
+mapping, the default.
+
+- **Layout exchange**: peers that advertise `DISPLAY_LAYOUT` send their
+  monitors every 3 s as `Display { generation, index, count, x, y, width,
+  height }` events (one per monitor, at most 16; `generation` changes with the
+  layout so parts of two layouts never mix), over the outgoing connection when
+  there is one, otherwise as replies on the incoming session. The monitors come
+  from the capture backend, in the coordinates its crossing fractions use:
+  portal zones (libei), `xdg_output` logical geometry (layer-shell), or
+  `EnumDisplayMonitors` physical pixels (Windows). The frontend gets them as
+  `ClientState::peer_displays` and `FrontendEvent::LocalDisplays`.
+- **Literal mapping**: `edge_mapping = { mode = "literal", offset = N }` on a
+  client places the peer's desktop pixel for pixel next to this one, its edge
+  starting `N` pixels along this desktop's edge (negative: before it). The
+  capture converts its own fraction to the peer's before sending `EnterAt`
+  and the peer's `LeaveAt` fraction back to its own, so the peer needs no
+  knowledge of the mapping. A crossing beyond the shared stretch enters at its
+  nearest end. Without both layouts the mapping falls back to proportional.
+- **Per direction**: like `position`, the mapping is configured on each PC for
+  the pointer leaving it.
+- **Editor**: the GUI's **Screens** button draws both desktops to scale; the
+  peer is dragged to a side (and, in the literal mode, along it) and saved as
+  `UpdatePosition` + `UpdateEdgeMapping`.
+
 ## Symmetric roles
 Every instance runs both a listener and an outgoing connection, so *server* and
 *client* above only describe who initiates a given DTLS session — not a fixed

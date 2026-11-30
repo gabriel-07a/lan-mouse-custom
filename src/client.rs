@@ -43,6 +43,7 @@ impl ClientManager {
             leave_cmd: config_client.leave_hook,
             sensitivity: config_client.sensitivity,
             fingerprint: config_client.fingerprint,
+            edge_mapping: config_client.edge_mapping,
         };
         // Lan Mouse is IPv4-only: an AAAA address in the config must not show up
         // in the UI (see update_ips).
@@ -415,6 +416,36 @@ impl ClientManager {
         }
     }
 
+    /// update how a crossing point maps onto the client's edge
+    pub(crate) fn set_edge_mapping(
+        &self,
+        handle: ClientHandle,
+        mapping: lan_mouse_ipc::EdgeMapping,
+    ) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((c, _)) if c.edge_mapping != mapping => {
+                c.edge_mapping = mapping;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// record the monitors the peer shared; `true` when they changed
+    pub(crate) fn set_peer_displays(
+        &self,
+        handle: ClientHandle,
+        displays: Vec<lan_mouse_ipc::DisplayRect>,
+    ) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((_, s)) if s.peer_displays != displays => {
+                s.peer_displays = displays;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn get_sensitivity(&self, handle: ClientHandle) -> u16 {
         self.clients
             .borrow()
@@ -749,6 +780,7 @@ mod tests {
             leave_hook: None,
             sensitivity: 100,
             fingerprint: None,
+            edge_mapping: Default::default(),
         }
     }
 

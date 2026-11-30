@@ -182,6 +182,11 @@ pub(crate) enum EmulationEvent {
         addr: SocketAddr,
         locks: crate::lock_sync::Locks,
     },
+    /// A peer sent part of its monitor layout on an incoming connection.
+    RemoteDisplay {
+        addr: SocketAddr,
+        part: crate::edge_map::DisplayPart,
+    },
 }
 
 /// Addresses of every live incoming session of \`fingerprint\`.
@@ -232,6 +237,8 @@ enum EmulationRequest {
     SetAbsoluteSensitivity(u16),
     /// Send this machine's keyboard lock state to an incoming peer.
     SendLocks(SocketAddr, crate::lock_sync::Locks),
+    /// share this machine's monitor layout with the incoming peer
+    SendDisplays(SocketAddr, Vec<ProtoEvent>),
     /// Inject a press and release of each of these keys locally (lock sync).
     TapKeys(Vec<u32>),
     /// Walk the local pointer into this edge (hotkey / "go to" on a desktop
@@ -401,6 +408,15 @@ impl Emulation {
     pub(crate) fn send_locks(&self, addr: SocketAddr, locks: crate::lock_sync::Locks) {
         self.request_tx
             .send(EmulationRequest::SendLocks(addr, locks))
+            .ok()
+            .unwrap_or_default();
+    }
+
+    /// Share this machine's monitor layout with the incoming peer at `addr`.
+    /// The caller checks that the peer advertised the display layout.
+    pub(crate) fn send_displays(&self, addr: SocketAddr, events: Vec<ProtoEvent>) {
+        self.request_tx
+            .send(EmulationRequest::SendDisplays(addr, events))
             .ok()
             .unwrap_or_default();
     }
@@ -802,6 +818,14 @@ impl ListenTask {
                                     .ok()
                                     .unwrap_or_default();
                             }
+                            event @ ProtoEvent::Display { .. } => {
+                                if let Some(part) = crate::edge_map::DisplayPart::from_event(event) {
+                                    self.event_tx
+                                        .send(EmulationEvent::RemoteDisplay { addr, part })
+                                        .ok()
+                                        .unwrap_or_default();
+                                }
+                            }
                             // Echo only: a probe must never touch the
                             // emulation or the hand-off state.
                             ProtoEvent::LatencyProbe(seq) => {
@@ -953,6 +977,11 @@ impl ListenTask {
                         self.listener
                             .reply(addr, ProtoEvent::LockState { known: locks.known, on: locks.on })
                             .await
+                    }
+                    EmulationRequest::SendDisplays(addr, events) => {
+                        for event in events {
+                            self.listener.reply(addr, event).await;
+                        }
                     }
                     EmulationRequest::TapKeys(keys) => self.emulation_proxy.tap_keys(&keys),
                     EmulationRequest::PushPointer(pos) => push = Some(PointerPush::new(pos)),

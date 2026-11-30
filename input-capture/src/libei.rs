@@ -306,6 +306,12 @@ async fn update_barriers(
         .await?
         .response()?;
     log::debug!("zones: {zones:?}");
+    crate::publish_displays(zones.regions().iter().map(|r| crate::DisplayRect {
+        x: r.x_offset(),
+        y: r.y_offset(),
+        width: r.width(),
+        height: r.height(),
+    }));
 
     let (barriers, id_map) = select_barriers(&zones, active_clients, next_barrier_id);
     log::debug!("barriers: {barriers:?}");

@@ -35,6 +35,6 @@ for page in ${GUI_PAGES:-devices network settings add}; do
 done
 INNER
     chmod +x "$inner"
-    GNOME_HEADLESS_SIZE="$size" "$repo/scripts/gnome-headless.sh" "$inner" 2>/dev/null | grep -E '^(devices|network|settings|add) ' || true
+    GNOME_HEADLESS_SIZE="$size" "$repo/scripts/gnome-headless.sh" "$inner" 2>/dev/null | grep -E '^(devices|network|settings|add|layout[a-z-]*) ' || true
     rm -f "$inner"
 done
