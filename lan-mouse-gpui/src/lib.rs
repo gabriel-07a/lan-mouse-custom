@@ -2078,7 +2078,6 @@ impl Dashboard {
         } else {
             (GREEN, 0x173225)
         };
-        let position = peer.position;
         let sensitivity = peer.sensitivity;
         // Outgoing sensitivity only matters when this machine may control the
         // peer. A purely receiving client (the other PC drives this one) would
@@ -2105,7 +2104,6 @@ impl Dashboard {
             .layout_editor
             .as_ref()
             .is_some_and(|editor| editor.members.contains(&peer.primary));
-        let position_members = peer.members.clone();
         let sensitivity_down_members = peer.members.clone();
         let sensitivity_up_members = peer.members.clone();
         let delete_members = peer.members.clone();
@@ -2316,46 +2314,6 @@ impl Dashboard {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child({
-                        // Clearly labelled side selector. Changing the side used
-                        // to be hidden behind a button that silently cycled
-                        // left -> right -> top -> bottom.
-                        let mut sides: Vec<gpui::AnyElement> = Vec::new();
-                        for side in SIDES {
-                            let side_members = position_members.clone();
-                            let is_current = side == position;
-                            sides.push(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "side-{}-{primary}",
-                                        position_label(side)
-                                    )))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(if is_current { 0x1b2a3a } else { 0x1d222a }))
-                                    .text_color(rgb(if is_current { ACCENT } else { TEXT }))
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .child(self.tr(position_label(side)))
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.set_position(&side_members, side)
-                                    }))
-                                    .into_any_element(),
-                            );
-                        }
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(self.tr("Side")),
-                            )
-                            .children(sides)
-                    })
                     .child(self.action_button(
                         "layout-client",
                         self.tr("Screens"),
@@ -3168,30 +3126,21 @@ impl Dashboard {
                             .text_color(rgb(MUTED))
                             .child(self.tr("the other PC is on the")),
                     )
-                    .children(
-                        [
-                            Position::Left,
-                            Position::Right,
-                            Position::Top,
-                            Position::Bottom,
-                        ]
-                        .into_iter()
-                        .map(|side| {
-                            let selected = dialog.position == side;
-                            self.action_button(
-                                SharedString::from(format!("add-pos-{}", position_label(side))),
-                                self.tr(position_label(side)),
-                                if selected { 0x1b2a3a } else { 0x1d2430 },
-                                if selected { ACCENT } else { TEXT },
-                                cx,
-                                move |this, _, _, _| {
-                                    if let Some(dialog) = this.add_dialog.as_mut() {
-                                        dialog.position = side;
-                                    }
-                                },
-                            )
-                        }),
-                    ),
+                    .children(SIDES.into_iter().map(|side| {
+                        let selected = dialog.position == side;
+                        self.action_button(
+                            SharedString::from(format!("add-pos-{}", position_label(side))),
+                            self.tr(position_label(side)),
+                            if selected { 0x1b2a3a } else { 0x1d2430 },
+                            if selected { ACCENT } else { TEXT },
+                            cx,
+                            move |this, _, _, _| {
+                                if let Some(dialog) = this.add_dialog.as_mut() {
+                                    dialog.position = side;
+                                }
+                            },
+                        )
+                    })),
             )
             .child(
                 div()
