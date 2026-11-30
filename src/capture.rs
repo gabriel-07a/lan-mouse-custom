@@ -162,6 +162,8 @@ pub(crate) enum ICaptureEvent {
     RemoteLocks(CaptureHandle, crate::lock_sync::Locks),
     /// A peer sent part of its monitor layout on the outgoing connection.
     RemoteDisplay(CaptureHandle, crate::edge_map::DisplayPart),
+    /// A peer said where it placed this PC, on the outgoing connection.
+    RemotePlacement(CaptureHandle, crate::edge_map::Placement),
     /// A switch hotkey was typed while driving `from` (see
     /// [`crate::switch_hotkey`]); the service picks the target PC.
     Switch {
@@ -216,8 +218,9 @@ enum CaptureRequest {
     SetDragAcross(lan_mouse_ipc::DragAcross),
     /// send this machine's keyboard lock state to the client
     SendLocks(CaptureHandle, crate::lock_sync::Locks),
-    /// share this machine's monitor layout with the client
-    SendDisplays(CaptureHandle, Vec<ProtoEvent>),
+    /// send extension events (monitor layout, placement) to the client when
+    /// it advertised the capability bit
+    SendEvents(CaptureHandle, u32, Vec<ProtoEvent>),
     /// pixel-for-pixel crossing conversion for the client (`None` =
     /// proportional)
     SetEdgeMap(CaptureHandle, Option<crate::edge_map::LiteralEdge>),
@@ -342,11 +345,16 @@ impl Capture {
             .unwrap_or_default();
     }
 
-    /// Share this machine's monitor layout with `handle` (only when the peer
-    /// advertised the display layout extension).
-    pub(crate) fn send_displays(&self, handle: CaptureHandle, events: Vec<ProtoEvent>) {
+    /// Send extension events to `handle` when the peer advertised
+    /// `capability` (legacy peers close the link on an unknown event).
+    pub(crate) fn send_events(
+        &self,
+        handle: CaptureHandle,
+        capability: u32,
+        events: Vec<ProtoEvent>,
+    ) {
         self.request_tx
-            .send(CaptureRequest::SendDisplays(handle, events))
+            .send(CaptureRequest::SendEvents(handle, capability, events))
             .ok()
             .unwrap_or_default();
     }
@@ -1101,17 +1109,14 @@ impl CaptureTask {
         }
     }
 
-    /// Send the monitor layout to a peer that understands it.
-    async fn send_displays(&self, handle: CaptureHandle, events: Vec<ProtoEvent>) {
-        if !self
-            .conn
-            .peer_supports(handle, lan_mouse_proto::capabilities::DISPLAY_LAYOUT)
-        {
+    /// Send extension events to a peer that advertised `capability`.
+    async fn send_events(&self, handle: CaptureHandle, capability: u32, events: Vec<ProtoEvent>) {
+        if !self.conn.peer_supports(handle, capability) {
             return;
         }
         for event in events {
             if let Err(e) = self.conn.send_now(event, handle).await {
-                log::debug!("could not send the monitor layout to client {handle}: {e}");
+                log::debug!("could not send {event} to client {handle}: {e}");
                 return;
             }
         }
@@ -1155,8 +1160,8 @@ impl CaptureTask {
                         // Lock sync works while the capture backend is down
                         // (e.g. a machine that only receives input).
                         CaptureRequest::SendLocks(h, locks) => self.send_locks(h, locks).await,
-                        CaptureRequest::SendDisplays(h, events) => {
-                            self.send_displays(h, events).await
+                        CaptureRequest::SendEvents(h, capability, events) => {
+                            self.send_events(h, capability, events).await
                         }
                         CaptureRequest::SetEdgeMap(h, map) => self.set_edge_map(h, map),
                         CaptureRequest::SuppressLockKeys(until) => {
@@ -1299,7 +1304,14 @@ impl CaptureTask {
                             .unwrap_or_default();
                         continue;
                     }
-                    // So is the peer's monitor layout.
+                    // So are the peer's monitor layout and placement.
+                    if let Some(placement) = crate::edge_map::Placement::from_event(event) {
+                        self.event_tx
+                            .send(ICaptureEvent::RemotePlacement(handle, placement))
+                            .ok()
+                            .unwrap_or_default();
+                        continue;
+                    }
                     if let Some(part) = crate::edge_map::DisplayPart::from_event(event) {
                         self.event_tx
                             .send(ICaptureEvent::RemoteDisplay(handle, part))
@@ -1412,7 +1424,9 @@ impl CaptureTask {
                         self.outgoing_caps.insert(h, caps);
                     }
                     CaptureRequest::SendLocks(h, locks) => self.send_locks(h, locks).await,
-                    CaptureRequest::SendDisplays(h, events) => self.send_displays(h, events).await,
+                    CaptureRequest::SendEvents(h, capability, events) => {
+                        self.send_events(h, capability, events).await
+                    }
                     CaptureRequest::SetEdgeMap(h, map) => self.set_edge_map(h, map),
                     CaptureRequest::SuppressLockKeys(until) => {
                         self.lock_keys_suppressed_until = Some(until);
@@ -2710,6 +2724,7 @@ mod capture_handle_tests {
             sensitivity: 100,
             fingerprint: None,
             edge_mapping: Default::default(),
+            placement_changed_at: None,
         };
 
         let modern = ClientManager::default();
@@ -2756,6 +2771,7 @@ mod capture_handle_tests {
             sensitivity: 100,
             fingerprint: None,
             edge_mapping: Default::default(),
+            placement_changed_at: None,
         });
         manager.set_peer_hello(handle, Some(*b"fork0000"), 1, CAPABILITIES, None);
         let mut task = capture_task_with_manager(vec![], manager);

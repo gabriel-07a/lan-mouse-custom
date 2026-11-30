@@ -86,6 +86,11 @@ pub mod capabilities {
     /// unknown event id, so the event must only be sent when the peer
     /// advertised this bit.
     pub const DISPLAY_LAYOUT: u32 = 1 << 13;
+    /// The peer understands [`super::ProtoEvent::Placement`] and keeps the two
+    /// PCs' placements of each other complementary (left on one side, right on
+    /// the other). Legacy peers close the connection on an unknown event id,
+    /// so the event must only be sent when the peer advertised this bit.
+    pub const PLACEMENT_SYNC: u32 = 1 << 14;
 }
 
 /// Bits of [`ProtoEvent::LockState`].
@@ -105,7 +110,8 @@ pub const CAPABILITIES: u32 = capabilities::ENTER_ACK
     | capabilities::LATENCY_PROBE
     | capabilities::LOCK_SYNC
     | capabilities::CLIPBOARD_FILES
-    | capabilities::DISPLAY_LAYOUT;
+    | capabilities::DISPLAY_LAYOUT
+    | capabilities::PLACEMENT_SYNC;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
@@ -306,6 +312,18 @@ pub enum ProtoEvent {
         width: u16,
         height: u16,
     },
+    /// Where the sender placed the receiver: `pos` is the receiver's side on
+    /// the sender's desk; `literal` selects the pixel-for-pixel crossing with
+    /// the receiver's edge starting `offset` px along the sender's edge.
+    /// `changed_at` (Unix ms) is when the user set it; the newer placement
+    /// wins on both PCs. Only sent to peers advertising
+    /// [`capabilities::PLACEMENT_SYNC`].
+    Placement {
+        pos: Position,
+        literal: bool,
+        offset: i32,
+        changed_at: u64,
+    },
 }
 
 impl Display for ProtoEvent {
@@ -387,6 +405,15 @@ impl Display for ProtoEvent {
                 f,
                 "Display({generation}, {index}/{count}, {width}x{height}+{x}+{y})"
             ),
+            ProtoEvent::Placement {
+                pos,
+                literal,
+                offset,
+                changed_at,
+            } => write!(
+                f,
+                "Placement({pos}, literal={literal}, offset={offset}, at={changed_at})"
+            ),
         }
     }
 }
@@ -417,6 +444,7 @@ pub enum EventType {
     LatencyReply = 22,
     LockState = 23,
     Display = 24,
+    Placement = 25,
 }
 
 impl ProtoEvent {
@@ -449,6 +477,7 @@ impl ProtoEvent {
             ProtoEvent::LatencyReply(_) => EventType::LatencyReply,
             ProtoEvent::LockState { .. } => EventType::LockState,
             ProtoEvent::Display { .. } => EventType::Display,
+            ProtoEvent::Placement { .. } => EventType::Placement,
         }
     }
 }
@@ -610,6 +639,12 @@ impl TryFrom<&[u8]> for ProtoEvent {
                 width: decode_u16(&mut buf)?,
                 height: decode_u16(&mut buf)?,
             }),
+            EventType::Placement => Ok(Self::Placement {
+                pos: decode_u8(&mut buf)?.try_into()?,
+                literal: decode_u8(&mut buf)? != 0,
+                offset: decode_i32(&mut buf)?,
+                changed_at: decode_u64(&mut buf)?,
+            }),
         }
     }
 }
@@ -759,6 +794,17 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                     encode_u16(buf, len, width);
                     encode_u16(buf, len, height);
                 }
+                ProtoEvent::Placement {
+                    pos,
+                    literal,
+                    offset,
+                    changed_at,
+                } => {
+                    encode_u8(buf, len, pos as u8);
+                    encode_u8(buf, len, literal as u8);
+                    encode_i32(buf, len, offset);
+                    encode_u64(buf, len, changed_at);
+                }
             }
         }
         (buf, len)
@@ -781,6 +827,7 @@ decode_impl!(decode_u8, u8);
 decode_impl!(decode_u16, u16);
 decode_impl!(decode_u128, u128);
 decode_impl!(decode_u32, u32);
+decode_impl!(decode_u64, u64);
 decode_impl!(decode_i32, i32);
 decode_impl!(decode_f32, f32);
 decode_impl!(decode_f64, f64);
@@ -802,6 +849,7 @@ encode_impl!(encode_u8, u8);
 encode_impl!(encode_u16, u16);
 encode_impl!(encode_u128, u128);
 encode_impl!(encode_u32, u32);
+encode_impl!(encode_u64, u64);
 encode_impl!(encode_i32, i32);
 encode_impl!(encode_f32, f32);
 encode_impl!(encode_f64, f64);
@@ -887,6 +935,12 @@ mod tests {
                 y: 0x0102_0304,
                 width: 2560,
                 height: 1440,
+            },
+            ProtoEvent::Placement {
+                pos: Position::Bottom,
+                literal: true,
+                offset: -260,
+                changed_at: 0x0102_0304_0506_0708,
             },
             ProtoEvent::Hello {
                 commit: *b"abcdefgh",
@@ -1225,6 +1279,7 @@ mod extra_tests {
         assert_eq!(EventType::LatencyReply as u8, 22);
         assert_eq!(EventType::LockState as u8, 23);
         assert_eq!(EventType::Display as u8, 24);
+        assert_eq!(EventType::Placement as u8, 25);
         assert_eq!(EventType::Ack as u8, 10);
         assert_eq!(EventType::Hello as u8, 11);
         // Clipboard frames reserve 12-15; new events must start at 16.
@@ -1280,6 +1335,7 @@ mod extra_tests {
             capabilities::LOCK_SYNC,
             capabilities::CLIPBOARD_FILES,
             capabilities::DISPLAY_LAYOUT,
+            capabilities::PLACEMENT_SYNC,
         ];
         for bit in bits {
             assert_ne!(bit, 0, "capability bits must be non-zero");
@@ -1307,6 +1363,7 @@ mod extra_tests {
                 | capabilities::LOCK_SYNC
                 | capabilities::CLIPBOARD_FILES
                 | capabilities::DISPLAY_LAYOUT
+                | capabilities::PLACEMENT_SYNC
         );
     }
 

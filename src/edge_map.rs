@@ -159,6 +159,80 @@ impl DisplayPart {
     }
 }
 
+/// Where a PC placed its peer: the peer's side on its desk, the crossing
+/// mapping, and when the user set them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    pub(crate) pos: Position,
+    pub(crate) mapping: EdgeMapping,
+    /// Unix ms
+    pub(crate) changed_at: u64,
+}
+
+impl Placement {
+    pub(crate) fn from_event(event: ProtoEvent) -> Option<Self> {
+        let ProtoEvent::Placement {
+            pos,
+            literal,
+            offset,
+            changed_at,
+        } = event
+        else {
+            return None;
+        };
+        let pos = match pos {
+            lan_mouse_proto::Position::Left => Position::Left,
+            lan_mouse_proto::Position::Right => Position::Right,
+            lan_mouse_proto::Position::Top => Position::Top,
+            lan_mouse_proto::Position::Bottom => Position::Bottom,
+        };
+        let mapping = if literal {
+            EdgeMapping::Literal { offset }
+        } else {
+            EdgeMapping::Proportional
+        };
+        Some(Self {
+            pos,
+            mapping,
+            changed_at,
+        })
+    }
+
+    pub(crate) fn to_event(self) -> ProtoEvent {
+        let (literal, offset) = match self.mapping {
+            EdgeMapping::Literal { offset } => (true, offset),
+            EdgeMapping::Proportional => (false, 0),
+        };
+        ProtoEvent::Placement {
+            pos: match self.pos {
+                Position::Left => lan_mouse_proto::Position::Left,
+                Position::Right => lan_mouse_proto::Position::Right,
+                Position::Top => lan_mouse_proto::Position::Top,
+                Position::Bottom => lan_mouse_proto::Position::Bottom,
+            },
+            literal,
+            offset,
+            changed_at: self.changed_at,
+        }
+    }
+
+    /// The same arrangement seen from the other PC: the opposite side, and
+    /// in the literal mode this PC's edge starting where the other's
+    /// started, negated (both offsets measure one edge against the other).
+    pub(crate) fn mirrored(self) -> Self {
+        Self {
+            pos: self.pos.opposite(),
+            mapping: match self.mapping {
+                EdgeMapping::Literal { offset } => EdgeMapping::Literal {
+                    offset: offset.saturating_neg(),
+                },
+                EdgeMapping::Proportional => EdgeMapping::Proportional,
+            },
+            changed_at: self.changed_at,
+        }
+    }
+}
+
 /// Collects the parts of a peer's layout.
 #[derive(Debug, Default)]
 pub(crate) struct LayoutParts {
@@ -289,6 +363,35 @@ mod tests {
             parts.add(DisplayPart::from_event(new[0]).unwrap()),
             Some(vec![rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)])
         );
+    }
+
+    #[test]
+    fn a_placement_mirrors_onto_the_other_pc() {
+        let placement = Placement {
+            pos: Position::Left,
+            mapping: EdgeMapping::Literal { offset: 200 },
+            changed_at: 1_700_000_000_000,
+        };
+        let back = Placement::from_event(placement.to_event()).unwrap();
+        assert_eq!(back, placement);
+        let mirrored = placement.mirrored();
+        assert_eq!(mirrored.pos, Position::Right);
+        assert_eq!(mirrored.mapping, EdgeMapping::Literal { offset: -200 });
+        assert_eq!(mirrored.changed_at, placement.changed_at);
+        assert_eq!(mirrored.mirrored(), placement);
+        // The two literal maps describe the same pixels from both sides.
+        let a = [rect(0, 0, 2560, 1440)];
+        let b = [rect(0, 0, 1920, 1080)];
+        let from_a = LiteralEdge::new(placement.mapping, Position::Left, &a, &b).unwrap();
+        let from_b = LiteralEdge::new(mirrored.mapping, Position::Right, &b, &a).unwrap();
+        let entering_b = from_a.toward_peer(900.0 / 1440.0);
+        assert!((entering_b - 700.0 / 1080.0).abs() < 1e-4);
+        assert!((from_b.toward_peer(entering_b) - 900.0 / 1440.0).abs() < 1e-4);
+        let proportional = Placement {
+            mapping: EdgeMapping::Proportional,
+            ..placement
+        };
+        assert_eq!(proportional.mirrored().mapping, EdgeMapping::Proportional);
     }
 
     #[test]

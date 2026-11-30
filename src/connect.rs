@@ -1856,6 +1856,7 @@ mod tests {
             sensitivity: 100,
             fingerprint: None,
             edge_mapping: Default::default(),
+            placement_changed_at: None,
         });
         (manager, handle)
     }
@@ -2693,6 +2694,7 @@ mod tests {
                     sensitivity: 100,
                     fingerprint: None,
                     edge_mapping: Default::default(),
+                    placement_changed_at: None,
                 });
                 let conn_a = LanMouseConnection::new(cert_a, manager_a.clone(), 2000);
                 let clipboard_sender_a = conn_a.sender();

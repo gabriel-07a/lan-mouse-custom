@@ -194,6 +194,11 @@ pub struct ClientConfig {
     /// How a crossing point on the shared edge maps onto the other screen.
     #[serde(default)]
     pub edge_mapping: EdgeMapping,
+    /// When the user last set [`Self::pos`] or [`Self::edge_mapping`] (Unix
+    /// ms). Both PCs keep the newer placement of the two, mirrored, so they
+    /// always complement each other. `None`: never set since this existed.
+    #[serde(default)]
+    pub placement_changed_at: Option<u64>,
 }
 
 /// How the point where the pointer crosses the shared edge maps onto the
@@ -239,6 +244,7 @@ impl Default for ClientConfig {
             sensitivity: default_sensitivity(),
             fingerprint: None,
             edge_mapping: EdgeMapping::default(),
+            placement_changed_at: None,
         }
     }
 }

@@ -310,8 +310,15 @@ mapping, the default.
   and the peer's `LeaveAt` fraction back to its own, so the peer needs no
   knowledge of the mapping. A crossing beyond the shared stretch enters at its
   nearest end. Without both layouts the mapping falls back to proportional.
-- **Per direction**: like `position`, the mapping is configured on each PC for
-  the pointer leaving it.
+- **Complementary placements**: when the user sets a position or mapping
+  (`UpdatePosition` / `UpdateEdgeMapping`), the client is stamped with
+  `placement_changed_at` (Unix ms) and the PC sends `Placement { pos,
+  literal, offset, changed_at }` to peers advertising `PLACEMENT_SYNC`, right
+  away and again every 3 s with the layout. A peer whose own placement of
+  this PC is older (or was never set) adopts it mirrored: the opposite side
+  and the negated offset, keeping the sender's stamp so the echo changes
+  nothing. Each PC still converts only the crossings of the pointer leaving
+  it.
 - **Editor**: the GUI's **Screens** button draws both desktops to scale; the
   peer is dragged to a side (and, in the literal mode, along it) and saved as
   `UpdatePosition` + `UpdateEdgeMapping`.

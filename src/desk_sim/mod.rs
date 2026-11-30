@@ -45,6 +45,8 @@ mod network_scenarios;
 #[cfg(test)]
 mod os_scenarios;
 #[cfg(test)]
+mod placement_scenarios;
+#[cfg(test)]
 mod random_walk;
 #[cfg(test)]
 mod scenarios;

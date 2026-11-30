@@ -848,6 +848,7 @@ mod tests {
             sensitivity: 100,
             fingerprint: None,
             edge_mapping: Default::default(),
+            placement_changed_at: None,
         });
         (manager, handle)
     }

@@ -44,6 +44,7 @@ impl ClientManager {
             sensitivity: config_client.sensitivity,
             fingerprint: config_client.fingerprint,
             edge_mapping: config_client.edge_mapping,
+            placement_changed_at: config_client.placement_changed_at,
         };
         // Lan Mouse is IPv4-only: an AAAA address in the config must not show up
         // in the UI (see update_ips).
@@ -431,6 +432,13 @@ impl ClientManager {
         }
     }
 
+    /// record when the user last placed the client (Unix ms)
+    pub(crate) fn set_placement_changed_at(&self, handle: ClientHandle, at: Option<u64>) {
+        if let Some((c, _)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            c.placement_changed_at = at;
+        }
+    }
+
     /// record the monitors the peer shared; `true` when they changed
     pub(crate) fn set_peer_displays(
         &self,
@@ -781,6 +789,7 @@ mod tests {
             sensitivity: 100,
             fingerprint: None,
             edge_mapping: Default::default(),
+            placement_changed_at: None,
         }
     }
 

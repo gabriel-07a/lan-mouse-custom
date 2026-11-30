@@ -44,6 +44,7 @@ fn client_for(
         leave_hook: None,
         sensitivity: 100,
         edge_mapping: Default::default(),
+        placement_changed_at: None,
         fingerprint,
     });
     (manager, handle)

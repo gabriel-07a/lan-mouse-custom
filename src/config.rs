@@ -195,6 +195,8 @@ struct TomlClient {
     /// how a crossing point maps onto this client's edge (proportional when
     /// absent)
     edge_mapping: Option<lan_mouse_ipc::EdgeMapping>,
+    /// when the placement (position, edge_mapping) was last set, Unix ms
+    placement_changed_at: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -593,6 +595,8 @@ pub struct ConfigClient {
     pub fingerprint: Option<String>,
     /// how a crossing point maps onto this client's edge
     pub edge_mapping: lan_mouse_ipc::EdgeMapping,
+    /// when the placement was last set (Unix ms)
+    pub placement_changed_at: Option<u64>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -623,6 +627,7 @@ impl From<TomlClient> for ConfigClient {
             sensitivity,
             fingerprint,
             edge_mapping: toml.edge_mapping.unwrap_or_default(),
+            placement_changed_at: toml.placement_changed_at,
         }
     }
 }
@@ -663,6 +668,7 @@ impl From<ConfigClient> for TomlClient {
             sensitivity,
             fingerprint,
             edge_mapping,
+            placement_changed_at: client.placement_changed_at,
         }
     }
 }
@@ -1524,6 +1530,7 @@ mod tests {
             sensitivity: None,
             fingerprint: None,
             edge_mapping: None,
+            placement_changed_at: None,
         }
     }
 
@@ -1775,6 +1782,7 @@ mod tests {
             sensitivity: None,
             fingerprint: None,
             edge_mapping: None,
+            placement_changed_at: None,
         };
         let matching_ips = HashSet::from(["10.0.0.7".parse().expect("ip")]);
         // absent flag: never auto-connect, even when the peer matches
@@ -1825,6 +1833,7 @@ mod tests {
             sensitivity: None,
             fingerprint: Some(fingerprint.to_string()),
             edge_mapping: None,
+            placement_changed_at: None,
         };
         assert!(client_requests_startup(
             &client,

@@ -23,7 +23,7 @@ use lan_mouse_ipc::{
     FrontendRequest, HistoryEntry, IpcError, IpcListenerCreationError, PendingView, Position,
     Status,
 };
-use lan_mouse_proto::{CAPABILITIES, PROTO_VERSION};
+use lan_mouse_proto::{CAPABILITIES, PROTO_VERSION, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender};
 use log;
 use std::{
@@ -776,14 +776,16 @@ impl Service {
             }
             FrontendRequest::UpdatePosition(handle, pos) => {
                 self.update_pos(handle, pos);
+                self.placement_changed(handle);
                 self.save_config();
             }
             FrontendRequest::UpdateEdgeMapping(handle, mapping) => {
                 if self.client_manager.set_edge_mapping(handle, mapping) {
                     log::info!("client {handle}: crossing mapping {mapping:?}");
                     self.refresh_edge_map(handle);
-                    self.save_config();
                 }
+                self.placement_changed(handle);
+                self.save_config();
                 self.broadcast_client(handle);
             }
             FrontendRequest::UpdateSensitivity(handle, sensitivity) => {
@@ -934,6 +936,7 @@ impl Service {
                 sensitivity: c.sensitivity,
                 fingerprint: c.fingerprint,
                 edge_mapping: c.edge_mapping,
+                placement_changed_at: c.placement_changed_at,
             })
             .collect();
         self.config.set_clients(clients);
@@ -1418,6 +1421,11 @@ impl Service {
             EmulationEvent::RemoteLocks { addr, locks } => {
                 self.apply_remote_locks(locks, &addr.to_string());
             }
+            EmulationEvent::RemotePlacement { addr, placement } => {
+                if let Some(handle) = self.client_for_incoming(addr) {
+                    self.apply_peer_placement(handle, placement);
+                }
+            }
             EmulationEvent::RemoteDisplay { addr, part } => {
                 if let Some(handle) = self.client_for_incoming(addr) {
                     self.add_peer_display(handle, part);
@@ -1537,6 +1545,9 @@ impl Service {
                 self.apply_remote_locks(locks, &format!("client {handle}"));
             }
             ICaptureEvent::RemoteDisplay(handle, part) => self.add_peer_display(handle, part),
+            ICaptureEvent::RemotePlacement(handle, placement) => {
+                self.apply_peer_placement(handle, placement)
+            }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
                 self.cursor_hide.leave(handle);
@@ -1705,30 +1716,124 @@ impl Service {
                 self.refresh_edge_map(handle);
             }
         }
-        if self.local_displays.is_empty() {
+        let displays =
+            crate::edge_map::display_events(self.display_generation, &self.local_displays);
+        for handle in self.client_manager.registered_clients() {
+            if !displays.is_empty() {
+                self.send_extension(
+                    handle,
+                    lan_mouse_proto::capabilities::DISPLAY_LAYOUT,
+                    displays.clone(),
+                );
+            }
+            // Repeated like the layout, so a peer that was offline when the
+            // user moved it catches up once it connects.
+            if let Some(placement) = self.placement(handle) {
+                self.send_extension(
+                    handle,
+                    lan_mouse_proto::capabilities::PLACEMENT_SYNC,
+                    vec![placement.to_event()],
+                );
+            }
+        }
+    }
+
+    /// Send extension events to a peer that advertised `capability`, over
+    /// the outgoing connection when there is one, otherwise as replies on
+    /// its incoming session.
+    fn send_extension(&self, handle: ClientHandle, capability: u32, events: Vec<ProtoEvent>) {
+        let Some((_, state)) = self.client_manager.get_state(handle) else {
+            return;
+        };
+        if state.active_addr.is_some() {
+            self.capture.send_events(handle, capability, events);
             return;
         }
-        let events = crate::edge_map::display_events(self.display_generation, &self.local_displays);
-        for handle in self.client_manager.registered_clients() {
-            let Some((_, state)) = self.client_manager.get_state(handle) else {
+        let Some(addr) = state.incoming_addr else {
+            return;
+        };
+        let supported = self
+            .incoming_peer_caps
+            .read()
+            .expect("lock")
+            .get(&addr)
+            .is_some_and(|caps| caps & capability != 0);
+        if supported {
+            self.emulation.send_events(addr, events);
+        }
+    }
+
+    /// Where this PC placed `handle`, when the user ever set it.
+    fn placement(&self, handle: ClientHandle) -> Option<crate::edge_map::Placement> {
+        let (config, _) = self.client_manager.get_state(handle)?;
+        Some(crate::edge_map::Placement {
+            pos: config.pos,
+            mapping: config.edge_mapping,
+            changed_at: config.placement_changed_at?,
+        })
+    }
+
+    /// The user just placed `handle`: stamp it, so this placement wins over
+    /// the peer's older one, and tell the peer right away.
+    fn placement_changed(&mut self, handle: ClientHandle) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.client_manager
+            .set_placement_changed_at(handle, Some(now));
+        if let Some(placement) = self.placement(handle) {
+            self.send_extension(
+                handle,
+                lan_mouse_proto::capabilities::PLACEMENT_SYNC,
+                vec![placement.to_event()],
+            );
+        }
+    }
+
+    /// The peer said where it placed this PC. When that is newer than our
+    /// own placement of it, adopt it mirrored (the opposite side), so the two
+    /// PCs always complement each other.
+    fn apply_peer_placement(
+        &mut self,
+        handle: ClientHandle,
+        placement: crate::edge_map::Placement,
+    ) {
+        let mirrored = placement.mirrored();
+        let handles = match self.client_manager.fingerprint(handle) {
+            Some(fingerprint) => self
+                .client_manager
+                .all_handles_for_fingerprint(&fingerprint),
+            None => vec![handle],
+        };
+        let mut changed = false;
+        for h in handles {
+            let Some((config, _)) = self.client_manager.get_state(h) else {
                 continue;
             };
-            if state.active_addr.is_some() {
-                self.capture.send_displays(handle, events.clone());
+            if config
+                .placement_changed_at
+                .is_some_and(|ours| ours >= placement.changed_at)
+            {
                 continue;
             }
-            let Some(addr) = state.incoming_addr else {
-                continue;
-            };
-            let supported = self
-                .incoming_peer_caps
-                .read()
-                .expect("lock")
-                .get(&addr)
-                .is_some_and(|caps| caps & lan_mouse_proto::capabilities::DISPLAY_LAYOUT != 0);
-            if supported {
-                self.emulation.send_displays(addr, events.clone());
+            log::info!(
+                "client {h}: the other PC placed this one {}; placing it {} ({:?})",
+                placement.pos,
+                mirrored.pos,
+                mirrored.mapping
+            );
+            self.client_manager
+                .set_placement_changed_at(h, Some(placement.changed_at));
+            self.client_manager.set_edge_mapping(h, mirrored.mapping);
+            if config.pos != mirrored.pos {
+                self.update_pos(h, mirrored.pos);
             }
+            self.refresh_edge_map(h);
+            self.broadcast_client(h);
+            changed = true;
+        }
+        if changed {
+            self.save_config();
         }
     }
 

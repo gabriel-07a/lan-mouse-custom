@@ -187,6 +187,11 @@ pub(crate) enum EmulationEvent {
         addr: SocketAddr,
         part: crate::edge_map::DisplayPart,
     },
+    /// A peer said where it placed this PC, on an incoming connection.
+    RemotePlacement {
+        addr: SocketAddr,
+        placement: crate::edge_map::Placement,
+    },
 }
 
 /// Addresses of every live incoming session of \`fingerprint\`.
@@ -237,8 +242,9 @@ enum EmulationRequest {
     SetAbsoluteSensitivity(u16),
     /// Send this machine's keyboard lock state to an incoming peer.
     SendLocks(SocketAddr, crate::lock_sync::Locks),
-    /// share this machine's monitor layout with the incoming peer
-    SendDisplays(SocketAddr, Vec<ProtoEvent>),
+    /// send extension events (monitor layout, placement) to the incoming
+    /// peer; the caller checked its capabilities
+    SendEvents(SocketAddr, Vec<ProtoEvent>),
     /// Inject a press and release of each of these keys locally (lock sync).
     TapKeys(Vec<u32>),
     /// Walk the local pointer into this edge (hotkey / "go to" on a desktop
@@ -412,11 +418,11 @@ impl Emulation {
             .unwrap_or_default();
     }
 
-    /// Share this machine's monitor layout with the incoming peer at `addr`.
-    /// The caller checks that the peer advertised the display layout.
-    pub(crate) fn send_displays(&self, addr: SocketAddr, events: Vec<ProtoEvent>) {
+    /// Send extension events to the incoming peer at `addr`. The caller
+    /// checks that the peer advertised the matching capability.
+    pub(crate) fn send_events(&self, addr: SocketAddr, events: Vec<ProtoEvent>) {
         self.request_tx
-            .send(EmulationRequest::SendDisplays(addr, events))
+            .send(EmulationRequest::SendEvents(addr, events))
             .ok()
             .unwrap_or_default();
     }
@@ -818,6 +824,14 @@ impl ListenTask {
                                     .ok()
                                     .unwrap_or_default();
                             }
+                            event @ ProtoEvent::Placement { .. } => {
+                                if let Some(placement) = crate::edge_map::Placement::from_event(event) {
+                                    self.event_tx
+                                        .send(EmulationEvent::RemotePlacement { addr, placement })
+                                        .ok()
+                                        .unwrap_or_default();
+                                }
+                            }
                             event @ ProtoEvent::Display { .. } => {
                                 if let Some(part) = crate::edge_map::DisplayPart::from_event(event) {
                                     self.event_tx
@@ -978,7 +992,7 @@ impl ListenTask {
                             .reply(addr, ProtoEvent::LockState { known: locks.known, on: locks.on })
                             .await
                     }
-                    EmulationRequest::SendDisplays(addr, events) => {
+                    EmulationRequest::SendEvents(addr, events) => {
                         for event in events {
                             self.listener.reply(addr, event).await;
                         }

@@ -168,10 +168,14 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   pixel. Arraste o outro PC ao longo da borda para escolher onde; o trecho
   verde é por onde o cursor passa, e além das pontas ele entra na ponta mais
   próxima. Ao arrastar perto de topos, centros ou bases alinhados, ele encaixa.
-- Cada PC configura o seu sentido: o modo literal deste PC vale para o cursor
-  que sai daqui. Fica no `config.toml` como
+- Os dois PCs sempre se complementam: ao salvar o Telas num PC (outro PC à
+  esquerda, por exemplo), o outro passa a ter este à direita, com o mesmo
+  encontro das telas no modo literal. Vale a última mudança feita em qualquer
+  um dos dois; um PC desligado na hora se acerta quando conectar. Fica no
+  `config.toml` como `position`,
   `edge_mapping = { mode = "literal", offset = 120 }` (o `offset` é onde a
-  borda do outro PC começa, em pixels ao longo desta borda).
+  borda do outro PC começa, em pixels ao longo desta borda) e
+  `placement_changed_at` (quando foi mudado).
 - Para desenhar o outro PC, os dois precisam desta versão e estar conectados
   (eles trocam os monitores pelo protocolo). Sem isso, o desenho mostra uma
   tela genérica e o modo literal funciona como o proporcional. Detalhes em
