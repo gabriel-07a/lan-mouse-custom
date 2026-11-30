@@ -794,20 +794,23 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
         CliSubcommand::CollectLogs => {
             tx.request(FrontendRequest::CollectLogs).await?;
             // The peers answer as their logs arrive; a few MB over the link
-            // take seconds. Stop once nothing more came for a while.
+            // take seconds. Stop once no report came for a while: the
+            // service keeps sending state updates, which do not count.
             let mut peers = 0;
-            loop {
-                match rx.next_event(Some(COLLECT_LOGS_QUIET)).await? {
+            let mut last_report = Instant::now();
+            while last_report.elapsed() < COLLECT_LOGS_QUIET {
+                match rx.next_event(Some(Duration::from_secs(1))).await? {
                     Some(FrontendEvent::DiagnosticReport(path)) => {
                         println!("this PC: {path}");
+                        last_report = Instant::now();
                     }
                     Some(FrontendEvent::PeerReport { peer, path }) => {
                         println!("{peer}: {path}");
                         peers += 1;
+                        last_report = Instant::now();
                     }
                     Some(FrontendEvent::Error(e)) => eprintln!("{e}"),
-                    Some(_) => {}
-                    None => break,
+                    Some(_) | None => {}
                 }
             }
             if peers == 0 {
