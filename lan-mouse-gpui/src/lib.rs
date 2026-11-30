@@ -592,6 +592,9 @@ fn report_dir_of(path: &str) -> Option<String> {
         .map(|dir| dir.display().to_string())
 }
 
+/// Round trip above which the card warns that the cursor will lag.
+const SLOW_RTT_MS: u32 = 10;
+
 /// Sides a peer can be placed on, in the order shown in the UI.
 const SIDES: [Position; 4] = [
     Position::Left,
@@ -1984,6 +1987,15 @@ impl Dashboard {
             return div().into_any_element();
         };
         let action = row_action(state, peer.active);
+        // A slow round trip is felt as the cursor lagging on the other PC:
+        // say so while it happens, so it is not mistaken for a Lan Mouse bug.
+        let slow_link = matches!(
+            state,
+            LinkState::Connected | LinkState::ConnectedBidirectional | LinkState::ConnectedDegraded
+        )
+        .then_some(peer.rtt_ms)
+        .flatten()
+        .filter(|rtt| *rtt > SLOW_RTT_MS);
         let version_mismatch = peer
             .peer_commit
             .is_some_and(|peer_commit| peer_commit != self.local_commit);
@@ -2236,6 +2248,22 @@ impl Dashboard {
                             .truncate()
                             .child(detail),
                     )
+                    .when_some(slow_link, |this, rtt| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(rgb(AMBER))
+                                .child(match self.language {
+                                    Language::PortugueseBrazil => format!(
+                                        "Rede lenta agora: RTT {rtt} ms. Acima de {SLOW_RTT_MS} ms o cursor no outro PC atrasa; no Wi-Fi, cabo ou ponto de acesso fixo ajudam."
+                                    ),
+                                    Language::English => format!(
+                                        "Slow network right now: RTT {rtt} ms. Above {SLOW_RTT_MS} ms the cursor on the other PC lags; on Wi-Fi, a cable or a fixed access point helps."
+                                    ),
+                                }),
+                        )
+                    })
                     .when(version_mismatch, |this| {
                         this.child(
                             div()

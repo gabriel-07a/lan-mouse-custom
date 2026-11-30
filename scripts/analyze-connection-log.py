@@ -132,6 +132,7 @@ def main():
                 best = c
         return best
 
+    spikes = [r for r in recs if r["kind"] == "rtt.spike"]
     slow = [r for r in receivers if r.get("slow")]
     print(f"{len(receivers)} hand-offs received, {len(slow)} with stalls "
           f"({100 * len(slow) / max(1, len(receivers)):.0f}%); "
@@ -154,6 +155,10 @@ def main():
                       f"OS queue max {ctrl.get('os_queue_max_ms')} ms")
             print(f"  sent     : {snd.get('events')} packets, gap max {fmt_ms(snd.get('gap_max_us'))} ms; "
                   f"send max {snd.get('work_max_us')} µs; Enter->Ack {fmt_ms(ctrl.get('enter_ack_us'))} ms")
+        near = [r for r in spikes if -4e6 <= r["ts_us"] - rec["ts_us"] <= 1e6]
+        if near:
+            print(f"  rtt      : {len(near)} slow round trips around it, worst "
+                  f"{max(r['rtt_ms'] for r in near)} ms (the network: the cursor lags)")
         print(f"  verdict  : {verdict(rec, ctrl)}")
         print()
 
@@ -176,6 +181,14 @@ def main():
             latest[r["_file"]] = r
         for path, r in latest.items():
             print(f"  {path}: wifi {json.dumps(r.get('wifi'))}; {r.get('tuning')}")
+    if spikes:
+        print("round trips over 15 ms (rtt.spike):")
+        by_file = {}
+        for r in spikes:
+            by_file.setdefault(r["_file"], []).append(r["rtt_ms"])
+        for path, rtts in by_file.items():
+            rtts.sort()
+            print(f"  {path}: {len(rtts)}, median {rtts[len(rtts) // 2]} ms, worst {rtts[-1]} ms")
     stalls = [r for r in recs if r["kind"] == "loop.stall"]
     if stalls:
         by_file = {}

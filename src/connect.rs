@@ -129,6 +129,8 @@ struct ConnCtx {
 struct LinkMeters {
     probes: crate::latency::ProbeTracker,
     send_cadence: crate::latency::CadenceMeter,
+    /// round trips over the spike threshold written to the connection log
+    spikes: crate::latency::SpikeLimiter,
 }
 
 /// Permission bits last announced to one peer, and when.
@@ -1607,7 +1609,21 @@ async fn receive_loop(ctx: ConnCtx, handle: ClientHandle, active: ActiveConnecti
                     }
                     ProtoEvent::LatencyReply(seq) => {
                         if let Some(meters) = ctx.latency.borrow_mut().get_mut(&handle) {
-                            meters.probes.complete(seq, Instant::now());
+                            let now = Instant::now();
+                            if let Some(rtt) = meters.probes.complete(seq, now) {
+                                // a slow round trip is the lag a person feels:
+                                // keep each one with its time
+                                if rtt >= crate::latency::RTT_SPIKE && meters.spikes.allow(now) {
+                                    crate::conn_log::record(
+                                        "rtt.spike",
+                                        serde_json::json!({
+                                            "client": handle,
+                                            "peer": addr.to_string(),
+                                            "rtt_ms": (rtt.as_secs_f64() * 10_000.0).round() / 10.0,
+                                        }),
+                                    );
+                                }
+                            }
                         }
                     }
                     // The listener is the responder for permission requests

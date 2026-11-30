@@ -147,6 +147,10 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   `lan-mouse-custom cli collect-logs`) salva o relatório deste PC e busca o
   do outro pelo próprio link criptografado, inclusive do Windows, sem
   precisar mandar arquivo. **Abrir pasta dos relatórios** mostra os dois.
+- Quando o RTT passa de 10 ms, o card do dispositivo avisa "Rede lenta
+  agora": acima disso o cursor no outro PC atrasa, e no Wi-Fi a causa quase
+  sempre é a rede (picos de 40–120 ms até o roteador), não o Lan Mouse. Cada
+  pico acima de 15 ms fica no registro com o horário (`rtt.spike`).
 - `scripts/analyze-connection-log.py <arquivos>` junta os dois lados e
   aponta, em cada handoff lento, se foi a mão que parou, o PC que manda
   ou a rede.

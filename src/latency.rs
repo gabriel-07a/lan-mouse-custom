@@ -49,6 +49,35 @@ const LOOP_STALLS_LOGGED_PER_REPORT: u32 = 30;
 /// At most one report per this interval, so a busy period cannot flood the log.
 const LOOP_LAG_REPORT_EVERY: Duration = Duration::from_secs(10);
 
+/// A probe round trip this slow is written to the connection log
+/// (`rtt.spike`): above ~10 ms the cursor on the other PC feels behind.
+pub(crate) const RTT_SPIKE: Duration = Duration::from_millis(15);
+
+/// Lets at most [`SpikeLimiter::PER_WINDOW`] spikes per window through, so a
+/// bad Wi-Fi minute (4 probes per second) cannot flood the log.
+#[derive(Debug, Default)]
+pub(crate) struct SpikeLimiter {
+    window_start: Option<Instant>,
+    count: u32,
+}
+
+impl SpikeLimiter {
+    const WINDOW: Duration = Duration::from_secs(10);
+    const PER_WINDOW: u32 = 20;
+
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        match self.window_start {
+            Some(start) if now.saturating_duration_since(start) < Self::WINDOW => {}
+            _ => {
+                self.window_start = Some(now);
+                self.count = 0;
+            }
+        }
+        self.count += 1;
+        self.count <= Self::PER_WINDOW
+    }
+}
+
 /// Late wake-ups of the event loop over one reporting interval.
 #[derive(Debug, Default)]
 pub(crate) struct LoopLag {
@@ -257,6 +286,17 @@ mod tests {
         lag.record(Duration::from_millis(3));
         assert_eq!(lag.take(), Some((2, Duration::from_millis(40))));
         assert_eq!(lag.take(), None);
+    }
+
+    #[test]
+    fn spikes_are_rate_limited_per_window() {
+        let base = Instant::now();
+        let mut limiter = SpikeLimiter::default();
+        let allowed = (0..40)
+            .filter(|i| limiter.allow(at(base, *i * 100)))
+            .count();
+        assert_eq!(allowed, 20, "20 in the first 10 s window");
+        assert!(limiter.allow(at(base, 10_500)), "a new window starts over");
     }
 
     #[test]

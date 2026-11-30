@@ -339,6 +339,8 @@ counts and timings.
 | `link` | every 10 s per live link: RTT, jitter, loss, probe and input-cadence percentiles |
 | `host` | every 10 s while a link is up: Wi-Fi (Linux `/proc/net/wireless`; Windows WLAN API quality, RSSI, rates, PHY), network tuning, backend status |
 | `link.up` / `link.down`, `backend.restart`, `clock.jump` | lifecycle; `clock.jump` is the wall clock running ahead of the monotonic one (a suspend) |
+| `rtt.spike` | a latency probe round trip of 15 ms or more, with its time (at most 20 per 10 s): above ~10 ms the cursor on the other PC feels behind |
+| `loop.stall` | the service's event loop woke up 50 ms or more late (at most 30 per 10 s) |
 
 The Enter serial is in both hand-off summaries, so the two sides line up:
 a gap in the controller's `capture` too is a hand that paused, a gap only
