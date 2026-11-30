@@ -3890,12 +3890,14 @@ impl Dashboard {
                     .child(self.hostname.clone()),
             )
             .child(div().text_xs().text_color(rgb(MUTED)).child(ips))
+            // A column, not a wrapping row: the full-width text always pushed
+            // the button to a second line, and a wrapping row was measured as
+            // one line, so the card ended above its last buttons.
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .items_start()
                     .child(
                         div()
                             .w_full()
