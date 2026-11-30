@@ -187,6 +187,13 @@ pub(crate) enum EmulationEvent {
         addr: SocketAddr,
         part: crate::edge_map::DisplayPart,
     },
+    /// A peer asked for this PC's diagnostic logs, on an incoming connection.
+    LogRequest { addr: SocketAddr, serial: u32 },
+    /// Diagnostic log frame from a peer, on an incoming connection.
+    LogFrame {
+        addr: SocketAddr,
+        frame: lan_mouse_proto::clipboard::ClipboardFrame,
+    },
     /// A peer said where it placed this PC, on an incoming connection.
     RemotePlacement {
         addr: SocketAddr,
@@ -815,6 +822,12 @@ impl ListenTask {
                                     .ok()
                                     .unwrap_or_default();
                             }
+                            ProtoEvent::LogRequest { serial } => {
+                                self.event_tx
+                                    .send(EmulationEvent::LogRequest { addr, serial })
+                                    .ok()
+                                    .unwrap_or_default();
+                            }
                             ProtoEvent::LockState { known, on } => {
                                 self.event_tx
                                     .send(EmulationEvent::RemoteLocks {
@@ -885,6 +898,12 @@ impl ListenTask {
                             }
                             _ => {}
                         }
+                    }
+                    Some(ListenEvent::Log { frame, addr }) => {
+                        self.event_tx
+                            .send(EmulationEvent::LogFrame { addr, frame })
+                            .ok()
+                            .unwrap_or_default();
                     }
                     Some(ListenEvent::Clipboard { frame, addr }) => {
                         if self.clipboard_tx.send((addr, frame)).is_err() {
@@ -1141,6 +1160,7 @@ impl EmulationProxy {
             handoff_armed_at: None,
             trace_window_until: None,
             trace_last_input: None,
+            handoff_window: None,
             allow_portal,
             absolute_sensitivity: 1.0,
         };
@@ -1293,6 +1313,9 @@ struct EmulationTask {
     /// Input-gap instrumentation window after a hand-off (opt-in trace).
     trace_window_until: Option<Instant>,
     trace_last_input: Option<Instant>,
+    /// the first seconds of the current incoming hand-off, for the
+    /// connection log
+    handoff_window: Option<ReceiverWindow>,
     /// Whether the portal-backed backend may be selected (persisted consent or
     /// an explicit user enable).
     allow_portal: bool,
@@ -1354,6 +1377,15 @@ fn coalesce_queued_motion(
         }
     }
     Event::Pointer(PointerEvent::Motion { time, dx, dy })
+}
+
+/// The first seconds of an incoming hand-off (see [`crate::handoff_stats`]).
+struct ReceiverWindow {
+    peer: String,
+    serial: Option<u32>,
+    /// arming (the `Enter`) to the first injected input
+    first_input_us: u64,
+    stats: crate::handoff_stats::WindowStats,
 }
 
 impl EmulationTask {
@@ -1427,6 +1459,15 @@ impl EmulationTask {
                             "input emulation stopped ({e}); restarting it in {} s (attempt {})",
                             delay.as_secs(),
                             recovery.attempts
+                        );
+                        crate::conn_log::record(
+                            "backend.restart",
+                            serde_json::json!({
+                                "backend": "emulation",
+                                "reason": e.to_string(),
+                                "attempt": recovery.attempts,
+                                "in_s": delay.as_secs(),
+                            }),
                         );
                         Some(delay)
                     }
@@ -1533,6 +1574,14 @@ impl EmulationTask {
         let now = Instant::now();
         if let Some(armed) = self.handoff_armed_at.take() {
             let elapsed = armed.elapsed();
+            self.flush_handoff_window();
+            let peer = addr.to_string();
+            self.handoff_window = Some(ReceiverWindow {
+                serial: handoff_trace::receiver_serial(&peer),
+                peer,
+                first_input_us: elapsed.as_micros() as u64,
+                stats: crate::handoff_stats::WindowStats::new(now),
+            });
             log::debug!(
                 "handoff: first input applied {} us after arming",
                 elapsed.as_micros()
@@ -1545,7 +1594,8 @@ impl EmulationTask {
                 &[("elapsed_us", elapsed.as_micros().to_string())],
             );
             if handoff_trace::enabled() {
-                self.trace_window_until = Some(now + Duration::from_millis(300));
+                self.trace_window_until =
+                    Some(now + handoff_trace::window(Duration::from_millis(300)));
                 self.trace_last_input = Some(now);
             }
         } else if self.trace_window_until.is_some_and(|until| now < until) {
@@ -1576,6 +1626,13 @@ impl EmulationTask {
             .await
             .map_err(InputEmulationError::from);
         let inject_us = inject_started.elapsed().as_micros();
+        if let Some(window) = &mut self.handoff_window {
+            if window.stats.expired(now) {
+                self.flush_handoff_window();
+            } else {
+                window.stats.event(now, Some(inject_us as u64));
+            }
+        }
         if handoff_trace::enabled()
             && self
                 .trace_window_until
@@ -1591,6 +1648,25 @@ impl EmulationTask {
             );
         }
         result
+    }
+
+    /// Write the summary of the incoming hand-off window, if one is open.
+    fn flush_handoff_window(&mut self) {
+        let Some(window) = self.handoff_window.take() else {
+            return;
+        };
+        let mut fields = window.stats.summary();
+        fields["peer"] = serde_json::json!(window.peer);
+        fields["serial"] = serde_json::json!(window.serial);
+        fields["first_input_us"] = serde_json::json!(window.first_input_us);
+        if window.stats.slow() {
+            log::info!(
+                "handoff from {}: input arrived with stalls (max gap {} ms)",
+                window.peer,
+                fields["gap_max_us"].as_u64().unwrap_or(0) / 1000
+            );
+        }
+        crate::conn_log::record("handoff.receiver", fields);
     }
 
     /// Create the emulation backend while preserving semantic requests that
@@ -1757,6 +1833,7 @@ impl EmulationTask {
                     ProxyRequest::RemoteLeave => {
                         self.pending_remote = None;
                         self.handoff_armed_at = None;
+                        self.flush_handoff_window();
                         emulation.end_remote_control().await;
                     }
                     ProxyRequest::SetAbsoluteSensitivity(gain) => {

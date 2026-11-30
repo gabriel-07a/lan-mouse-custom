@@ -193,6 +193,11 @@ pub(crate) enum ListenEvent {
         frame: ClipboardFrame,
         addr: SocketAddr,
     },
+    /// diagnostic logs from a peer (see [`crate::log_share`])
+    Log {
+        frame: ClipboardFrame,
+        addr: SocketAddr,
+    },
     Accept {
         addr: SocketAddr,
         fingerprint: String,
@@ -910,6 +915,17 @@ async fn read_loop(ctx: ReadLoopCtx) -> Result<(), Error> {
         };
         if !session_is_current(&sessions.borrow(), &fingerprint, generation) {
             return Ok(());
+        }
+        if n > 0 && lan_mouse_proto::log_frames::is_log_frame(b[0]) {
+            match crate::log_share::decode(&b[..n]) {
+                Some(frame) => {
+                    if dtls_tx.send(ListenEvent::Log { frame, addr }).is_err() {
+                        break;
+                    }
+                }
+                None => log::debug!("ignoring undecodable log frame from {addr}"),
+            }
+            continue;
         }
         if n > 0 && is_clipboard_frame(b[0]) {
             match ClipboardFrame::decode(&b[..n]) {

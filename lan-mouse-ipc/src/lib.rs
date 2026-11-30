@@ -832,6 +832,9 @@ pub enum FrontendEvent {
     WindowsPointerAcceleration(bool),
     /// a diagnostic report was written to this file
     DiagnosticReport(String),
+    /// the diagnostic logs of a connected PC arrived and were saved here
+    /// (answer to [`FrontendRequest::CollectLogs`])
+    PeerReport { peer: String, path: String },
     /// capture status
     CaptureStatus(Status),
     /// emulation status
@@ -1044,6 +1047,10 @@ pub enum FrontendRequest {
     SetWindowsPointerAcceleration(bool),
     /// write a diagnostic report of this PC (answered with `DiagnosticReport`)
     CreateDiagnosticReport,
+    /// write this PC's report and fetch the logs of every connected PC that
+    /// supports it (answered with `DiagnosticReport` and one `PeerReport`
+    /// per PC)
+    CollectLogs,
     /// update fix-ips
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
     /// pin (or clear) the expected certificate fingerprint of a client

@@ -195,6 +195,16 @@ pub struct Service {
     display_generation: u8,
     /// monitor layouts being received from peers
     peer_layouts: HashMap<ClientHandle, crate::edge_map::LayoutParts>,
+    /// diagnostic logs exchanged with peers
+    log_share: crate::log_share::LogShare,
+    log_out_tx: Sender<(crate::log_share::Route, Vec<u8>)>,
+    log_from_connection: Receiver<(ClientHandle, lan_mouse_proto::clipboard::ClipboardFrame)>,
+    log_request_serial: u32,
+    /// links up at the last check, for `link.up` / `link.down` records
+    logged_links: HashSet<ClientHandle>,
+    /// monotonic and wall clock at the last link snapshot: the wall clock
+    /// running ahead means the PC was suspended in between
+    last_link_log: Option<(Instant, std::time::SystemTime)>,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
     /// the emulation backend ran (or tried to) and stopped
@@ -247,6 +257,18 @@ impl Service {
             client_manager.add_with_config(client);
         }
 
+        // The connection log is process-wide: an isolated service (tests)
+        // must never write into the user's state directory.
+        crate::conn_log::init((!options.isolated).then(crate::conn_log::default_path));
+        crate::conn_log::record(
+            "service.start",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "commit": String::from_utf8_lossy(&crate::config::local_commit()).trim_matches('\0'),
+                "os": std::env::consts::OS,
+            }),
+        );
+
         // load certificate
         let cert = crypto::load_or_generate_key_and_cert(config.cert_path())?;
         let public_key_fingerprint = crypto::certificate_fingerprint(&cert);
@@ -283,6 +305,8 @@ impl Service {
         );
         conn.set_device_store(devices.clone());
         let clipboard_sender = conn.sender();
+        let log_sender = conn.sender();
+        let log_from_connection = conn.take_log_rx().expect("log frame receiver");
         let clipboard_from_connection = conn.take_clipboard_rx();
         let conn_state_rx = conn.take_state_rx().expect("connection state receiver");
 
@@ -318,6 +342,28 @@ impl Service {
         // Populated from each incoming peer's Hello; the clipboard task reads
         // it to register peers that dialed us but have no outgoing link.
         let incoming_peer_caps: Arc<RwLock<HashMap<SocketAddr, u32>>> = Default::default();
+        // Log frames go out through their own task: sending is async, the
+        // service handlers are not.
+        let (log_out_tx, mut log_out_rx) =
+            local_channel::mpsc::channel::<(crate::log_share::Route, Vec<u8>)>();
+        {
+            let replies = emulation.reply_handle();
+            tokio::task::spawn_local(async move {
+                while let Some((route, bytes)) = log_out_rx.recv().await {
+                    match route {
+                        crate::log_share::Route::Outgoing(handle) => {
+                            if let Err(e) = log_sender.send_raw(handle, &bytes).await {
+                                log::debug!("logs: cannot send to client {handle}: {e}");
+                            }
+                        }
+                        crate::log_share::Route::Incoming(addr) => {
+                            let _ =
+                                replies.send(crate::listen::ListenerCommand::Reply(addr, bytes));
+                        }
+                    }
+                }
+            });
+        }
         let clipboard = crate::clipboard::ClipboardTask::new(
             client_manager.clone(),
             clipboard_sender,
@@ -390,6 +436,12 @@ impl Service {
             local_displays: Vec::new(),
             display_generation: 0,
             peer_layouts: HashMap::new(),
+            logged_links: HashSet::new(),
+            log_share: Default::default(),
+            log_out_tx,
+            log_from_connection,
+            log_request_serial: 0,
+            last_link_log: None,
             cursor_hide: if options.isolated {
                 CursorHide::with_path(None)
             } else {
@@ -457,6 +509,10 @@ impl Service {
         return_retry.tick().await;
         let mut lock_tick = tokio::time::interval(crate::lock_sync::POLL_INTERVAL);
         lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut log_share_tick = tokio::time::interval(Duration::from_millis(20));
+        log_share_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut link_log_tick = tokio::time::interval(LINK_LOG_INTERVAL);
+        link_log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut display_tick = tokio::time::interval(DISPLAY_SHARE_INTERVAL);
         display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut cursor_hide_tick = tokio::time::interval(crate::cursor_hide::HEARTBEAT_INTERVAL);
@@ -490,6 +546,16 @@ impl Service {
                 _ = cursor_hide_tick.tick() => self.cursor_hide.tick(),
                 _ = lock_tick.tick() => self.poll_locks(),
                 _ = display_tick.tick() => self.share_displays(),
+                _ = link_log_tick.tick() => self.log_links(),
+                _ = log_share_tick.tick(), if self.log_share.busy() => {
+                    let out = self.log_share.poll(Instant::now());
+                    self.send_log_frames(out);
+                }
+                frame = self.log_from_connection.recv() => {
+                    if let Some((handle, frame)) = frame {
+                        self.on_log_frame(crate::log_share::Route::Outgoing(handle), frame);
+                    }
+                }
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 event = self.discovery_rx.recv() => self.handle_discovery_event(event),
                 event = self.announced_rx.recv() => {
@@ -504,6 +570,7 @@ impl Service {
                     if let Some(handle) = handle {
                         self.enforce_peer_compatibility(handle);
                         self.broadcast_client(handle);
+                        self.note_link_changes();
                         // Radio tuning only while a peer link is up.
                         crate::net_tuning::set_link_active(
                             self.client_manager.clients().iter().any(|(_, state)| {
@@ -822,6 +889,7 @@ impl Service {
                 self.save_config();
                 self.notify_frontend(FrontendEvent::WindowsPointerAcceleration(on));
             }
+            FrontendRequest::CollectLogs => self.collect_logs(),
             FrontendRequest::CreateDiagnosticReport => match self.diagnostic_report() {
                 Ok(path) => {
                     log::info!("diagnostic report written to {}", path.display());
@@ -1442,6 +1510,13 @@ impl Service {
             EmulationEvent::RemoteLocks { addr, locks } => {
                 self.apply_remote_locks(locks, &addr.to_string());
             }
+            EmulationEvent::LogRequest { addr, serial } => {
+                log::info!("{addr} asked for this PC's logs (request {serial})");
+                self.send_logs(crate::log_share::Route::Incoming(addr));
+            }
+            EmulationEvent::LogFrame { addr, frame } => {
+                self.on_log_frame(crate::log_share::Route::Incoming(addr), frame);
+            }
             EmulationEvent::RemotePlacement { addr, placement } => {
                 if let Some(handle) = self.client_for_incoming(addr) {
                     self.apply_peer_placement(handle, placement);
@@ -1566,6 +1641,10 @@ impl Service {
                 self.apply_remote_locks(locks, &format!("client {handle}"));
             }
             ICaptureEvent::RemoteDisplay(handle, part) => self.add_peer_display(handle, part),
+            ICaptureEvent::LogRequest(handle, serial) => {
+                log::info!("client {handle} asked for this PC's logs (request {serial})");
+                self.send_logs(crate::log_share::Route::Outgoing(handle));
+            }
             ICaptureEvent::RemotePlacement(handle, placement) => {
                 self.apply_peer_placement(handle, placement)
             }
@@ -1719,6 +1798,85 @@ impl Service {
             .is_some_and(|caps| caps & lan_mouse_proto::capabilities::LOCK_SYNC != 0);
         if supported {
             self.emulation.send_locks(addr, locks);
+        }
+    }
+
+    /// A peer is connected when either half of its link is up.
+    fn connected_links(&self) -> HashSet<ClientHandle> {
+        self.client_manager
+            .get_client_states()
+            .into_iter()
+            .filter(|(_, _, state)| state.active_addr.is_some() || state.incoming_addr.is_some())
+            .map(|(handle, _, _)| handle)
+            .collect()
+    }
+
+    fn link_fields(&self, handle: ClientHandle) -> serde_json::Value {
+        let Some((config, state)) = self.client_manager.get_state(handle) else {
+            return serde_json::json!({ "client": handle });
+        };
+        serde_json::json!({
+            "client": handle,
+            "peer": config.hostname,
+            "outgoing": state.active_addr.map(|a| a.to_string()),
+            "incoming": state.incoming_addr.map(|a| a.to_string()),
+            "peer_version": state.peer_app_version.map(|v| v.to_string()),
+        })
+    }
+
+    /// Record links coming up and going down.
+    fn note_link_changes(&mut self) {
+        let now = self.connected_links();
+        for &handle in now.difference(&self.logged_links) {
+            crate::conn_log::record("link.up", self.link_fields(handle));
+        }
+        for &handle in self.logged_links.difference(&now) {
+            crate::conn_log::record("link.down", self.link_fields(handle));
+        }
+        self.logged_links = now;
+    }
+
+    /// Snapshot of every live link (latency, loss, input cadence) and of this
+    /// PC's network (Wi-Fi signal, tuning), while any link is up; and a
+    /// `clock.jump` when the PC slept since the last snapshot.
+    fn log_links(&mut self) {
+        let (mono, wall) = (Instant::now(), std::time::SystemTime::now());
+        if let Some((last_mono, last_wall)) = self.last_link_log {
+            let mono_s = mono.saturating_duration_since(last_mono).as_secs_f64();
+            let wall_s = wall
+                .duration_since(last_wall)
+                .map_or(0.0, |d| d.as_secs_f64());
+            if wall_s - mono_s > 5.0 {
+                crate::conn_log::record(
+                    "clock.jump",
+                    serde_json::json!({ "slept_s": (wall_s - mono_s).round() }),
+                );
+            }
+        }
+        self.last_link_log = Some((mono, wall));
+        self.note_link_changes();
+        if self.logged_links.is_empty() {
+            return;
+        }
+        crate::conn_log::record(
+            "host",
+            serde_json::json!({
+                "wifi": crate::net_tuning::wifi_snapshot(),
+                "tuning": crate::net_tuning::summary(),
+                "capture": format!("{:?}", self.capture_status),
+                "emulation": format!("{:?}", self.emulation_status),
+            }),
+        );
+        for handle in self.logged_links.clone() {
+            let Some((_, state)) = self.client_manager.get_state(handle) else {
+                continue;
+            };
+            let mut fields = self.link_fields(handle);
+            fields["rtt_ms"] = serde_json::json!(state.rtt_ms);
+            fields["jitter_ms"] = serde_json::json!(state.jitter_ms);
+            fields["loss_percent"] = serde_json::json!(state.loss_percent);
+            fields["latency"] = serde_json::to_value(state.latency).unwrap_or_default();
+            crate::conn_log::record("link", fields);
         }
     }
 
@@ -1909,7 +2067,22 @@ impl Service {
 
     /// Write a diagnostic report of this PC next to the audit log.
     fn diagnostic_report(&self) -> std::io::Result<std::path::PathBuf> {
-        use crate::diagnostic_report::{ReportInput, build, utc_stamp, write};
+        let (text, stamp) = self.diagnostic_report_text();
+        crate::diagnostic_report::write(&self.reports_dir(), &stamp, &text)
+    }
+
+    /// Where reports (this PC's and the ones fetched from peers) are saved.
+    fn reports_dir(&self) -> std::path::PathBuf {
+        self.audit
+            .path()
+            .parent()
+            .map(|parent| parent.join("reports"))
+            .unwrap_or_else(|| std::env::temp_dir().join("lan-mouse-reports"))
+    }
+
+    /// This PC's diagnostic report and the stamp for its file name.
+    fn diagnostic_report_text(&self) -> (String, String) {
+        use crate::diagnostic_report::{ReportInput, build, utc_stamp};
         fn json<T: serde::Serialize>(value: &T) -> String {
             serde_json::to_string_pretty(value).unwrap_or_else(|e| format!("<{e}>"))
         }
@@ -1946,6 +2119,15 @@ impl Service {
                 std::fs::read_to_string(self.config.config_path())
                     .unwrap_or_else(|e| format!("could not read the config file: {e}")),
             ),
+            (
+                format!(
+                    "Connection log (end, {})",
+                    crate::conn_log::path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "off".into())
+                ),
+                crate::conn_log::tail(REPORT_CONN_LOG_BYTES),
+            ),
         ];
         #[cfg(target_os = "linux")]
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -1975,13 +2157,95 @@ impl Service {
                 ReportInput::audit_tail(self.audit.path().to_path_buf()),
             ],
         };
-        let dir = self
-            .audit
-            .path()
-            .parent()
-            .map(|parent| parent.join("reports"))
-            .unwrap_or_else(|| std::env::temp_dir().join("lan-mouse-reports"));
-        write(&dir, &file_stamp, &build(&input))
+        (build(&input), file_stamp)
+    }
+
+    /// Write this PC's report and ask every connected PC that supports it
+    /// for its logs; each answer arrives as a `PeerReport`.
+    fn collect_logs(&mut self) {
+        match self.diagnostic_report() {
+            Ok(path) => {
+                log::info!("diagnostic report written to {}", path.display());
+                self.notify_frontend(FrontendEvent::DiagnosticReport(path.display().to_string()));
+            }
+            Err(e) => self.notify_frontend(FrontendEvent::Error(format!(
+                "could not write the diagnostic report: {e}"
+            ))),
+        }
+        self.log_request_serial = self.log_request_serial.wrapping_add(1);
+        let request = ProtoEvent::LogRequest {
+            serial: self.log_request_serial,
+        };
+        for handle in self.connected_links() {
+            log::info!("asking client {handle} for its logs");
+            self.send_extension(
+                handle,
+                lan_mouse_proto::capabilities::LOG_SHARE,
+                vec![request],
+            );
+        }
+    }
+
+    /// Answer a log request: this PC's report and connection log, back the
+    /// way the request came.
+    fn send_logs(&mut self, route: crate::log_share::Route) {
+        let (text, _) = self.diagnostic_report_text();
+        let out = self.log_share.send(route, &text, Instant::now());
+        self.send_log_frames(out);
+    }
+
+    fn send_log_frames(&self, out: crate::log_share::Outbox) {
+        for item in out {
+            self.log_out_tx.send(item).ok().unwrap_or_default();
+        }
+    }
+
+    fn on_log_frame(
+        &mut self,
+        route: crate::log_share::Route,
+        frame: lan_mouse_proto::clipboard::ClipboardFrame,
+    ) {
+        let (out, done) = self.log_share.on_frame(route, frame, Instant::now());
+        self.send_log_frames(out);
+        let Some(text) = done else {
+            return;
+        };
+        let handle = match route {
+            crate::log_share::Route::Outgoing(handle) => Some(handle),
+            crate::log_share::Route::Incoming(addr) => self.client_for_incoming(addr),
+        };
+        let peer = handle
+            .and_then(|h| self.client_manager.get_hostname(h))
+            .unwrap_or_else(|| "peer".to_string());
+        let safe: String = peer
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let (_, stamp) = crate::diagnostic_report::utc_stamp(now);
+        let dir = self.reports_dir();
+        let path = dir.join(format!("lan-mouse-peer-{safe}-{stamp}.txt"));
+        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
+            Ok(()) => {
+                log::info!("logs of {peer} saved to {}", path.display());
+                self.notify_frontend(FrontendEvent::PeerReport {
+                    peer,
+                    path: path.display().to_string(),
+                });
+            }
+            Err(e) => self.notify_frontend(FrontendEvent::Error(format!(
+                "could not save the logs of {peer}: {e}"
+            ))),
+        }
     }
 
     pub(crate) fn diagnostics(&self) -> Diagnostics {
@@ -4101,6 +4365,13 @@ const RETURN_RETRY_INTERVAL: Duration = Duration::from_millis(300);
 /// Maximum number of retransmissions per hand-off episode. A peer that is
 /// alive but never confirms (legacy build) must not be spammed forever.
 const RETURN_MAX_ATTEMPTS: u32 = 8;
+
+/// How much of the connection log goes into a diagnostic report (and so into
+/// the logs sent to a peer).
+const REPORT_CONN_LOG_BYTES: u64 = 1024 * 1024;
+
+/// How often live links are snapshotted into the connection log.
+const LINK_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often this desktop's monitor layout is checked and sent to the peers.
 const DISPLAY_SHARE_INTERVAL: Duration = Duration::from_secs(3);

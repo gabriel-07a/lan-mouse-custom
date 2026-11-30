@@ -158,6 +158,10 @@ enum CliSubcommand {
     /// configuration, the end of the hand-off trace) to send when reporting
     /// a problem; run it on each PC
     Diagnose,
+    /// write this PC's diagnostic report and fetch the logs of every
+    /// connected PC (Windows included) over the encrypted link: the reports
+    /// and connection logs of both sides, to find what slows a hand-off
+    CollectLogs,
     /// set ips
     SetIps { id: ClientHandle, ips: Vec<IpAddr> },
     /// list known devices with their permissions
@@ -348,6 +352,9 @@ fn validate_sensitivity(percent: u16) -> Result<u16, CliError> {
 /// `NoSuchClient` is not fatal here: it can be an unrelated state broadcast
 /// (a stale handle being updated) and command-specific call sites check it
 /// explicitly (`ensure_client_exists` / `settle`).
+/// `collect-logs` stops waiting for peers after this long without news.
+const COLLECT_LOGS_QUIET: Duration = Duration::from_secs(20);
+
 async fn next_event(rx: &mut AsyncFrontendEventReader) -> Result<FrontendEvent, CliError> {
     match rx.next_event(Some(RESPONSE_TIMEOUT)).await? {
         Some(FrontendEvent::Error(message)) => Err(CliError::ServiceError(message)),
@@ -782,6 +789,31 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                     }
                     _ => {}
                 }
+            }
+        }
+        CliSubcommand::CollectLogs => {
+            tx.request(FrontendRequest::CollectLogs).await?;
+            // The peers answer as their logs arrive; a few MB over the link
+            // take seconds. Stop once nothing more came for a while.
+            let mut peers = 0;
+            loop {
+                match rx.next_event(Some(COLLECT_LOGS_QUIET)).await? {
+                    Some(FrontendEvent::DiagnosticReport(path)) => {
+                        println!("this PC: {path}");
+                    }
+                    Some(FrontendEvent::PeerReport { peer, path }) => {
+                        println!("{peer}: {path}");
+                        peers += 1;
+                    }
+                    Some(FrontendEvent::Error(e)) => eprintln!("{e}"),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            if peers == 0 {
+                eprintln!(
+                    "no other PC answered (it must be connected and run a version that shares its logs)"
+                );
             }
         }
         CliSubcommand::WindowsAcceleration { state } => {

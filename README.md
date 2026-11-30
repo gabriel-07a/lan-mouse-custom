@@ -136,6 +136,21 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
 - Os dois PCs precisam desta versão; com versões antigas nada muda. Detalhes em
   [DOC.md](DOC.md#keyboard-locks-caps-lock--num-lock).
 
+### Logs da conexão (dos dois PCs)
+
+- Cada PC grava sempre um registro da conexão (`connection.jsonl` na pasta de
+  estado do Lan Mouse): os primeiros 3 s de cada handoff dos dois lados
+  (quando o movimento foi capturado, enviado e chegou, e os maiores
+  buracos), latência e perda do link a cada 10 s, sinal do Wi-Fi, quedas,
+  suspensões e reinícios. Só tempos e contagens, nunca o que foi digitado.
+- **Configurações → Coletar logs dos dois PCs** (ou
+  `lan-mouse-custom cli collect-logs`) salva o relatório deste PC e busca o
+  do outro pelo próprio link criptografado, inclusive do Windows, sem
+  precisar mandar arquivo. **Abrir pasta dos relatórios** mostra os dois.
+- `scripts/analyze-connection-log.py <arquivos>` junta os dois lados e
+  aponta, em cada handoff lento, se foi a mão que parou, o PC que manda
+  ou a rede.
+
 ### Depois de suspender o notebook
 
 - Suspender (ou bloquear a tela) invalida a sessão que o GNOME dá ao Lan Mouse

@@ -31,6 +31,20 @@ pub(crate) const INPUT_GAP_WARN: Duration = Duration::from_millis(8);
 
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// How long after a hand-off every input is traced: `default`, or
+/// `LAN_MOUSE_HANDOFF_TRACE_WINDOW_MS` to follow a slow start for longer (a
+/// lag felt for seconds after the crossing).
+pub(crate) fn window(default: Duration) -> Duration {
+    static WINDOW_MS: OnceLock<Option<u64>> = OnceLock::new();
+    WINDOW_MS
+        .get_or_init(|| {
+            std::env::var("LAN_MOUSE_HANDOFF_TRACE_WINDOW_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+        })
+        .map_or(default, Duration::from_millis)
+}
+
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED
@@ -58,10 +72,9 @@ fn receiver_serials() -> &'static Mutex<HashMap<String, u32>> {
 }
 
 /// Remember the serial of the current incoming hand-off.
+/// Remember the `Enter` serial of `peer`'s current session. Kept even with
+/// the trace off: the connection log uses it to line up both PCs.
 pub(crate) fn set_receiver_serial(peer: &str, serial: u32) {
-    if !enabled() {
-        return;
-    }
     let mut serials = receiver_serials()
         .lock()
         .unwrap_or_else(|error| error.into_inner());

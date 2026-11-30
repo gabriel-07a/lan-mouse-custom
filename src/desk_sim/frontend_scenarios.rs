@@ -418,3 +418,48 @@ async fn a_diagnostic_report_is_written_on_request() {
         })
         .await;
 }
+
+/// "Collect logs" on A saves A's report and fetches B's over the link.
+#[tokio::test(flavor = "current_thread")]
+async fn collecting_logs_fetches_the_other_pcs_report() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            let desk = a_and_b().await;
+            let (mut events, mut requests) = frontend(&desk, "A").await;
+            let b = b_on_a(&desk);
+            desk.wait_until("A connected to B", Duration::from_secs(10), |desk| {
+                desk.pc("A").clients.active_addr(b).is_some()
+            })
+            .await;
+            // a request goes only to a peer known to support it
+            desk.wait_until("B announced log sharing", Duration::from_secs(10), |desk| {
+                desk.pc("A").clients.get_state(b).is_some_and(|(_, state)| {
+                    state.peer_capabilities & lan_mouse_proto::capabilities::LOG_SHARE != 0
+                })
+            })
+            .await;
+            send(&mut requests, FrontendRequest::CollectLogs).await;
+            let own = expect_event(&mut events, "A's own report", |event| match event {
+                FrontendEvent::DiagnosticReport(path) => Some(path.clone()),
+                _ => None,
+            })
+            .await;
+            let (peer, path) = expect_event(&mut events, "B's logs", |event| match event {
+                FrontendEvent::PeerReport { peer, path } => Some((peer.clone(), path.clone())),
+                _ => None,
+            })
+            .await;
+            assert_ne!(own, path);
+            assert!(!peer.is_empty());
+            let report = std::fs::read_to_string(&path).expect("B's logs were saved");
+            // B's report: its links list A's port, which only B dials
+            let a_port = desk.pc("A").port;
+            assert!(
+                report.contains(&format!("\"port\": {a_port}")),
+                "the saved report is B's:\n{report}"
+            );
+            assert!(report.contains("Connection log"), "{report}");
+        })
+        .await;
+}

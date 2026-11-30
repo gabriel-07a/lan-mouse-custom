@@ -91,6 +91,25 @@ pub mod capabilities {
     /// the other). Legacy peers close the connection on an unknown event id,
     /// so the event must only be sent when the peer advertised this bit.
     pub const PLACEMENT_SYNC: u32 = 1 << 14;
+    /// The peer answers [`super::ProtoEvent::LogRequest`] with its
+    /// diagnostic logs as [`super::log_frames`] frames, and accepts them.
+    /// Legacy peers close the connection on an unknown event id, so the
+    /// request must only be sent when the peer advertised this bit.
+    pub const LOG_SHARE: u32 = 1 << 15;
+}
+
+/// Diagnostic logs sent to a peer that asked for them
+/// ([`ProtoEvent::LogRequest`]). They travel as clipboard transfer frames
+/// ([`crate::clipboard::ClipboardFrame`], same chunking and
+/// acknowledgements) behind this first byte, so they never reach the
+/// clipboard and do not depend on its permission.
+pub mod log_frames {
+    /// First byte of a log frame; the encoded clipboard frame follows.
+    pub const FRAME: u8 = 0xC0;
+
+    pub const fn is_log_frame(first: u8) -> bool {
+        first == FRAME
+    }
 }
 
 /// Bits of [`ProtoEvent::LockState`].
@@ -111,7 +130,8 @@ pub const CAPABILITIES: u32 = capabilities::ENTER_ACK
     | capabilities::LOCK_SYNC
     | capabilities::CLIPBOARD_FILES
     | capabilities::DISPLAY_LAYOUT
-    | capabilities::PLACEMENT_SYNC;
+    | capabilities::PLACEMENT_SYNC
+    | capabilities::LOG_SHARE;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
@@ -324,6 +344,9 @@ pub enum ProtoEvent {
         offset: i32,
         changed_at: u64,
     },
+    /// Asks the peer for its diagnostic logs (`serial` tells requests
+    /// apart). Only sent to peers advertising [`capabilities::LOG_SHARE`].
+    LogRequest { serial: u32 },
 }
 
 impl Display for ProtoEvent {
@@ -414,6 +437,7 @@ impl Display for ProtoEvent {
                 f,
                 "Placement({pos}, literal={literal}, offset={offset}, at={changed_at})"
             ),
+            ProtoEvent::LogRequest { serial } => write!(f, "LogRequest({serial})"),
         }
     }
 }
@@ -445,6 +469,7 @@ pub enum EventType {
     LockState = 23,
     Display = 24,
     Placement = 25,
+    LogRequest = 26,
 }
 
 impl ProtoEvent {
@@ -478,6 +503,7 @@ impl ProtoEvent {
             ProtoEvent::LockState { .. } => EventType::LockState,
             ProtoEvent::Display { .. } => EventType::Display,
             ProtoEvent::Placement { .. } => EventType::Placement,
+            ProtoEvent::LogRequest { .. } => EventType::LogRequest,
         }
     }
 }
@@ -645,6 +671,9 @@ impl TryFrom<&[u8]> for ProtoEvent {
                 offset: decode_i32(&mut buf)?,
                 changed_at: decode_u64(&mut buf)?,
             }),
+            EventType::LogRequest => Ok(Self::LogRequest {
+                serial: decode_u32(&mut buf)?,
+            }),
         }
     }
 }
@@ -805,6 +834,7 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                     encode_i32(buf, len, offset);
                     encode_u64(buf, len, changed_at);
                 }
+                ProtoEvent::LogRequest { serial } => encode_u32(buf, len, serial),
             }
         }
         (buf, len)
@@ -941,6 +971,9 @@ mod tests {
                 literal: true,
                 offset: -260,
                 changed_at: 0x0102_0304_0506_0708,
+            },
+            ProtoEvent::LogRequest {
+                serial: 0x0a0b_0c0d,
             },
             ProtoEvent::Hello {
                 commit: *b"abcdefgh",
@@ -1280,6 +1313,9 @@ mod extra_tests {
         assert_eq!(EventType::LockState as u8, 23);
         assert_eq!(EventType::Display as u8, 24);
         assert_eq!(EventType::Placement as u8, 25);
+        assert_eq!(EventType::LogRequest as u8, 26);
+        assert!(!clipboard::is_clipboard_frame(log_frames::FRAME));
+        assert!(EventType::try_from(log_frames::FRAME).is_err());
         assert_eq!(EventType::Ack as u8, 10);
         assert_eq!(EventType::Hello as u8, 11);
         // Clipboard frames reserve 12-15; new events must start at 16.
@@ -1336,6 +1372,7 @@ mod extra_tests {
             capabilities::CLIPBOARD_FILES,
             capabilities::DISPLAY_LAYOUT,
             capabilities::PLACEMENT_SYNC,
+            capabilities::LOG_SHARE,
         ];
         for bit in bits {
             assert_ne!(bit, 0, "capability bits must be non-zero");
@@ -1364,6 +1401,7 @@ mod extra_tests {
                 | capabilities::CLIPBOARD_FILES
                 | capabilities::DISPLAY_LAYOUT
                 | capabilities::PLACEMENT_SYNC
+                | capabilities::LOG_SHARE
         );
     }
 

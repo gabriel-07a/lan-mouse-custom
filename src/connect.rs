@@ -95,6 +95,8 @@ struct ConnCtx {
     tx: Sender<(ClientHandle, ProtoEvent)>,
     /// receiver for clipboard frames arriving on outgoing connections
     clipboard_tx: Sender<(ClientHandle, ClipboardFrame)>,
+    /// receiver for diagnostic log frames arriving on outgoing connections
+    log_tx: Sender<(ClientHandle, ClipboardFrame)>,
     /// notifies the service when a client's connection/liveness/RTT state changes
     state_tx: Sender<ClientHandle>,
     /// addresses that answered the current ping round
@@ -329,6 +331,7 @@ pub(crate) struct LanMouseConnection {
     sender: ConnectionSender,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     clipboard_rx: Option<Receiver<(ClientHandle, ClipboardFrame)>>,
+    log_rx: Option<Receiver<(ClientHandle, ClipboardFrame)>>,
     state_rx: Option<Receiver<ClientHandle>>,
 }
 
@@ -340,6 +343,7 @@ impl LanMouseConnection {
     ) -> Self {
         let (recv_tx, recv_rx) = channel();
         let (clipboard_tx, clipboard_rx) = channel();
+        let (log_tx, log_rx) = channel();
         let (state_tx, state_rx) = channel();
         let ctx = ConnCtx {
             cert,
@@ -351,6 +355,7 @@ impl LanMouseConnection {
             waiters: Default::default(),
             tx: recv_tx,
             clipboard_tx,
+            log_tx,
             state_tx,
             ping_response: Default::default(),
             ping_sent: Default::default(),
@@ -365,6 +370,7 @@ impl LanMouseConnection {
             sender: ConnectionSender { ctx },
             recv_rx,
             clipboard_rx: Some(clipboard_rx),
+            log_rx: Some(log_rx),
             state_rx: Some(state_rx),
         }
     }
@@ -388,6 +394,11 @@ impl LanMouseConnection {
     /// capture task keeps the input event receiver.
     pub(crate) fn take_clipboard_rx(&mut self) -> Option<Receiver<(ClientHandle, ClipboardFrame)>> {
         self.clipboard_rx.take()
+    }
+
+    /// Hand the diagnostic log frame receiver to the service.
+    pub(crate) fn take_log_rx(&mut self) -> Option<Receiver<(ClientHandle, ClipboardFrame)>> {
+        self.log_rx.take()
     }
 
     /// Hand the connection state receiver to the service loop so it can
@@ -463,6 +474,15 @@ impl LanMouseConnection {
     /// outgoing connection.
     pub(crate) fn peer_supports(&self, handle: ClientHandle, cap: u32) -> bool {
         self.sender.ctx.client_manager.peer_supports(handle, cap)
+    }
+
+    /// Address the outgoing link of `handle` talks to, for logs.
+    pub(crate) fn peer_addr(&self, handle: ClientHandle) -> Option<std::net::SocketAddr> {
+        self.sender
+            .ctx
+            .client_manager
+            .get_state(handle)
+            .and_then(|(_, state)| state.active_addr)
     }
 
     pub(crate) fn peer_rtt_ms(&self, handle: ClientHandle) -> Option<u32> {
@@ -1489,6 +1509,13 @@ async fn receive_loop(ctx: ConnCtx, handle: ClientHandle, active: ActiveConnecti
         if !ctx.is_current(handle, active.generation) {
             return;
         }
+        if n > 0 && lan_mouse_proto::log_frames::is_log_frame(buf[0]) {
+            match crate::log_share::decode(&buf[..n]) {
+                Some(frame) => ctx.log_tx.send((handle, frame)).ok().unwrap_or_default(),
+                None => log::debug!("ignoring undecodable log frame from {addr}"),
+            }
+            continue;
+        }
         if n > 0 && is_clipboard_frame(buf[0]) {
             match ClipboardFrame::decode(&buf[..n]) {
                 Ok(frame) => ctx
@@ -1894,6 +1921,7 @@ mod tests {
                 ListenEvent::Accept { .. } => continue,
                 ListenEvent::AutoAuthorized { .. } => continue,
                 ListenEvent::Clipboard { .. } => continue,
+                ListenEvent::Log { .. } => continue,
                 ListenEvent::Closed { .. } => continue,
                 ListenEvent::Rejected { fingerprint, .. } => {
                     panic!("peer rejected: {fingerprint}")
@@ -2381,6 +2409,7 @@ mod tests {
                         ListenEvent::Accept { .. } => panic!("unauthorized peer was accepted"),
                         ListenEvent::Msg { .. }
                         | ListenEvent::Clipboard { .. }
+                        | ListenEvent::Log { .. }
                         | ListenEvent::Closed { .. } => {}
                     }
                 }

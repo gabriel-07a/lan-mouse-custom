@@ -36,6 +36,10 @@ pub(crate) trait CaptureConnection {
         false
     }
     fn peer_rtt_ms(&self, handle: CaptureHandle) -> Option<u32>;
+    /// Address the outgoing link of `handle` talks to, for logs.
+    fn peer_addr(&self, _handle: CaptureHandle) -> Option<std::net::SocketAddr> {
+        None
+    }
     fn is_connected(&self, handle: CaptureHandle) -> bool;
     fn ensure_connected(&self, handle: CaptureHandle);
     async fn send_with_grace(
@@ -70,6 +74,10 @@ impl CaptureConnection for LanMouseConnection {
 
     fn peer_supports(&self, handle: CaptureHandle, cap: u32) -> bool {
         LanMouseConnection::peer_supports(self, handle, cap)
+    }
+
+    fn peer_addr(&self, handle: CaptureHandle) -> Option<std::net::SocketAddr> {
+        LanMouseConnection::peer_addr(self, handle)
     }
 
     fn peer_rtt_ms(&self, handle: CaptureHandle) -> Option<u32> {
@@ -164,6 +172,8 @@ pub(crate) enum ICaptureEvent {
     RemoteDisplay(CaptureHandle, crate::edge_map::DisplayPart),
     /// A peer said where it placed this PC, on the outgoing connection.
     RemotePlacement(CaptureHandle, crate::edge_map::Placement),
+    /// A peer asked for this PC's diagnostic logs, on the outgoing connection.
+    LogRequest(CaptureHandle, u32),
     /// A switch hotkey was typed while driving `from` (see
     /// [`crate::switch_hotkey`]); the service picks the target PC.
     Switch {
@@ -229,6 +239,19 @@ enum CaptureRequest {
     SuppressLockKeys(Instant),
     /// move the keyboard and mouse to this client now (hotkey / "go to")
     Enter(CaptureHandle),
+}
+
+/// The first seconds of an outgoing hand-off (see [`crate::handoff_stats`]):
+/// the motion the OS delivered and the packets sent for it.
+struct ControllerWindow {
+    client: CaptureHandle,
+    peer: Option<String>,
+    serial: Option<u32>,
+    began: Instant,
+    /// `Begin` to the peer's `Ack`
+    ack_us: Option<u64>,
+    capture: crate::handoff_stats::WindowStats,
+    send: crate::handoff_stats::WindowStats,
 }
 
 impl Capture {
@@ -756,6 +779,9 @@ struct CaptureTask {
     /// 500 ms after a Begin, to separate source cadence from network jitter.
     trace_window_until: Option<Instant>,
     trace_last_motion: Option<Instant>,
+    /// the first seconds of the current outgoing hand-off, for the
+    /// connection log
+    handoff_window: Option<ControllerWindow>,
     /// Last time an unacknowledged `Enter` was paired with input, throttled by
     /// [`ENTER_PAIR_THROTTLE`] so the retransmission is repaired quickly
     /// without flooding the link.
@@ -847,6 +873,7 @@ impl CaptureTask {
             handoff_begin_at: None,
             trace_window_until: None,
             trace_last_motion: None,
+            handoff_window: None,
             last_enter_pair: None,
             sensitivity: Default::default(),
             edge_maps: Default::default(),
@@ -1159,6 +1186,15 @@ impl CaptureTask {
                                 delay.as_secs(),
                                 recovery.attempts
                             );
+                            crate::conn_log::record(
+                                "backend.restart",
+                                serde_json::json!({
+                                    "backend": "capture",
+                                    "reason": why,
+                                    "attempt": recovery.attempts,
+                                    "in_s": delay.as_secs(),
+                                }),
+                            );
                             Some(delay)
                         }
                         None => {
@@ -1347,6 +1383,13 @@ impl CaptureTask {
                         continue;
                     }
                     // So are the peer's monitor layout and placement.
+                    if let ProtoEvent::LogRequest { serial } = event {
+                        self.event_tx
+                            .send(ICaptureEvent::LogRequest(handle, serial))
+                            .ok()
+                            .unwrap_or_default();
+                        continue;
+                    }
                     if let Some(placement) = crate::edge_map::Placement::from_event(event) {
                         self.event_tx
                             .send(ICaptureEvent::RemotePlacement(handle, placement))
@@ -1372,6 +1415,12 @@ impl CaptureTask {
                     match event {
                         // connection acknowlegded => set state to Sending
                         ProtoEvent::Ack(serial) => {
+                            if let Some(window) = &mut self.handoff_window {
+                                if window.ack_us.is_none() && window.client == handle {
+                                    window.serial = Some(serial);
+                                    window.ack_us = Some(window.began.elapsed().as_micros() as u64);
+                                }
+                            }
                             if self.enter.ack(serial) {
                                 log::info!("client {handle} acknowledged the connection!");
                                 self.state = State::Sending;
@@ -1810,8 +1859,19 @@ impl CaptureTask {
             self.handoff_inward_px = Some(0.0);
             self.handoff_leading_until = Some(handoff_began + HANDOFF_POSITION_GUARD);
             self.handoff_begin_at = Some(handoff_began);
+            self.flush_handoff_window();
+            self.handoff_window = Some(ControllerWindow {
+                client: handle,
+                peer: self.conn.peer_addr(handle).map(|addr| addr.to_string()),
+                serial: None,
+                began: handoff_began,
+                ack_us: None,
+                capture: crate::handoff_stats::WindowStats::new(handoff_began),
+                send: crate::handoff_stats::WindowStats::new(handoff_began),
+            });
             if handoff_trace::enabled() {
-                self.trace_window_until = Some(Instant::now() + Duration::from_millis(500));
+                self.trace_window_until =
+                    Some(Instant::now() + handoff_trace::window(Duration::from_millis(500)));
                 self.trace_last_motion = None;
             }
             handoff_trace::event(
@@ -1988,6 +2048,14 @@ impl CaptureTask {
             if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) =
                 event
             {
+                let now = Instant::now();
+                if let Some(window) = &mut self.handoff_window {
+                    if window.capture.expired(now) {
+                        self.flush_handoff_window();
+                    } else {
+                        window.capture.event(now, None);
+                    }
+                }
                 if handoff_trace::enabled()
                     && self
                         .trace_window_until
@@ -2213,6 +2281,22 @@ impl CaptureTask {
         }
     }
 
+    /// Write the summary of the outgoing hand-off window, if one is open.
+    fn flush_handoff_window(&mut self) {
+        let Some(window) = self.handoff_window.take() else {
+            return;
+        };
+        let mut fields = serde_json::json!({
+            "client": window.client,
+            "peer": window.peer,
+            "serial": window.serial,
+            "enter_ack_us": window.ack_us,
+        });
+        fields["capture"] = window.capture.summary();
+        fields["send"] = window.send.summary();
+        crate::conn_log::record("handoff.controller", fields);
+    }
+
     async fn send_motion(
         &mut self,
         handle: CaptureHandle,
@@ -2224,7 +2308,16 @@ impl CaptureTask {
             dy: motion.dy,
         }));
         let first_after_begin = self.handoff_begin_at.take();
+        let send_started = Instant::now();
         let sent = self.send_unreliable(handle, event).await;
+        if let Some(window) = &mut self.handoff_window {
+            if window.client == handle && !window.send.expired(send_started) {
+                window.send.event(
+                    send_started,
+                    Some(send_started.elapsed().as_micros() as u64),
+                );
+            }
+        }
         if let Some(begin) = first_after_begin {
             let elapsed = begin.elapsed();
             log::debug!(
@@ -2304,6 +2397,7 @@ impl CaptureTask {
         capture: &mut InputCapture,
         return_along: Option<f32>,
     ) -> Result<(), CaptureError> {
+        self.flush_handoff_window();
         // a half-typed hotkey or push must not carry over to the next capture
         self.switch_hotkey.reset();
         self.emergency.reset();

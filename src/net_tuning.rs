@@ -13,7 +13,38 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
-pub(crate) use windows_impl::{init_process, prioritize_socket, set_link_active};
+pub(crate) use windows_impl::{init_process, prioritize_socket, set_link_active, wifi_snapshot};
+
+/// The Wi-Fi links of this PC right now, for the connection log: one entry
+/// per wireless interface with its signal (quality, dBm) where the OS tells.
+/// Empty on a PC without Wi-Fi.
+#[cfg(not(windows))]
+pub(crate) fn wifi_snapshot() -> Vec<serde_json::Value> {
+    std::fs::read_to_string("/proc/net/wireless")
+        .map(|text| parse_proc_net_wireless(&text))
+        .unwrap_or_default()
+}
+
+/// `/proc/net/wireless`: two header lines, then
+/// `iface: status link level noise ...` (link quality, signal dBm).
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_proc_net_wireless(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .skip(2)
+        .filter_map(|line| {
+            let (name, rest) = line.split_once(':')?;
+            let mut fields = rest.split_whitespace();
+            let _status = fields.next()?;
+            let quality: f64 = fields.next()?.trim_end_matches('.').parse().ok()?;
+            let signal: f64 = fields.next()?.trim_end_matches('.').parse().ok()?;
+            Some(serde_json::json!({
+                "interface": name.trim(),
+                "link_quality": quality,
+                "signal_dbm": signal,
+            }))
+        })
+        .collect()
+}
 
 /// Process-wide setup, called once when the service starts.
 #[cfg(not(windows))]
@@ -132,9 +163,11 @@ mod windows_impl {
         QOSTrafficTypeVoice,
     };
     use windows::Win32::NetworkManagement::WiFi::{
-        WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
-        WlanOpenHandle, WlanSetInterface, wlan_intf_opcode_background_scan_enabled,
-        wlan_intf_opcode_media_streaming_mode,
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces,
+        WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WlanSetInterface,
+        wlan_interface_state_connected, wlan_intf_opcode_background_scan_enabled,
+        wlan_intf_opcode_current_connection, wlan_intf_opcode_media_streaming_mode,
+        wlan_intf_opcode_rssi,
     };
     use windows::Win32::Networking::WinSock::SOCKET;
     use windows::Win32::System::Threading::{
@@ -332,6 +365,88 @@ mod windows_impl {
         Ok((RawHandle(handle.0 as isize), tuned))
     }
 
+    /// The connected Wi-Fi interfaces right now: signal quality (0-100),
+    /// RSSI (dBm), link rates (kbit/s) and PHY type, for the connection log.
+    /// Uses its own WLAN handle, so the low-latency settings are untouched.
+    pub(crate) fn wifi_snapshot() -> Vec<serde_json::Value> {
+        let mut negotiated = 0u32;
+        let mut handle = HANDLE::default();
+        if unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut handle) } != 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if unsafe { WlanEnumInterfaces(handle, None, &mut list) } == 0 && !list.is_null() {
+            let count = unsafe { (*list).dwNumberOfItems } as usize;
+            let first = unsafe {
+                (&raw const (*list).InterfaceInfo)
+                    .cast::<windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO>()
+            };
+            for index in 0..count {
+                let info = unsafe { &*first.add(index) };
+                if info.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                let guid = info.InterfaceGuid;
+                let mut entry = serde_json::json!({ "interface": index });
+                let mut size = 0u32;
+                let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+                let queried = unsafe {
+                    WlanQueryInterface(
+                        handle,
+                        &guid,
+                        wlan_intf_opcode_current_connection,
+                        None,
+                        &mut size,
+                        &mut data,
+                        None,
+                    )
+                };
+                if queried == 0
+                    && !data.is_null()
+                    && size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                {
+                    let attributes = unsafe { &*data.cast::<WLAN_CONNECTION_ATTRIBUTES>() };
+                    let association = &attributes.wlanAssociationAttributes;
+                    entry["signal_quality"] = serde_json::json!(association.wlanSignalQuality);
+                    entry["rx_rate_kbps"] = serde_json::json!(association.ulRxRate);
+                    entry["tx_rate_kbps"] = serde_json::json!(association.ulTxRate);
+                    entry["phy_type"] = serde_json::json!(association.dot11PhyType.0);
+                }
+                if !data.is_null() {
+                    unsafe { WlanFreeMemory(data) };
+                }
+                let mut size = 0u32;
+                let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+                let queried = unsafe {
+                    WlanQueryInterface(
+                        handle,
+                        &guid,
+                        wlan_intf_opcode_rssi,
+                        None,
+                        &mut size,
+                        &mut data,
+                        None,
+                    )
+                };
+                if queried == 0 && !data.is_null() && size as usize >= size_of::<i32>() {
+                    entry["signal_dbm"] = serde_json::json!(unsafe { *data.cast::<i32>() });
+                }
+                if !data.is_null() {
+                    unsafe { WlanFreeMemory(data) };
+                }
+                out.push(entry);
+            }
+        }
+        if !list.is_null() {
+            unsafe { WlanFreeMemory(list.cast()) };
+        }
+        unsafe {
+            WlanCloseHandle(handle, None);
+        }
+        out
+    }
+
     /// QoS handle shared by every flow; it lives as long as the process
     /// because closing it would remove the flows of the live sockets.
     static QOS: Mutex<Option<RawHandle>> = Mutex::new(None);
@@ -387,6 +502,19 @@ mod windows_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_net_wireless_gives_the_signal_of_each_interface() {
+        let text = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n \
+                    face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n\
+                    wlp128s20f3: 0000   70.  -39.  -256        0      0      0      0      0        0\n";
+        let wifi = parse_proc_net_wireless(text);
+        assert_eq!(wifi.len(), 1);
+        assert_eq!(wifi[0]["interface"], "wlp128s20f3");
+        assert_eq!(wifi[0]["signal_dbm"], -39.0);
+        assert_eq!(wifi[0]["link_quality"], 70.0);
+        assert!(parse_proc_net_wireless("").is_empty());
+    }
 
     #[test]
     fn the_summary_names_what_was_applied_and_what_failed() {

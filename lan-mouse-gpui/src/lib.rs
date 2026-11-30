@@ -585,6 +585,13 @@ fn has_fresh_pong(
     })
 }
 
+/// The folder a saved report is in.
+fn report_dir_of(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .parent()
+        .map(|dir| dir.display().to_string())
+}
+
 /// Sides a peer can be placed on, in the order shown in the UI.
 const SIDES: [Position; 4] = [
     Position::Left,
@@ -832,6 +839,8 @@ struct Dashboard {
     local_displays: Vec<lan_mouse_ipc::DisplayRect>,
     /// offer test releases too (frontend preference)
     update_test_versions: bool,
+    /// folder of the last saved report, to open it
+    reports_dir: Option<String>,
     update_status: update_view::UpdateStatus,
     add_focus: FocusHandle,
     address_rules: Vec<AddressRuleView>,
@@ -1065,6 +1074,7 @@ impl Dashboard {
             layout_editor: None,
             local_displays: Vec::new(),
             update_test_versions: update::load_test_versions(),
+            reports_dir: None,
             update_status: Default::default(),
             add_focus: cx.focus_handle(),
             address_rules: Vec::new(),
@@ -1367,6 +1377,14 @@ impl Dashboard {
             }
             FrontendEvent::DiagnosticReport(path) => {
                 self.status = format!("{} {path}", self.tr("Diagnostic report saved:"));
+                self.reports_dir = report_dir_of(&path);
+            }
+            FrontendEvent::PeerReport { peer, path } => {
+                self.status = match self.language {
+                    Language::PortugueseBrazil => format!("Logs de {peer} salvos em {path}"),
+                    Language::English => format!("Logs of {peer} saved to {path}"),
+                };
+                self.reports_dir = report_dir_of(&path);
             }
             FrontendEvent::CaptureStatus(status) => self.capture_status = status,
             FrontendEvent::EmulationStatus(status) => self.emulation_status = status,
@@ -3948,6 +3966,31 @@ impl Dashboard {
                         cx,
                         |this, _, _, _| this.send(FrontendRequest::CreateDiagnosticReport),
                     ))
+                    .child(self.action_button(
+                        "collect-logs",
+                        self.tr("Collect logs from both PCs"),
+                        0x1d2430,
+                        TEXT,
+                        cx,
+                        |this, _, _, _| {
+                            this.status = this.tr("Collecting logs…").to_string();
+                            this.send(FrontendRequest::CollectLogs);
+                        },
+                    ))
+                    .when_some(self.reports_dir.clone(), |this, dir| {
+                        this.child(self.action_button(
+                            "open-reports",
+                            self.tr("Open reports folder"),
+                            0x1d2430,
+                            TEXT,
+                            cx,
+                            move |this, _, _, _| {
+                                if let Err(e) = update::open(&dir) {
+                                    this.status = e;
+                                }
+                            },
+                        ))
+                    })
                     .child(self.action_button(
                         "refresh-history",
                         self.tr("Refresh history"),

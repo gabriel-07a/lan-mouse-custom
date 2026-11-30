@@ -323,6 +323,38 @@ mapping, the default.
   peer is dragged to a side (and, in the literal mode, along it) and saved as
   `UpdatePosition` + `UpdateEdgeMapping`.
 
+## Connection log and collecting logs
+
+Every PC keeps a connection log, always on:
+`$XDG_STATE_HOME/lan-mouse/connection.jsonl` (`%LOCALAPPDATA%\lan-mouse\`
+on Windows), one JSON object per line with `ts`, `ts_us` and `kind`,
+rotated at 4 MiB into `.1` and `.2`. No input content is written, only
+counts and timings.
+
+| kind | what |
+|---|---|
+| `service.start` | version, commit, OS |
+| `handoff.receiver` | first 3 s after a peer entered: input arrival gaps (p50/p90/p99/max, the worst with their time), injection time, `first_input_us`, `slow` (a gap ≥ 50 ms) |
+| `handoff.controller` | first 3 s after this PC's mouse crossed: OS capture gaps (`capture`), send gaps and send time (`send`), `enter_ack_us` |
+| `link` | every 10 s per live link: RTT, jitter, loss, probe and input-cadence percentiles |
+| `host` | every 10 s while a link is up: Wi-Fi (Linux `/proc/net/wireless`; Windows WLAN API quality, RSSI, rates, PHY), network tuning, backend status |
+| `link.up` / `link.down`, `backend.restart`, `clock.jump` | lifecycle; `clock.jump` is the wall clock running ahead of the monotonic one (a suspend) |
+
+The Enter serial is in both hand-off summaries, so the two sides line up:
+a gap in the controller's `capture` too is a hand that paused, a gap only
+in `send` a busy sender, a gap only at the receiver the network.
+
+**Collecting both PCs' logs**: Settings → "Collect logs from both PCs" or
+`lan-mouse cli collect-logs` writes this PC's diagnostic report (now with
+the end of its connection log) and sends `LogRequest` to every connected
+peer advertising `LOG_SHARE`. The peer answers with its own report as
+clipboard transfer frames behind the first byte `0xC0`: the same chunking,
+acknowledgements and retransmission as a copy, but outside the clipboard
+(no clipboard permission or sync needed). It is saved as
+`reports/lan-mouse-peer-<name>-<time>.txt` next to the local one.
+`scripts/analyze-connection-log.py <files>` lines up both sides and lists
+the stalled hand-offs with their likely cause.
+
 ## Symmetric roles
 Every instance runs both a listener and an outgoing connection, so *server* and
 *client* above only describe who initiates a given DTLS session — not a fixed

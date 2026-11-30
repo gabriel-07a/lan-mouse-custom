@@ -913,6 +913,7 @@ mod tests {
                         ListenEvent::Clipboard { frame, addr } => break (frame, addr),
                         ListenEvent::Accept { .. }
                         | ListenEvent::Msg { .. }
+                        | ListenEvent::Log { .. }
                         | ListenEvent::Closed { .. } => {}
                         ListenEvent::AutoAuthorized { .. } => {}
                         ListenEvent::Rejected { fingerprint, .. } => {
