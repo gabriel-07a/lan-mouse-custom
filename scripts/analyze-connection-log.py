@@ -58,9 +58,10 @@ def gap_cause(worst):
         return "held back and released in a burst (busy thread)"
     if before is not None and before >= 0.5 and jump >= 10:
         return "cut in the middle of a fast move, then a jump (mouse radio dropout)"
-    if before is not None and before < 0.3:
-        return "the hand slowed down before it (a pause)"
-    return "nothing came from the mouse (pause or radio dropout)"
+    if before is not None and before < 0.3 and jump <= 3:
+        return ("slow, fine movement: the mouse reports only when it moves a count, "
+                "so reports come far apart (not a stall)")
+    return "nothing came from the mouse (slow movement or radio dropout)"
 
 
 def verdict(receiver, controller):
