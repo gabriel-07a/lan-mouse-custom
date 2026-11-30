@@ -8,6 +8,30 @@
 
 fn main() {
     embed_windows_icon();
+    embed_build_commit();
+}
+
+/// The commit (and its time) this frontend is built from, so the update check
+/// can tell whether a test release is newer. Left unset outside a git checkout.
+fn embed_build_commit() {
+    println!("cargo::rerun-if-changed=../.git/HEAD");
+    println!("cargo::rerun-if-changed=../.git/refs/heads");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(commit) = git(&["rev-parse", "--short=7", "HEAD"]) {
+        println!("cargo::rustc-env=LAN_MOUSE_BUILD_COMMIT={commit}");
+    }
+    if let Some(time) = git(&["log", "-1", "--format=%ct"]) {
+        println!("cargo::rustc-env=LAN_MOUSE_BUILD_COMMIT_TIME={time}");
+    }
 }
 
 fn embed_windows_icon() {

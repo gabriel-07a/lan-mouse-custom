@@ -136,6 +136,27 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
 - Os dois PCs precisam desta versão; com versões antigas nada muda. Detalhes em
   [DOC.md](DOC.md#keyboard-locks-caps-lock--num-lock).
 
+### Atualizações pelo próprio app
+
+- Em **Configurações → Atualizações**, o app procura versão nova no GitHub ao
+  abrir e a cada 6 horas. Quando há uma, aparece também um aviso na barra
+  lateral.
+- **Atualizar agora** baixa o instalador, confere o SHA-256 com o
+  `SHA256SUMS.txt` da versão e abre o instalador. No Windows ele abre com
+  `/KEEPUSERDATA`, então configurações e pareamentos ficam. No Linux, uma
+  instalação pelo `.deb` abre o instalador de pacotes do sistema; uma cópia
+  instalada à mão abre a página da versão no navegador.
+- **Quem vê o quê:**
+  - uma tag `vX.Y.Z` (versão oficial, com o número maior que o instalado)
+    aparece para todo mundo;
+  - rodar o workflow **Release** manualmente publica uma pre-release
+    (`nome-<commit>`), que só aparece com **Receber versões de teste** ligado;
+  - para liberar para todos, suba a versão no `Cargo.toml` e crie a tag
+    `vX.Y.Z` no mesmo commit; o workflow publica a versão oficial. Uma
+    pre-release só vira oficial se também tiver nome `vX.Y.Z`.
+- Uma versão de teste conta como nova quando o commit dela é outro e ela foi
+  publicada depois do commit da versão instalada.
+
 ### Telas: onde o outro PC fica na mesa
 
 - O botão **Telas** no card do dispositivo abre o desenho dos monitores deste

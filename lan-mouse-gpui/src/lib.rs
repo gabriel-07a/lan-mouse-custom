@@ -5,6 +5,8 @@ mod cursor_extension;
 mod demo;
 mod i18n;
 mod screen_layout;
+mod update;
+mod update_view;
 
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent,
@@ -828,6 +830,9 @@ struct Dashboard {
     layout_editor: Option<screen_layout::LayoutEditor>,
     /// this desktop's monitors, as the service's capture sees them
     local_displays: Vec<lan_mouse_ipc::DisplayRect>,
+    /// offer test releases too (frontend preference)
+    update_test_versions: bool,
+    update_status: update_view::UpdateStatus,
     add_focus: FocusHandle,
     address_rules: Vec<AddressRuleView>,
     authorized: std::collections::HashMap<String, String>,
@@ -990,6 +995,28 @@ impl Dashboard {
         })
         .detach();
 
+        // Look for a new version shortly after start and then every few
+        // hours (not in the demo, which has no service and no network use).
+        if !demo::enabled() {
+            cx.spawn(async move |this, cx| {
+                let mut delay = std::time::Duration::from_secs(10);
+                loop {
+                    cx.background_executor().timer(delay).await;
+                    delay = update::CHECK_INTERVAL;
+                    if this
+                        .update(cx, |this, cx| {
+                            this.check_for_update(cx);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         // Round-trip freshness decays with time, so the view must be refreshed
         // even when the service sends no further events; otherwise a silent peer
         // would keep showing "Connected" forever (the GTK frontend has the same
@@ -1037,6 +1064,8 @@ impl Dashboard {
             settings_dialog: None,
             layout_editor: None,
             local_displays: Vec::new(),
+            update_test_versions: update::load_test_versions(),
+            update_status: Default::default(),
             add_focus: cx.focus_handle(),
             address_rules: Vec::new(),
             authorized: std::collections::HashMap::new(),
@@ -1900,6 +1929,20 @@ impl Dashboard {
                     ),
             )
             .child(div().text_xs().text_color(rgb(MUTED)).child(links))
+            .when_some(self.available_update(), |this, release| {
+                let name = release.tag.trim_start_matches('v').to_string();
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child(match self.language {
+                            Language::PortugueseBrazil => {
+                                format!("Nova versão {name} · veja em Configurações")
+                            }
+                            Language::English => format!("New version {name} · see Settings"),
+                        }),
+                )
+            })
             .when(!message.is_empty() && !demo::enabled(), |this| {
                 this.child(
                     div()
@@ -4414,6 +4457,7 @@ impl Dashboard {
             .p_6()
             .pb_12()
             .child(self.render_settings_general(cx))
+            .child(self.render_updates(cx))
             .child(
                 div()
                     .flex()
