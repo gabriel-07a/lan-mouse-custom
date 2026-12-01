@@ -471,3 +471,55 @@ async fn the_cursor_extension_reports_a_held_button() {
         })
         .await;
 }
+
+/// Regression for "after the laptop woke from suspend the peer's cursor
+/// vanished": the compositor drops the EIS connection across a suspend. The
+/// first failure surfaced while releasing the keys of the departing peer,
+/// where it is only logged, and every later event then went into the dead
+/// socket with `Ok(())`, so the service never restarted emulation. The
+/// failure has to be reported on every event until the backend is replaced.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_eis_connection_keeps_failing_until_emulation_restarts() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    let _ = env_logger::builder().is_test(true).try_init();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, session, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+
+            // What a suspend does: the compositor ends the session.
+            stop(&bus, &session).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // The peer times out while the machine sleeps; destroying it
+            // releases its keys and swallows that error.
+            emulation.destroy(0).await;
+            emulation.create(0).await;
+
+            for attempt in 0..3 {
+                let result = emulation
+                    .consume(
+                        Event::Pointer(PointerEvent::Motion {
+                            time: 0,
+                            dx: 1.0,
+                            dy: 0.0,
+                        }),
+                        0,
+                    )
+                    .await;
+                assert!(
+                    result.is_err(),
+                    "motion #{attempt} on a dead EIS connection reported success"
+                );
+            }
+            emulation.terminate().await;
+        })
+        .await;
+}

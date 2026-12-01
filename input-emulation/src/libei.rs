@@ -1123,11 +1123,13 @@ impl Emulation for LibeiEmulation {
         // EI frame timestamps must be CLOCK_MONOTONIC microseconds.
         let now = self.now_micros();
         if self.libei_error.load(Ordering::SeqCst) {
-            // don't break sending additional events but signal error
+            // The EI connection is gone for good (e.g. the compositor dropped
+            // it across a suspend). The failure must stay sticky: a caller
+            // that only logs it (releasing keys on destroy) would otherwise
+            // swallow the one error, and every later event would be written
+            // into a dead socket while the service believes emulation works.
             let error = self.error.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(e) = error {
-                return Err(e);
-            }
+            return Err(error.unwrap_or(EmulationError::EndOfStream));
         }
         match event {
             Event::Pointer(p) => match p {
