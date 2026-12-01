@@ -168,12 +168,16 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
 
 ### Depois de suspender o notebook
 
-- No Linux, fechar a tampa (suspender) agora é o mesmo que clicar em
-  **Desconectar**: pouco antes de dormir, o Lan Mouse fecha a conexão com
-  todos os PCs, ainda com a rede no ar, então o outro lado também desativa o
-  aparelho. Ao acordar nada reconecta sozinho; clique em **Conectar** em
-  qualquer um dos PCs. (Usa o aviso `PrepareForSleep` do logind; num Windows
-  que suspende a conexão ainda volta sozinha.)
+- Suspender um PC (fechar a tampa, Iniciar → Suspender) agora é o mesmo que
+  clicar em **Desconectar**, em qualquer sistema: ao acordar nada reconecta
+  sozinho; clique em **Conectar**.
+  - No Linux (aviso `PrepareForSleep` do logind) e no Windows (aviso de
+    suspensão do sistema), o Lan Mouse fecha a conexão pouco antes de dormir,
+    ainda com a rede no ar, então o outro PC também desativa o aparelho e o
+    **Conectar** funciona em qualquer um dos dois.
+  - Sem esse aviso (outro sistema, ou o aviso não chegou), o Lan Mouse
+    percebe pelo relógio, ao acordar, que dormiu: desconecta e recusa as
+    tentativas do outro PC até você clicar em **Conectar** no PC que dormiu.
 - Se a sessão de emulação do GNOME tiver morrido na suspensão, ela é recriada
   sozinha na primeira entrada do outro PC, em vez de deixar o cursor invisível.
 - Suspender (ou bloquear a tela) invalida a sessão que o GNOME dá ao Lan Mouse

@@ -221,6 +221,31 @@ fn linked(desk: &Desk, name: &str) -> bool {
 /// waking up never reconnects by itself. Connect on the PC that slept brings
 /// everything back.
 fn announced_sleep_stays_disconnected(hand_os: &str, other_os: &str, lid: &'static str) {
+    sleep_stays_disconnected(hand_os, other_os, lid, true);
+}
+
+/// No link may be up, and `lid` must not be dialing.
+fn no_link_and_lid_idle(desk: &Desk, lid: &str) -> bool {
+    let idle = desk
+        .pc(lid)
+        .clients
+        .get_client_states()
+        .iter()
+        .all(|(_, _, state)| !state.active);
+    idle && [HAND, OTHER].iter().all(|&name| {
+        desk.pc(name)
+            .clients
+            .get_client_states()
+            .iter()
+            .all(|(_, _, state)| state.active_addr.is_none() && state.incoming_addr.is_none())
+    })
+}
+
+/// `announced`: the OS told the service before sleeping; otherwise the
+/// service only notices on waking (another OS, the notice missing), when the
+/// peer never got a revoke and keeps redialing - those redials must be
+/// refused.
+fn sleep_stays_disconnected(hand_os: &str, other_os: &str, lid: &'static str, announced: bool) {
     let _ = env_logger::builder()
         .is_test(true)
         .parse_env(env_logger::Env::new().filter("LAN_MOUSE_LOG_LEVEL"))
@@ -248,20 +273,32 @@ fn announced_sleep_stays_disconnected(hand_os: &str, other_os: &str, lid: &'stat
         input_reaches(&desk, HAND, OTHER, Position::Right).await;
         desk.move_mouse_on(HAND, -2000.0, 0.0).await;
 
-        desk.pc(lid).going_to_sleep().await;
-        desk.wait_until(
-            "both PCs disconnected before the sleep",
-            Duration::from_secs(5),
-            all_disconnected,
-        )
-        .await;
+        if announced {
+            desk.pc(lid).going_to_sleep().await;
+            desk.wait_until(
+                "both PCs disconnected before the sleep",
+                Duration::from_secs(5),
+                all_disconnected,
+            )
+            .await;
+        }
         lunch_break(&desk, lid).await;
+        if !announced {
+            desk.pc(lid).woke_unannounced().await;
+        }
 
         // Longer than every reconnect back-off: nothing may come back.
+        let settle = Instant::now() + Duration::from_millis(500);
         let quiet_until = Instant::now() + Duration::from_secs(8);
         while Instant::now() < quiet_until {
+            let quiet = if announced {
+                all_disconnected(&desk)
+            } else {
+                // the teardown of a redial racing the notice may take a moment
+                Instant::now() < settle || no_link_and_lid_idle(&desk, lid)
+            };
             assert!(
-                all_disconnected(&desk),
+                quiet,
                 "desk-sim: a link came back by itself after {lid} woke up\n{}",
                 desk.report()
             );
@@ -303,4 +340,15 @@ fn an_announced_gnome_sleep_does_not_reconnect_by_itself() {
 #[test]
 fn an_announced_sleep_of_the_driving_pc_does_not_reconnect_by_itself() {
     announced_sleep_stays_disconnected("gnome", "windows", HAND);
+}
+
+#[test]
+fn an_unannounced_gnome_sleep_does_not_reconnect_by_itself() {
+    sleep_stays_disconnected("windows", "gnome", OTHER, false);
+}
+
+#[test]
+fn an_unannounced_windows_sleep_does_not_reconnect_by_itself() {
+    // Windows holds the mouse and sleeps; the GNOME PC keeps redialing.
+    sleep_stays_disconnected("windows", "gnome", HAND, false);
 }

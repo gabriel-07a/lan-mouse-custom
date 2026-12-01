@@ -121,7 +121,7 @@ pub(crate) struct Pc {
     env: TestEnv,
     task: JoinHandle<()>,
     /// delivers the OS "about to sleep" notice to the service
-    sleep_tx: tokio::sync::mpsc::Sender<crate::sleep_watch::GoingToSleep>,
+    sleep_tx: tokio::sync::mpsc::Sender<crate::sleep_watch::SleepNotice>,
 }
 
 impl Pc {
@@ -129,8 +129,20 @@ impl Pc {
     /// the service has handled it, as the real sleep waits for it.
     pub(crate) async fn going_to_sleep(&self) {
         let (event, done) = crate::sleep_watch::GoingToSleep::new();
-        self.sleep_tx.send(event).await.expect("service running");
+        self.sleep_tx
+            .send(crate::sleep_watch::SleepNotice::GoingToSleep(event))
+            .await
+            .expect("service running");
         done.await.expect("service answered the sleep notice");
+    }
+
+    /// The service notices on waking that the PC slept without an
+    /// announcement (what its clock check does on a real machine).
+    pub(crate) async fn woke_unannounced(&self) {
+        self.sleep_tx
+            .send(crate::sleep_watch::SleepNotice::WokeUnannounced)
+            .await
+            .expect("service running");
     }
 
     /// Frontend IPC socket of this PC's service (what the GUI connects to).

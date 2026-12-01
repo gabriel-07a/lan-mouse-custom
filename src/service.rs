@@ -238,6 +238,11 @@ pub struct Service {
     lock_reader: Option<LockReader>,
     /// see [`ServiceOptions::sleep_events`]
     sleep_events: Option<crate::sleep_watch::SleepEvents>,
+    /// notices a suspend nobody announced, on waking
+    wake_detector: crate::sleep_watch::WakeDetector,
+    /// clients linked at the last wake check: after an unannounced sleep
+    /// their links are already gone, but their redials must be refused
+    linked_at_last_check: HashSet<ClientHandle>,
 }
 
 #[derive(Debug)]
@@ -466,6 +471,8 @@ impl Service {
             discovery_beacon: options.discovery_beacon,
             lock_reader: options.lock_reader,
             sleep_events: options.sleep_events,
+            wake_detector: Default::default(),
+            linked_at_last_check: Default::default(),
         };
         Ok(service)
     }
@@ -527,6 +534,8 @@ impl Service {
         link_log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut display_tick = tokio::time::interval(DISPLAY_SHARE_INTERVAL);
         display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wake_tick = tokio::time::interval(crate::sleep_watch::WAKE_CHECK_INTERVAL);
+        wake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut cursor_hide_tick = tokio::time::interval(crate::cursor_hide::HEARTBEAT_INTERVAL);
         cursor_hide_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // systemd `stop`, desktop logout and the Windows service wrapper use
@@ -559,10 +568,16 @@ impl Service {
                 _ = lock_tick.tick() => self.poll_locks(),
                 _ = display_tick.tick() => self.share_displays(),
                 _ = link_log_tick.tick() => self.log_links(),
-                event = crate::sleep_watch::next(&mut self.sleep_events) => {
-                    self.disconnect_for_sleep();
-                    event.done();
-                }
+                notice = crate::sleep_watch::next(&mut self.sleep_events) => match notice {
+                    crate::sleep_watch::SleepNotice::GoingToSleep(event) => {
+                        self.disconnect_for_sleep();
+                        event.done();
+                    }
+                    crate::sleep_watch::SleepNotice::WokeUnannounced => {
+                        self.disconnect_after_wake(None);
+                    }
+                },
+                _ = wake_tick.tick(), if !self.isolated => self.check_wake(),
                 _ = log_share_tick.tick(), if self.log_share.busy() => {
                     let out = self.log_share.poll(Instant::now());
                     self.send_log_frames(out);
@@ -3917,9 +3932,76 @@ impl Service {
             log::info!("going to sleep: closing the session of {fingerprint}");
             self.disconnect_fingerprint(&fingerprint);
         }
+        // Nothing is left to refuse on waking: the peers got the revoke.
+        self.linked_at_last_check.clear();
         if !linked.is_empty() {
             self.save_config();
         }
+    }
+
+    /// Clients with a live link or trying to establish one.
+    fn linked_clients(&self) -> HashSet<ClientHandle> {
+        self.client_manager
+            .get_client_states()
+            .into_iter()
+            .filter(|(_, _, state)| {
+                state.active || state.active_addr.is_some() || state.incoming_addr.is_some()
+            })
+            .map(|(handle, _, _)| handle)
+            .collect()
+    }
+
+    /// Once per [`crate::sleep_watch::WAKE_CHECK_INTERVAL`]: notice a suspend
+    /// the OS did not announce, from the clocks.
+    fn check_wake(&mut self) {
+        match self.wake_detector.check() {
+            Some(slept) => self.disconnect_after_wake(Some(slept)),
+            None => self.linked_at_last_check = self.linked_clients(),
+        }
+    }
+
+    /// The PC slept without the OS announcing it. The links died with the
+    /// network, so a revoke cannot reach the peers: stop dialing them and
+    /// refuse their redials until the user clicks Connect here.
+    fn disconnect_after_wake(&mut self, slept: Option<Duration>) {
+        let mut handles = std::mem::take(&mut self.linked_at_last_check);
+        handles.extend(self.linked_clients());
+        if handles.is_empty() {
+            return;
+        }
+        match slept {
+            Some(slept) => log::info!(
+                "woke up after {} s of unannounced sleep: disconnecting every peer until Connect is clicked",
+                slept.as_secs()
+            ),
+            None => log::info!(
+                "woke up from an unannounced sleep: disconnecting every peer until Connect is clicked"
+            ),
+        }
+        for handle in handles {
+            let peer_ip = self
+                .client_manager
+                .get_state(handle)
+                .and_then(|(config, state)| {
+                    state
+                        .incoming_addr
+                        .or(state.active_addr)
+                        .map(|addr| addr.ip())
+                        .or_else(|| config.fix_ips.first().copied())
+                })
+                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            let fingerprint = self.client_manager.fingerprint(handle);
+            self.deactivate_client_and_peer(handle, false);
+            self.broadcast_client(handle);
+            if let Some(fingerprint) = fingerprint.filter(|fp| !fp.is_empty()) {
+                // Lifted by Connect (`set_client_active`).
+                self.devices
+                    .write()
+                    .expect("lock")
+                    .suppress_reconnect(fingerprint, peer_ip);
+            }
+        }
+        self.save_config();
     }
 
     fn set_client_active(&mut self, handle: ClientHandle, active: bool) {
