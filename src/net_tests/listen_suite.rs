@@ -135,6 +135,68 @@ fn an_unknown_device_that_nobody_asked_for_raises_no_request() {
     });
 }
 
+/// The first datagram of a real DTLS client (its ClientHello), captured on a
+/// socket that never answers.
+async fn a_client_hello() -> Vec<u8> {
+    let sink = UdpSocket::bind("127.0.0.1:0").await.expect("bind sink");
+    let port = sink.local_addr().expect("addr").port();
+    let client =
+        tokio::task::spawn_local(dial(port, cert("hello-capture"), Duration::from_secs(2)));
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), sink.recv_from(&mut buf))
+        .await
+        .expect("client hello")
+        .expect("recv");
+    client.abort();
+    buf.truncate(n);
+    buf
+}
+
+/// User report: after some restarts one PC stopped accepting the other for
+/// good ("one side stays outdated"). A dialer that gives up in the middle of
+/// a handshake (restart, reboot, path change) used to leave the listener's
+/// handshake waiting forever, holding one of its handshake slots; once they
+/// were all held, every new connection was dropped silently. Abandoned
+/// handshakes must time out and give their slot back.
+#[cfg(target_os = "linux")]
+#[test]
+fn abandoned_handshakes_do_not_lock_the_listener_out() {
+    run(async {
+        let peer = cert("after-abandoned-peer");
+        let l = ListenerSetup::default()
+            .authorize(&peer)
+            .start(cert("abandoned-listener"))
+            .await;
+        let hello = a_client_hello().await;
+        // More half-open handshakes than the listener has slots, from a few
+        // loopback addresses so the per-address limiter does not kick in.
+        let mut silent = Vec::new();
+        for i in 0..40u8 {
+            let source = Ipv4Addr::new(127, 0, 1, 2 + i / 15);
+            let socket = UdpSocket::bind((source, 0)).await.expect("bind source");
+            socket
+                .send_to(&hello, loopback(l.port))
+                .await
+                .expect("send hello");
+            silent.push(socket);
+        }
+        // The legitimate device gets in once the abandoned handshakes expired.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match dial(l.port, peer.clone(), HANDSHAKE).await {
+                Ok(_) => break,
+                Err(e) if tokio::time::Instant::now() < deadline => {
+                    log::debug!("still locked out: {e}");
+                }
+                Err(e) => panic!("the listener stayed locked out by abandoned handshakes: {e}"),
+            }
+        }
+        drop(silent);
+        let mut l = l;
+        l.listener.terminate().await;
+    });
+}
+
 /// Kiosk mode turns every incoming connection away, authorized ones too,
 /// without raising approval requests; turning it off lets them in again.
 #[test]

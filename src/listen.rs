@@ -230,6 +230,10 @@ pub(crate) const MAX_DATAGRAM: usize = 65_536;
 /// reconnect storm produces (the connect side backs off to 5 s).
 const HANDSHAKES_PER_IP: u32 = 20;
 const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
+/// Upper bound for one incoming DTLS handshake. A handshake on a LAN takes
+/// well under a second; one still running after this was abandoned by the
+/// dialer and must give its slot back.
+const SERVER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hard cap on simultaneous accepted connections.
 const MAX_LIVE_CONNECTIONS: usize = 128;
 /// Addresses the handshake limiter tracks at most.
@@ -433,8 +437,22 @@ impl LanMouseListener {
                                         auto_source.clone(),
                                     ));
                                     // `false` = server role, as in the
-                                    // upstream listener wrapper.
-                                    match DTLSConn::new(conn, cfg, false, None).await {
+                                    // upstream listener wrapper. Bounded: a
+                                    // dialer that vanishes mid-handshake
+                                    // (restart, reboot, path change) left it
+                                    // waiting forever, holding a handshake
+                                    // slot; once every slot was held the
+                                    // listener dropped all new connections.
+                                    let handshake = tokio::time::timeout(
+                                        SERVER_HANDSHAKE_TIMEOUT,
+                                        DTLSConn::new(conn, cfg, false, None),
+                                    )
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        log::debug!("handshake with {addr} abandoned by the peer; giving up");
+                                        Err(webrtc_dtls::Error::ErrDeadlineExceeded)
+                                    });
+                                    match handshake {
                                         Ok(dtls) => {
                                             let dtls = Arc::new(dtls);
                                             let fingerprint = dtls
