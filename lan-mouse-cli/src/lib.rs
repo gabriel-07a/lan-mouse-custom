@@ -621,7 +621,12 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                         }
                         (true, Some(out), true, None) => format!("connected (to {out})"),
                         (true, _, _, Some(inc)) => format!("connected (from {inc})"),
-                        (true, None, _, None) => "waiting-approval".to_string(),
+                        // Only a refused dial with a pairing code waits for the
+                        // other PC; otherwise the link is simply being set up.
+                        (true, None, _, None) if state.pairing_code.is_some() => {
+                            "waiting-approval".to_string()
+                        }
+                        (true, None, _, None) => "connecting".to_string(),
                         (true, Some(out), false, None) => format!("reconnecting ({out})"),
                         (false, _, _, Some(inc)) => format!("receiving-only (from {inc})"),
                         (false, _, _, None) => "disconnected".to_string(),

@@ -498,6 +498,91 @@ activate_on_startup = true"
     fi
 }
 
+# A PC that is switched off, rebooted or loses its network says no goodbye: the
+# other side must stop reporting it as connected on its own (user report: after
+# rebooting one PC, the other kept showing "Connected"). SIGSTOP freezes the
+# peer with its sockets open, exactly like a machine that vanished from the
+# network; SIGCONT brings it back like the rebooted PC.
+VANISH_LIMIT_MS="${QA_VANISH_LIMIT_MS:-8000}"
+
+# poll <observer> until its first client is no longer "connected", up to 20 s;
+# prints the elapsed milliseconds (or "never")
+ms_until_not_connected() {
+    local name="$1" i
+    for i in $(seq 1 80); do
+        sleep 0.25
+        case "$(first_status "$name")" in
+            connected*) ;;
+            *) printf '%s' $((i * 250)); return 0 ;;
+        esac
+    done
+    printf 'never'
+}
+
+vanish_case() {
+    local gone="$1" observer="$2" pid elapsed
+    pid="${DAEMON_PID[$gone]}"
+    kill -STOP "$pid"
+    elapsed="$(ms_until_not_connected "$observer")"
+    note "$observer depois que $gone sumiu: $(first_status "$observer") (em ${elapsed}ms)"
+    if [ "$elapsed" != never ] && [ "$elapsed" -le "$VANISH_LIMIT_MS" ]; then
+        pass "$observer deixa de mostrar conectado quando $gone some (${elapsed}ms)"
+    else
+        fail "$observer continuou conectado depois que $gone sumiu (${elapsed}ms)"
+    fi
+    # Nothing may stay half-alive either: no stale incoming session.
+    sleep 2
+    case "$(first_status "$observer")" in
+        connected*|*"from "*|*"in="*) fail "$observer ainda mostra uma sessão com $gone: $(first_status "$observer")" ;;
+        *) pass "$observer sem sessão velha com $gone" ;;
+    esac
+    kill -CONT "$pid"
+    local waited=0
+    while [ "$waited" -lt 100 ]; do
+        case "$(first_status "$observer")" in
+            *bidirectional*) break ;;
+        esac
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    check_contains "$observer reconecta sozinho quando $gone volta" "bidirectional" "$(first_status "$observer")"
+    check_contains "$gone reconecta sozinho ao voltar" "bidirectional" "$(first_status "$gone")"
+}
+
+scenario_vanish() {
+    say ""
+    say "### scenario vanish: um PC some sem avisar (desligado/reiniciado/sem rede)"
+    start_pair || return 0
+    write_config a "$PORT_A" "[[clients]]
+hostname = \"b\"
+ips = [\"127.0.0.1\"]
+port = $PORT_B
+position = \"right\"
+activate_on_startup = true"
+    write_config b "$PORT_B" "[[clients]]
+hostname = \"a\"
+ips = [\"127.0.0.1\"]
+port = $PORT_A
+position = \"left\"
+activate_on_startup = true"
+    restart_daemon a || return 0
+    restart_daemon b || return 0
+    enable_emulation a
+    enable_emulation b
+    local waited=0
+    while [ "$waited" -lt 75 ]; do
+        case "$(first_status a)$(first_status b)" in
+            *bidirectional*bidirectional*) break ;;
+        esac
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    check_contains "A bidirecional antes do teste" "bidirectional" "$(first_status a)"
+    check_contains "B bidirecional antes do teste" "bidirectional" "$(first_status b)"
+    vanish_case b a
+    vanish_case a b
+}
+
 # Bug 4 precondition: the app loads whatever config exists. The installer is
 # responsible for not leaving an old config behind on a clean install; this
 # scenario documents what happens if it does.
@@ -915,7 +1000,7 @@ activate_on_startup = true"
 
 SCENARIOS=("$@")
 if [ "${#SCENARIOS[@]}" -eq 0 ]; then
-    SCENARIOS=(dual duplicate peer_down disconnect revoke side close noprompt grace stale_config reset_config no_spin isolation)
+    SCENARIOS=(dual duplicate peer_down vanish disconnect revoke side close noprompt grace stale_config reset_config no_spin isolation)
 fi
 
 say "lan-mouse QA two-instances (repo: $REPO_ROOT, bin: $BIN, base: $BASE)"
@@ -928,6 +1013,7 @@ for scenario in "${SCENARIOS[@]}"; do
         duplicate) scenario_duplicate ;;
         ipv6_only) scenario_ipv6_only ;;
         peer_down) scenario_peer_down ;;
+        vanish) scenario_vanish ;;
         side) scenario_side ;;
         close) scenario_close ;;
         noprompt) scenario_noprompt ;;
@@ -942,7 +1028,7 @@ for scenario in "${SCENARIOS[@]}"; do
         isolation) scenario_isolation ;;
         *)
             say "cenário desconhecido: $scenario"
-            say "use: dual duplicate ipv6_only peer_down disconnect stale_config reset_config no_spin isolation"
+            say "use: dual duplicate ipv6_only peer_down vanish disconnect stale_config reset_config no_spin isolation"
             say "(ipv6_only é histórico e sempre reporta SKIP; o produto é IPv4-only)"
             exit 2
             ;;

@@ -128,6 +128,9 @@ struct ConnCtx {
     cable_failed_at: Rc<RefCell<HashMap<ClientHandle, Instant>>>,
     /// whether the [`path_watcher`] task is running
     path_watch: Rc<Cell<bool>>,
+    /// when a connect intent was last sent per handle (see
+    /// [`crate::listen::ConnectIntents`])
+    intent_sent: Rc<RefCell<HashMap<ClientHandle, Instant>>>,
 }
 
 /// Latency measurement state of one outgoing transport.
@@ -376,6 +379,7 @@ impl LanMouseConnection {
             migrating: Default::default(),
             cable_failed_at: Default::default(),
             path_watch: Default::default(),
+            intent_sent: Default::default(),
         };
         Self {
             sender: ConnectionSender { ctx },
@@ -1047,6 +1051,45 @@ async fn verify_connected_peer(
     }
 }
 
+/// Resend a connect intent at most this often while the user's Connect is
+/// recent (a lost datagram is covered by the next attempt; an older peer
+/// treats each notice as a failed handshake, so it must stay rare).
+const INTENT_RESEND_INTERVAL: Duration = Duration::from_secs(10);
+
+impl ConnCtx {
+    /// Tell each address that a person here asked to connect, so the other
+    /// PC may show a request to approve if it refuses this PC.
+    async fn announce_connect_intent(&self, handle: ClientHandle, addrs: &[SocketAddr]) {
+        let due = self
+            .intent_sent
+            .borrow()
+            .get(&handle)
+            .is_none_or(|at| at.elapsed() >= INTENT_RESEND_INTERVAL);
+        if !due {
+            return;
+        }
+        self.intent_sent.borrow_mut().insert(handle, Instant::now());
+        let packet =
+            crate::listen::connect_intent_packet(&crypto::certificate_fingerprint(&self.cert));
+        for addr in addrs {
+            let bind = if addr.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            };
+            match UdpSocket::bind(bind).await {
+                Ok(socket) => {
+                    if let Err(e) = socket.send_to(&packet, addr).await {
+                        log::debug!("could not announce the connect request to {addr}: {e}");
+                    }
+                }
+                Err(e) => log::debug!("could not open a socket for the connect request: {e}"),
+            }
+        }
+        log::info!("client {handle}: connect request announced to {addrs:?}");
+    }
+}
+
 /// How often live links are checked against the cable candidates.
 const PATH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1288,6 +1331,9 @@ async fn connect_to_handle(
         // rotated certificate needs a second handshake otherwise. The pin is
         // enforced on the completed connection below, before it is installed
         // or any application data is exchanged.
+        if ctx.client_manager.user_connect_recent(handle) {
+            ctx.announce_connect_intent(handle, &addrs).await;
+        }
         let (conn, addr) = connect_first(
             addrs,
             ctx.cert.clone(),
@@ -1371,7 +1417,7 @@ async fn connect_to_handle(
     .await;
 
     ctx.connecting.borrow_mut().remove(&handle);
-    let code = match &result {
+    let mut code = match &result {
         Ok(()) => {
             ctx.client_manager.set_last_error(handle, None);
             None
@@ -1388,6 +1434,23 @@ async fn connect_to_handle(
             )
         }
     };
+    if code.is_some() && !ctx.client_manager.user_connect_recent(handle) {
+        // The other PC refused this one, and nobody here asked to connect
+        // (a background reconnect): it shows no request then (see
+        // `listen::ConnectIntents`), so retrying could never succeed and a
+        // pairing code would point at a request that does not exist. Stop
+        // until the user presses Connect, which asks the other PC.
+        log::info!(
+            "client {handle}: the other PC does not accept this PC; not retrying until Connect is pressed"
+        );
+        ctx.client_manager.deactivate_client(handle);
+        ctx.client_manager.set_last_error(
+            handle,
+            Some(lan_mouse_ipc::LAST_ERROR_NOT_ACCEPTED.to_string()),
+        );
+        ctx.notify_state_changed(handle);
+        code = None;
+    }
     if ctx.client_manager.pairing_code(handle) != code {
         if let Some(code) = &code {
             log::info!(
@@ -2681,6 +2744,10 @@ mod tests {
                 let mut listener = listener_with_authorized(port, listener_cert, Vec::new()).await;
 
                 let (manager, handle) = client_manager_for(port);
+                // The user pressed Connect: the refusal becomes a request on
+                // the listener (a background dial raises none, see
+                // `a_background_reconnect_never_raises_a_request_but_connect_does`).
+                manager.note_user_connect(handle);
                 let conn = LanMouseConnection::new(client_cert, manager, 500);
                 let result = conn.send(ProtoEvent::Ping, handle).await;
                 assert!(result.is_err(), "the peer must not be reachable");

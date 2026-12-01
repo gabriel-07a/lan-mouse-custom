@@ -863,8 +863,53 @@ struct MetricSample {
     loss_percent: u8,
 }
 
+/// Requests to the service, written by a dedicated thread.
+///
+/// The UI thread only queues: a blocking socket write on it froze the whole
+/// window whenever the service stopped reading. A failed write closes the
+/// connection, which makes the bridge reconnect.
+struct ServiceWriter {
+    tx: std::sync::mpsc::Sender<FrontendRequest>,
+}
+
+impl ServiceWriter {
+    fn spawn(mut writer: FrontendRequestWriter) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<FrontendRequest>();
+        std::thread::spawn(move || {
+            while let Ok(request) = rx.recv() {
+                if let Err(error) = writer.request(request) {
+                    log::warn!("IPC write failed ({error}); reconnecting to the service");
+                    writer.shutdown();
+                    return;
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    fn request(&mut self, request: FrontendRequest) -> Result<(), String> {
+        self.tx
+            .send(request)
+            .map_err(|_| "the connection to the service is closed".to_string())
+    }
+}
+
+/// Pause between two attempts to reach the service after losing it.
+const BRIDGE_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Forget everything that claims a live link: while the service is gone,
+/// nothing on screen may still say "Connected". Fresh state comes with the
+/// snapshot sent after reconnecting.
+fn forget_liveness(state: &mut ClientState) {
+    state.active_addr = None;
+    state.incoming_addr = None;
+    state.last_pong_at = None;
+    state.alive = false;
+    state.rtt_ms = None;
+}
+
 enum BridgeMessage {
-    Writer(FrontendRequestWriter),
+    Writer(ServiceWriter),
     Event(Box<FrontendEvent>),
     Error(String),
     /// The service closed the IPC stream (crash or shutdown).
@@ -872,7 +917,7 @@ enum BridgeMessage {
 }
 
 struct Dashboard {
-    writer: Option<FrontendRequestWriter>,
+    writer: Option<ServiceWriter>,
     language: Language,
     clients: HashMap<ClientHandle, (ClientConfig, ClientState)>,
     pending: Vec<PendingView>,
@@ -1003,39 +1048,54 @@ impl Dashboard {
         dashboard
     }
 
-    /// The service bridge: a thread that connects over IPC and forwards
-    /// every event.
+    /// The service bridge: a thread that connects over IPC, forwards every
+    /// event and reconnects whenever the connection is lost.
+    ///
+    /// The service restarts (update, crash, reinstall) or drops a frontend
+    /// that stopped reading; a GUI that never reconnected stayed frozen on the
+    /// last state, e.g. still showing a rebooted PC as connected.
     fn spawn_bridge(tx: async_channel::Sender<BridgeMessage>) {
         std::thread::spawn(move || {
-            let (mut reader, writer) = match lan_mouse_ipc::connect() {
-                Ok(connection) => connection,
-                Err(error) => {
-                    let _ = tx.send_blocking(BridgeMessage::Error(error.to_string()));
-                    return;
-                }
-            };
-            if tx.send_blocking(BridgeMessage::Writer(writer)).is_err() {
-                return;
-            }
             loop {
-                match reader.next_event() {
-                    Some(Ok(event)) => {
+                match lan_mouse_ipc::connect() {
+                    Ok((mut reader, writer)) => {
+                        let writer = ServiceWriter::spawn(writer);
+                        if tx.send_blocking(BridgeMessage::Writer(writer)).is_err() {
+                            return;
+                        }
+                        loop {
+                            match reader.next_event() {
+                                Some(Ok(event)) => {
+                                    if tx
+                                        .send_blocking(BridgeMessage::Event(Box::new(event)))
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                // Undecodable frames are skipped by the reader;
+                                // an error here is the socket itself failing.
+                                Some(Err(error)) => {
+                                    log::warn!("frontend event error: {error}");
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                        if tx.send_blocking(BridgeMessage::Closed).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
                         if tx
-                            .send_blocking(BridgeMessage::Event(Box::new(event)))
+                            .send_blocking(BridgeMessage::Error(error.to_string()))
                             .is_err()
                         {
                             return;
                         }
                     }
-                    Some(Err(error)) => log::warn!("frontend event error: {error}"),
-                    None => {
-                        // The service closed the IPC socket (crash or exit).
-                        // Tell the UI instead of silently freezing on stale
-                        // state: every request from then on is lost.
-                        let _ = tx.send_blocking(BridgeMessage::Closed);
-                        return;
-                    }
                 }
+                std::thread::sleep(BRIDGE_RECONNECT_DELAY);
             }
         });
     }
@@ -1385,14 +1445,19 @@ impl Dashboard {
             }
             BridgeMessage::Event(event) => self.handle_event(*event),
             BridgeMessage::Error(error) => {
-                self.status = format!("Service error: {error}");
+                self.status = format!("{}: {error}", self.tr("Service unavailable, retrying"));
             }
             BridgeMessage::Closed => {
-                // Keep showing the last state but never pretend it is live: the
-                // service is gone, so every subsequent request is lost.
+                // Keep the cards but never pretend they are live: the service
+                // is gone until the bridge reconnects and a new snapshot
+                // arrives.
                 self.writer = None;
-                self.status =
-                    "Lost connection to the Lan Mouse service — restart Lan Mouse".to_string();
+                for (_, state) in self.clients.values_mut() {
+                    forget_liveness(state);
+                }
+                self.status = self
+                    .tr("Lost connection to the Lan Mouse service, reconnecting…")
+                    .to_string();
             }
         }
     }
@@ -1518,6 +1583,8 @@ impl Dashboard {
         };
         if let Err(error) = writer.request(request) {
             self.status = format!("IPC write error: {error}");
+            // The writer thread is gone; the bridge is reconnecting.
+            self.writer = None;
         }
     }
 
@@ -2509,17 +2576,26 @@ impl Dashboard {
                         )
                     })
                     .when(peer.last_error.is_some() && peer.pairing_code.is_none(), |this| {
+                        // The other PC no longer accepts this one and nobody
+                        // asked: a hint with the way out, not a raw error.
+                        let not_accepted = peer.last_error.as_deref()
+                            == Some(lan_mouse_ipc::LAST_ERROR_NOT_ACCEPTED);
+                        let text = if not_accepted {
+                            self.tr("The other PC does not accept this PC anymore (it may have been reset or removed it). Press Connect to ask it again: it will show a request to approve.").to_string()
+                        } else {
+                            format!(
+                                "{} {}",
+                                self.tr("last error:"),
+                                peer.last_error.clone().unwrap_or_default()
+                            )
+                        };
                         this.child(
                             div()
                                 .w_full()
                                 .text_xs()
-                                .text_color(rgb(RED))
-                                .truncate()
-                                .child(format!(
-                                    "{} {}",
-                                    self.tr("last error:"),
-                                    peer.last_error.clone().unwrap_or_default()
-                                )),
+                                .text_color(rgb(if not_accepted { AMBER } else { RED }))
+                                .when(!not_accepted, |line| line.truncate())
+                                .child(text),
                         )
                     }),
             )
@@ -5729,6 +5805,41 @@ mod tests {
             sticky_endpoint(&mut shown, &mut candidate, None, now + hold, hold),
             None
         );
+    }
+
+    #[test]
+    fn losing_the_service_never_leaves_a_card_connected() {
+        let now = 1_000_000;
+        let mut live = state(
+            true,
+            true,
+            Some("192.168.1.20:4242"),
+            Some("192.168.1.20:51000"),
+            Some(now),
+        );
+        live.rtt_ms = Some(3);
+        forget_liveness(&mut live);
+        let members = vec![member(0, config(Some("desktop"), Some("aa")), live)];
+        let peer = aggregate_peer(&members).expect("aggregate");
+        let shown = link_state(
+            peer.active,
+            peer.alive,
+            peer.has_outgoing,
+            peer.has_incoming,
+            peer.last_pong_at,
+            now,
+        );
+        assert!(
+            !matches!(
+                shown,
+                LinkState::Connected
+                    | LinkState::ConnectedBidirectional
+                    | LinkState::ConnectedDegraded
+            ),
+            "shown as {shown:?} while the service is gone"
+        );
+        // The user's choice (enabled) survives; only the liveness is dropped.
+        assert!(peer.active);
     }
 
     #[test]

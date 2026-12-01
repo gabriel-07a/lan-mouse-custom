@@ -221,6 +221,9 @@ pub(crate) struct DeskBuilder {
     top_config: Vec<(&'static str, String)>,
     /// loopback peers need pairing approval like real machines
     untrusted: bool,
+    /// start without waiting for the configured links to connect (a link
+    /// that is expected never to come up)
+    no_link_wait: bool,
     /// every PC answers discovery probes on its own port
     discoverable: bool,
     /// Caps Lock / Num Lock state per PC before its service starts
@@ -273,6 +276,13 @@ impl DeskBuilder {
     /// real machines.
     pub(crate) fn untrusted(mut self) -> Self {
         self.untrusted = true;
+        self
+    }
+
+    /// Return from [`Self::start`] without waiting for the configured links
+    /// (for scenarios where a link must not come up).
+    pub(crate) fn without_link_wait(mut self) -> Self {
+        self.no_link_wait = true;
         self
     }
 
@@ -472,7 +482,9 @@ impl DeskBuilder {
             hand: self.hand,
             started: Instant::now(),
         };
-        desk.wait_for_links(link_wait).await;
+        if !self.no_link_wait {
+            desk.wait_for_links(link_wait).await;
+        }
         desk
     }
 }

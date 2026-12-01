@@ -32,7 +32,15 @@ pub struct ClientManager {
     /// or the interface index changes, so it is never written to the config
     /// and never part of [`ClientState::ips`].
     wired: Rc<RefCell<HashMap<ClientHandle, Vec<WiredAddr>>>>,
+    /// When the user last asked to connect to each client (Connect, adding
+    /// or approving the device). Only dials within
+    /// [`USER_CONNECT_WINDOW`] of it may ask the other PC for approval.
+    user_connect: Rc<RefCell<HashMap<ClientHandle, Instant>>>,
 }
+
+/// How long after a user's Connect the dials count as asked for by a person
+/// (so the other PC may show a connection request).
+pub(crate) const USER_CONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl ClientManager {
     /// get all clients
@@ -186,6 +194,7 @@ impl ClientManager {
         // the previous session's address preference.
         self.preferred.borrow_mut().remove(&client);
         self.wired.borrow_mut().remove(&client);
+        self.user_connect.borrow_mut().remove(&client);
         // remove id from occupied ids
         self.clients.borrow_mut().try_remove(client as usize)
     }
@@ -781,6 +790,24 @@ impl ClientManager {
             .map(|(_, s)| s.ips.clone())
     }
 
+    /// The user just asked to connect to `handle`.
+    pub(crate) fn note_user_connect(&self, handle: ClientHandle) {
+        if self.clients.borrow().contains(handle as usize) {
+            self.user_connect
+                .borrow_mut()
+                .insert(handle, Instant::now());
+        }
+    }
+
+    /// Whether the user asked to connect to `handle` within
+    /// [`USER_CONNECT_WINDOW`].
+    pub(crate) fn user_connect_recent(&self, handle: ClientHandle) -> bool {
+        self.user_connect
+            .borrow()
+            .get(&handle)
+            .is_some_and(|at| at.elapsed() < USER_CONNECT_WINDOW)
+    }
+
     fn has_wired_ip(&self, handle: ClientHandle, ip: IpAddr) -> bool {
         self.wired
             .borrow()
@@ -1371,5 +1398,20 @@ mod tests {
         let reused = manager.add_client();
         assert_eq!(reused, handle);
         assert!(manager.wired_addrs(reused).is_empty());
+    }
+
+    #[test]
+    fn a_user_connect_is_remembered_per_client_and_forgotten_on_removal() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        assert!(!manager.user_connect_recent(handle), "nobody asked yet");
+        manager.note_user_connect(handle);
+        assert!(manager.user_connect_recent(handle));
+        manager.remove_client(handle);
+        let reused = manager.add_client();
+        assert!(!manager.user_connect_recent(reused));
+        // an unknown handle is ignored
+        manager.note_user_connect(99);
+        assert!(!manager.user_connect_recent(99));
     }
 }

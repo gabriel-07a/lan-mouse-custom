@@ -12,7 +12,8 @@ use webrtc_util::Conn;
 
 use super::{HANDSHAKES_PER_IP, ListenEvent, PairingWindow};
 use crate::net_tests::{
-    ListenerSetup, cert, closed_within, dial, fingerprint, free_port, loopback, send, send_raw,
+    ListenerSetup, announce_connect_intent, cert, closed_within, dial, fingerprint, free_port,
+    loopback, send, send_raw,
 };
 
 const HANDSHAKE: Duration = Duration::from_secs(3);
@@ -69,7 +70,8 @@ fn an_authorized_device_connects_and_is_heard() {
     });
 }
 
-/// An unknown device is refused and reported once as a request to approve.
+/// An unknown device whose user asked to connect is refused and reported
+/// once as a request to approve.
 #[test]
 fn an_unknown_device_is_refused_and_reported() {
     run(async {
@@ -77,12 +79,56 @@ fn an_unknown_device_is_refused_and_reported() {
         let mut l = ListenerSetup::default()
             .start(cert("unknown-listener"))
             .await;
+        announce_connect_intent(l.port, &stranger).await;
         assert!(dial(l.port, stranger.clone(), HANDSHAKE).await.is_err());
         let reported = l
             .expect("rejected", HANDSHAKE, |event| match event {
                 ListenEvent::Rejected { fingerprint, .. } => Some(fingerprint.clone()),
                 _ => None,
             })
+            .await;
+        assert_eq!(reported, fingerprint(&stranger));
+        l.listener.terminate().await;
+    });
+}
+
+/// A device that dials without its user asking (a background reconnect after
+/// this machine forgot it) is refused without a request: nobody asked, so
+/// nothing may pop up here.
+#[test]
+fn an_unknown_device_that_nobody_asked_for_raises_no_request() {
+    run(async {
+        let stranger = cert("unasked-peer");
+        let mut l = ListenerSetup::default()
+            .start(cert("unasked-listener"))
+            .await;
+        assert!(dial(l.port, stranger.clone(), HANDSHAKE).await.is_err());
+        let events = l.drain(QUIET).await;
+        assert_eq!(
+            rejections(&events),
+            0,
+            "a request appeared without anyone asking"
+        );
+        // The notice alone is not a connection and opens nothing.
+        announce_connect_intent(l.port, &stranger).await;
+        let events = l.drain(QUIET).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ListenEvent::Accept { .. })),
+            "a connect intent must not be accepted as a connection"
+        );
+        // Once its user asks, the same refusal is shown.
+        assert!(dial(l.port, stranger.clone(), HANDSHAKE).await.is_err());
+        let reported = l
+            .expect(
+                "rejected after the intent",
+                HANDSHAKE,
+                |event| match event {
+                    ListenEvent::Rejected { fingerprint, .. } => Some(fingerprint.clone()),
+                    _ => None,
+                },
+            )
             .await;
         assert_eq!(reported, fingerprint(&stranger));
         l.listener.terminate().await;

@@ -162,6 +162,18 @@ impl TestListener {
 }
 
 /// A raw DTLS client: the handshake result, so refusals can be asserted.
+/// What a service sends before a dial its user asked for: lets the listener
+/// show the refused attempt as a request to approve.
+pub(crate) async fn announce_connect_intent(port: u16, cert: &Certificate) {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    udp.send_to(
+        &crate::listen::connect_intent_packet(&fingerprint(cert)),
+        loopback(port),
+    )
+    .await
+    .expect("send connect intent");
+}
+
 pub(crate) async fn dial(
     port: u16,
     cert: Certificate,

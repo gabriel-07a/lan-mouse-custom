@@ -21,6 +21,11 @@ use std::net::TcpStream;
 /// surface a real failure.
 const SERVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound for writing one request. A service that stops reading must not
+/// block a frontend forever (a GUI froze on a blocking write); the write then
+/// fails and the frontend drops and reopens the connection.
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct FrontendEventReader {
     #[cfg(unix)]
     lines: Lines<BufReader<UnixStream>>,
@@ -59,6 +64,15 @@ impl FrontendRequestWriter {
         json.push('\n');
         self.line_writer.write_all(json.as_bytes())?;
         Ok(())
+    }
+
+    /// Close the connection in both directions, so a thread blocked reading
+    /// the matching [`FrontendEventReader`] sees the end of the stream.
+    pub fn shutdown(&mut self) {
+        let _ = self
+            .line_writer
+            .get_ref()
+            .shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -124,6 +138,7 @@ fn make_connection(
     rx: UnixStream,
 ) -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
     let tx = rx.try_clone()?;
+    tx.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT))?;
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let line_writer = LineWriter::new(tx);
@@ -137,6 +152,7 @@ fn make_connection(
     rx: TcpStream,
 ) -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
     let tx = rx.try_clone()?;
+    tx.set_write_timeout(Some(REQUEST_WRITE_TIMEOUT))?;
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let line_writer = LineWriter::new(tx);

@@ -232,3 +232,99 @@ async fn the_scan_reports_the_port_and_identity_add_needs() {
         })
         .await;
 }
+
+/// Whether a connection request shows up on a frontend within `wait`.
+async fn a_request_shows_up(events: &mut AsyncFrontendEventReader, wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match events.next_event(Some(left)).await {
+            Ok(Some(FrontendEvent::PendingRequests(pending))) if !pending.is_empty() => {
+                return true;
+            }
+            Ok(Some(_)) => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// User report: the Windows PC showed a connection request from the Ubuntu
+/// PC as soon as Lan Mouse was opened, although nobody had touched Ubuntu:
+/// its service kept reconnecting in the background after Windows had been
+/// reinstalled (and had forgotten Ubuntu).
+///
+/// A configured, auto-started link to a PC that does not know this one must
+/// never raise a request there; the dialing side stops retrying and says
+/// how to ask. Pressing Connect then shows the request, with the same code
+/// on both screens.
+#[tokio::test(flavor = "current_thread")]
+async fn a_background_reconnect_never_raises_a_request_but_connect_does() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            // A has B configured (and starts it); B has never seen A.
+            let desk = Desk::builder()
+                .pc("A", 1920, 1080)
+                .pc("B", 1920, 1080)
+                .untrusted()
+                .place("B", input_capture::Position::Left, "A")
+                .without_link_wait()
+                .start()
+                .await;
+            let (_a_events, mut a_requests) = frontend(&desk, "A").await;
+            let (mut b_events, mut b_requests) = frontend(&desk, "B").await;
+            b_requests
+                .request(FrontendRequest::ListPending)
+                .await
+                .expect("list pending");
+
+            desk.wait_until(
+                "A gives up and says the other PC does not accept it",
+                Duration::from_secs(10),
+                |desk| {
+                    desk.pc("A")
+                        .clients
+                        .get_client_states()
+                        .iter()
+                        .any(|(_, _, state)| {
+                            !state.active
+                                && state.pairing_code.is_none()
+                                && state.last_error.as_deref()
+                                    == Some(lan_mouse_ipc::LAST_ERROR_NOT_ACCEPTED)
+                        })
+                },
+            )
+            .await;
+            assert!(
+                !a_request_shows_up(&mut b_events, Duration::from_secs(3)).await,
+                "B showed a request although nobody asked on A\n{}",
+                desk.report()
+            );
+
+            // The user presses Connect on A: now B asks, with A's code.
+            let handle = desk.pc("A").clients.get_client_states()[0].0;
+            a_requests
+                .request(FrontendRequest::Activate(handle, true))
+                .await
+                .expect("activate");
+            let pending = next_pending(&mut b_events).await;
+            desk.wait_until(
+                "A shows the code of B's request",
+                Duration::from_secs(10),
+                |desk| {
+                    desk.pc("A")
+                        .clients
+                        .get_client_states()
+                        .iter()
+                        .any(|(_, _, state)| {
+                            state.pairing_code.as_deref() == Some(pending.sas.as_str())
+                        })
+                },
+            )
+            .await;
+        })
+        .await;
+}

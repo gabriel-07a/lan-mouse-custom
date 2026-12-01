@@ -87,6 +87,13 @@ impl Language {
                 }
                 "Service running" => "Serviço ativo",
                 "Service offline" => "Serviço parado",
+                "The other PC does not accept this PC anymore (it may have been reset or removed it). Press Connect to ask it again: it will show a request to approve." => {
+                    "O outro PC não aceita mais este PC (pode ter sido reinstalado ou removido). Clique em Conectar para pedir de novo: ele vai mostrar um pedido para aprovar."
+                }
+                "Service unavailable, retrying" => "Serviço indisponível, tentando de novo",
+                "Lost connection to the Lan Mouse service, reconnecting…" => {
+                    "Conexão com o serviço do Lan Mouse perdida, reconectando…"
+                }
                 "Go to this PC" => "Ir para este PC",
                 "Edit" => "Editar",
                 "Remove" => "Remover",

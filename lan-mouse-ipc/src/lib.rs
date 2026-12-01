@@ -972,6 +972,11 @@ pub struct Diagnostics {
     pub network_tuning: Option<String>,
 }
 
+/// [`ClientState::last_error`] of a client whose dial the other PC refused
+/// while nobody on this PC had asked to connect: the service stops retrying
+/// and frontends show a translated hint instead of a raw error.
+pub const LAST_ERROR_NOT_ACCEPTED: &str = "the other PC does not accept this PC (it may have been reset or removed it): press Connect to ask it again";
+
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
 pub enum FrontendRequest {
     /// announce the frontend IPC version

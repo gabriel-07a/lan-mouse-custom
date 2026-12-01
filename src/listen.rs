@@ -332,9 +332,10 @@ impl LanMouseListener {
             ..Default::default()
         };
 
-        let mut listener = bind_listener(port).await?;
+        let intents: ConnectIntents = Default::default();
+        let mut listener = bind_listener(port, &intents).await?;
         let (wired_tx, mut wired_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut wired = WiredListeners::new(port, wired_tx);
+        let mut wired = WiredListeners::new(port, wired_tx, intents.clone());
 
         let conns: ConnMap = Default::default();
         let sessions: SessionMap = Default::default();
@@ -414,6 +415,7 @@ impl LanMouseListener {
                                 let sessions = sessions_clone.clone();
                                 let generation = generation_clone.clone();
                                 let cfg = cfg.clone();
+                                let intents = intents.clone();
                                 spawn_local(async move {
                                     let _permit = permit;
                                     let recorded: Arc<Mutex<Option<String>>> = Default::default();
@@ -606,7 +608,16 @@ impl LanMouseListener {
                                                 webrtc_dtls::Error::ErrVerifyDataMismatch
                                             ) {
                                                 if let Some(fingerprint) = recorded.lock().expect("lock").take() {
-                                                    let _ = listen_tx.send(ListenEvent::Rejected { addr, fingerprint });
+                                                    if has_connect_intent(&intents, &fingerprint) {
+                                                        let _ = listen_tx.send(ListenEvent::Rejected { addr, fingerprint });
+                                                    } else {
+                                                        // Nobody asked on that PC (a
+                                                        // background reconnect): refuse
+                                                        // without a request to approve.
+                                                        log::info!(
+                                                            "refused {addr} ({fingerprint}): not authorized and nobody asked to connect on that PC; no request shown"
+                                                        );
+                                                    }
                                                 }
                                             } else {
                                                 log::debug!("handshake with {addr} failed: {e}");
@@ -619,7 +630,7 @@ impl LanMouseListener {
                         },
                         port = request_port_change_rx.recv() => {
                             let port = port.expect("channel closed");
-                            match bind_listener(port).await {
+                            match bind_listener(port, &intents).await {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;
                                     listener = new_listener;
@@ -874,9 +885,95 @@ fn per_connection_verify(
 /// supported setups (Windows, macOS and Linux) work over IPv4, and keeping one
 /// family removes the address-flapping/duplicate-session failure modes that
 /// occurred when both A and AAAA records were available.
-async fn bind_listener(port: u16) -> Result<impl Listener, webrtc_util::Error> {
+async fn bind_listener(
+    port: u16,
+    intents: &ConnectIntents,
+) -> Result<impl Listener, webrtc_util::Error> {
     let primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    webrtc_util::conn::conn_udp_listener::listen(primary).await
+    listen_at(primary, intents).await
+}
+
+/// Bind one DTLS listener whose first-packet filter takes connect intents.
+async fn listen_at(
+    addr: SocketAddr,
+    intents: &ConnectIntents,
+) -> Result<impl Listener, webrtc_util::Error> {
+    webrtc_util::conn::conn_udp_listener::ListenConfig {
+        accept_filter: Some(intent_filter(intents.clone())),
+        ..Default::default()
+    }
+    .listen(addr)
+    .await
+}
+
+/// Prefix of the "a person asked to connect" notice, see [`ConnectIntents`].
+pub(crate) const CONNECT_INTENT_MAGIC: &[u8; 8] = b"LMWANT01";
+
+/// How long a connect intent lets that device's refused attempts show up as
+/// a request to approve.
+pub(crate) const CONNECT_INTENT_TTL: Duration = Duration::from_secs(120);
+
+/// Upper bound of remembered intents (the notice is unauthenticated).
+const MAX_CONNECT_INTENTS: usize = 256;
+
+/// Fingerprints whose user asked to connect to this machine, and when.
+///
+/// A refused handshake becomes a connection request (Approve/Deny) only when
+/// the dialing device's user did something to connect (Connect, adding or
+/// approving the device): its service then sends [`CONNECT_INTENT_MAGIC`] +
+/// its fingerprint to our DTLS port right before dialing. Background
+/// reconnects (a service running with no window, after this machine forgot
+/// the device) send none and are refused silently, so a request never
+/// appears without anyone asking for it.
+///
+/// The notice is unauthenticated, but it only decides whether a refused
+/// attempt is shown: the handshake and the approval are unchanged.
+pub(crate) type ConnectIntents = Arc<Mutex<HashMap<String, std::time::Instant>>>;
+
+/// Parse a connect intent datagram into the sender's fingerprint.
+pub(crate) fn parse_connect_intent(packet: &[u8]) -> Option<String> {
+    let rest = packet.strip_prefix(CONNECT_INTENT_MAGIC.as_slice())?;
+    let fingerprint = std::str::from_utf8(rest).ok()?.trim();
+    crypto::normalize_fingerprint(fingerprint)
+}
+
+/// The connect intent datagram for `fingerprint`.
+pub(crate) fn connect_intent_packet(fingerprint: &str) -> Vec<u8> {
+    let mut packet = CONNECT_INTENT_MAGIC.to_vec();
+    packet.extend_from_slice(fingerprint.as_bytes());
+    packet
+}
+
+fn note_connect_intent(intents: &ConnectIntents, fingerprint: String, now: std::time::Instant) {
+    let mut intents = intents.lock().unwrap_or_else(|e| e.into_inner());
+    intents.retain(|_, at| now.duration_since(*at) < CONNECT_INTENT_TTL);
+    if intents.len() >= MAX_CONNECT_INTENTS && !intents.contains_key(&fingerprint) {
+        return;
+    }
+    intents.insert(fingerprint, now);
+}
+
+/// Whether the user of `fingerprint` recently asked to connect.
+pub(crate) fn has_connect_intent(intents: &ConnectIntents, fingerprint: &str) -> bool {
+    intents
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(fingerprint)
+        .is_some_and(|at| at.elapsed() < CONNECT_INTENT_TTL)
+}
+
+/// First-packet filter: a connect intent is recorded and never becomes a
+/// connection; anything else is accepted as before.
+fn intent_filter(intents: ConnectIntents) -> webrtc_util::conn::conn_udp_listener::AcceptFilterFn {
+    Box::new(move |packet: &[u8]| {
+        let intent = parse_connect_intent(packet);
+        let accept = intent.is_none();
+        if let Some(fingerprint) = intent {
+            log::info!("connect request announced by {fingerprint}");
+            note_connect_intent(&intents, fingerprint, std::time::Instant::now());
+        }
+        Box::pin(async move { accept })
+    })
 }
 
 /// One accepted transport, before the DTLS handshake.
@@ -909,15 +1006,21 @@ struct WiredListeners {
     running: Rc<RefCell<HashMap<SocketAddr, (u64, tokio_util::sync::CancellationToken)>>>,
     next_id: u64,
     tx: tokio::sync::mpsc::UnboundedSender<Accepted>,
+    intents: ConnectIntents,
 }
 
 impl WiredListeners {
-    fn new(port: u16, tx: tokio::sync::mpsc::UnboundedSender<Accepted>) -> Self {
+    fn new(
+        port: u16,
+        tx: tokio::sync::mpsc::UnboundedSender<Accepted>,
+        intents: ConnectIntents,
+    ) -> Self {
         Self {
             port,
             running: Default::default(),
             next_id: 0,
             tx,
+            intents,
         }
     }
 
@@ -942,7 +1045,7 @@ impl WiredListeners {
             }
             // Fails while the address is still tentative (duplicate address
             // detection); the next refresh retries.
-            let listener = match webrtc_util::conn::conn_udp_listener::listen(addr).await {
+            let listener = match listen_at(addr, &self.intents).await {
                 Ok(listener) => listener,
                 Err(e) => {
                     log::debug!("cable listener on {addr} not ready: {e}");

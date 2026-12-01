@@ -838,6 +838,11 @@ impl Service {
                 // control the peer, the outgoing controls become meaningful
                 // again.
                 self.auto_activated_clients.remove(&handle);
+                if active {
+                    // A person asked: this dial may ask the other PC to
+                    // approve this one (see `listen::ConnectIntents`).
+                    self.client_manager.note_user_connect(handle);
+                }
                 self.set_client_active(handle, active);
                 self.save_config();
                 // Connecting again must fix a stuck PC, not only redial: a
@@ -922,6 +927,8 @@ impl Service {
                     .expect("newly added client must exist");
                 log::info!("added client {handle} atomically");
                 self.notify_frontend(FrontendEvent::Created(handle, config, state));
+                // Adding a device is asking to connect to it.
+                self.client_manager.note_user_connect(handle);
                 self.activate_client(handle);
                 self.save_config();
             }
@@ -1488,6 +1495,9 @@ impl Service {
                 );
                 self.refresh_maps();
                 let outgoing = self.devices.read().expect("lock").outgoing(&fingerprint);
+                // The user approved (or authorized) this device here: the
+                // link back to it is asked for by a person too.
+                let approved_here = self.pending_reverse.contains_key(&fingerprint);
                 if let Some((name, _position)) = self.pending_reverse.remove(&fingerprint) {
                     // The user picked a position while authorizing the device.
                     // When the peer is already a configured client the existing
@@ -1531,6 +1541,11 @@ impl Service {
                     );
                     if let Some(handle) = self.client_with_fingerprint(&fingerprint) {
                         self.attach_incoming(handle, addr);
+                    }
+                }
+                if approved_here {
+                    if let Some(handle) = self.client_with_fingerprint(&fingerprint) {
+                        self.client_manager.note_user_connect(handle);
                     }
                 }
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
@@ -3167,6 +3182,8 @@ impl Service {
                     self.client_manager
                         .set_fingerprint(handle, Some(fingerprint.clone()));
                     self.client_manager.set_hostname(handle, Some(name.clone()));
+                    // approved by the user just now
+                    self.client_manager.note_user_connect(handle);
                     self.activate_client(handle);
                     self.broadcast_client(handle);
                 }
