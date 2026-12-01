@@ -78,8 +78,19 @@ pub(crate) fn events() -> Vec<FrontendEvent> {
             .join(":")
     };
 
-    let mut bidirectional = connected(166, 3);
-    bidirectional.incoming_addr = Some(SocketAddr::new(ip(166), 51544));
+    // The desktop sits on a direct cable (IPv6 link-local), as after
+    // plugging one in: the card shows the "Cable" badge.
+    let cable = |port: u16| {
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::bc66:f9a8:cb60:87de".parse().expect("v6"),
+            port,
+            0,
+            9,
+        ))
+    };
+    let mut bidirectional = connected(166, 1);
+    bidirectional.active_addr = Some(cable(4242));
+    bidirectional.incoming_addr = Some(cable(51544));
     // A desktop with a 1080p monitor next to a taller 1440p one.
     bidirectional.peer_displays = vec![
         DisplayRect {

@@ -346,6 +346,9 @@ struct PeerAggregate {
     pairing_code: Option<String>,
     last_pong_at: Option<u64>,
     rtt_ms: Option<u32>,
+    /// the link runs over a direct cable (IPv6 link-local, see the service's
+    /// `src/wired.rs`)
+    via_cable: bool,
     jitter_ms: Option<u32>,
     loss_percent: Option<u8>,
     /// 99th percentile round-trip time of the latency probes, in microseconds
@@ -354,6 +357,44 @@ struct PeerAggregate {
     peer_app_version: Option<lan_mouse_ipc::AppVersion>,
     compatibility: lan_mouse_ipc::PeerCompatibility,
     last_error: Option<String>,
+}
+
+/// Whether a link address is a direct cable: the service only uses IPv6
+/// link-local addresses (`fe80::/10`) on wired interfaces.
+fn is_cable_addr(addr: &std::net::SocketAddr) -> bool {
+    match addr {
+        std::net::SocketAddr::V6(v6) => (v6.ip().segments()[0] & 0xffc0) == 0xfe80,
+        std::net::SocketAddr::V4(_) => false,
+    }
+}
+
+/// Where the "cable tip was hidden" marker lives (next to the UI language).
+fn cable_tip_marker() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+        });
+    base.map(|base| base.join("lan-mouse").join("frontend-cable-tip-hidden"))
+}
+
+fn cable_tip_hidden() -> bool {
+    cable_tip_marker().is_some_and(|path| path.exists())
+}
+
+fn hide_cable_tip() {
+    let Some(path) = cable_tip_marker() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(error) = std::fs::write(&path, b"1\n") {
+        log::warn!("could not save the hidden cable tip: {error}");
+    }
 }
 
 /// Merge the configured clients that belong to one logical peer.
@@ -381,9 +422,11 @@ fn aggregate_peer(members: &[(ClientHandle, ClientConfig, ClientState)]) -> Opti
             .filter(|name| !name.is_empty())
             .map(str::to_string)
     });
-    let endpoint = link_state
+    let link_addr = link_state
         .active_addr
-        .or_else(|| members.iter().find_map(|(_, _, state)| state.incoming_addr))
+        .or_else(|| members.iter().find_map(|(_, _, state)| state.incoming_addr));
+    let via_cable = link_addr.as_ref().is_some_and(is_cable_addr);
+    let endpoint = link_addr
         .map(|addr| addr.to_string())
         .or_else(|| {
             members
@@ -442,6 +485,7 @@ fn aggregate_peer(members: &[(ClientHandle, ClientConfig, ClientState)]) -> Opti
         rtt_ms: link_state
             .rtt_ms
             .or_else(|| members.iter().find_map(|(_, _, state)| state.rtt_ms)),
+        via_cable,
         jitter_ms: link_state.jitter_ms,
         loss_percent: link_state.loss_percent,
         rtt_p99_us: link_state.latency.rtt_p99_us,
@@ -877,6 +921,8 @@ struct Dashboard {
     policy_export: Option<String>,
     /// Debounced endpoint shown per logical peer (first member handle).
     shown_endpoints: HashMap<ClientHandle, EndpointUi>,
+    /// the user hid the "use a direct cable" recommendation
+    cable_tip_hidden: bool,
     /// A discovered device whose Add request is awaiting the service.
     adding_device: Option<(std::net::IpAddr, u16, std::time::Instant)>,
     /// Visible result of the last Network Add attempt: `(message, success)`.
@@ -1116,6 +1162,7 @@ impl Dashboard {
             history: Vec::new(),
             policy_export: None,
             shown_endpoints: HashMap::new(),
+            cable_tip_hidden: cable_tip_hidden(),
             adding_device: None,
             add_notice: None,
             scan_requested_at: None,
@@ -2088,6 +2135,21 @@ impl Dashboard {
             )
         }
         .unwrap_or_else(|| peer.endpoint.clone());
+        let link_up = matches!(
+            state,
+            LinkState::Connected | LinkState::ConnectedBidirectional | LinkState::ConnectedDegraded
+        );
+        // A link-local address means nothing to the user: name the path.
+        let subtitle: SharedString = if peer.via_cable && link_up {
+            self.tr("direct cable").into()
+        } else {
+            display_endpoint.clone().into()
+        };
+        // Recommend the cable while the link runs over the network. The slow
+        // network warning already says it, so never both at once.
+        let show_cable_tip =
+            link_up && !peer.via_cable && !self.cable_tip_hidden && slow_link.is_none();
+        let via_cable = peer.via_cable;
         // Explain the state using only the evidence available. A handshake is
         // never described as "connected" and a stale link says how long the peer
         // has been silent.
@@ -2223,19 +2285,37 @@ impl Dashboard {
                                     .text_sm()
                                     .text_color(rgb(MUTED))
                                     .truncate()
-                                    .child(display_endpoint.clone()),
+                                    .child(subtitle),
                             ),
                     )
                     .child(
                         div()
+                            .flex()
                             .flex_shrink_0()
-                            .px_2()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgb(state_bg))
-                            .text_color(rgb(state_color))
-                            .text_xs()
-                            .child(self.tr(state.badge())),
+                            .items_center()
+                            .gap_1()
+                            .when(via_cable && link_up, |row| {
+                                row.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(rgb(0x173225))
+                                        .text_color(rgb(GREEN))
+                                        .text_xs()
+                                        .child(self.tr("Cable")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(rgb(state_bg))
+                                    .text_color(rgb(state_color))
+                                    .text_xs()
+                                    .child(self.tr(state.badge())),
+                            ),
                     ),
             )
             .child(
@@ -2306,14 +2386,51 @@ impl Dashboard {
                                 .w_full()
                                 .text_xs()
                                 .text_color(rgb(AMBER))
-                                .child(match self.language {
-                                    Language::PortugueseBrazil => format!(
-                                        "Rede lenta agora: RTT {rtt} ms. Acima de {SLOW_RTT_MS} ms o cursor no outro PC atrasa; no Wi-Fi, cabo ou ponto de acesso fixo ajudam."
+                                .child(match (self.language, via_cable) {
+                                    (Language::PortugueseBrazil, false) => format!(
+                                        "Rede lenta agora: RTT {rtt} ms. Acima de {SLOW_RTT_MS} ms o cursor no outro PC atrasa. Um cabo de rede direto entre os dois PCs resolve: é só ligar, o Lan Mouse passa para ele sozinho."
                                     ),
-                                    Language::English => format!(
-                                        "Slow network right now: RTT {rtt} ms. Above {SLOW_RTT_MS} ms the cursor on the other PC lags; on Wi-Fi, a cable or a fixed access point helps."
+                                    (Language::English, false) => format!(
+                                        "Slow network right now: RTT {rtt} ms. Above {SLOW_RTT_MS} ms the cursor on the other PC lags. A network cable straight between the two PCs fixes it: just plug it in, Lan Mouse switches to it on its own."
+                                    ),
+                                    (Language::PortugueseBrazil, true) => format!(
+                                        "Cabo lento agora: RTT {rtt} ms. Acima de {SLOW_RTT_MS} ms o cursor no outro PC atrasa; confira o cabo e as placas de rede."
+                                    ),
+                                    (Language::English, true) => format!(
+                                        "Slow cable right now: RTT {rtt} ms. Above {SLOW_RTT_MS} ms the cursor on the other PC lags; check the cable and the network adapters."
                                     ),
                                 }),
+                        )
+                    })
+                    .when(show_cable_tip, |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(MUTED))
+                                        .child(self.tr("Tip: for the fastest, steadiest cursor, connect the two PCs with a network cable. Just plug it in: Lan Mouse finds the other PC on the cable and switches to it without disconnecting, and back to the network when you unplug it.")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("hide-cable-tip-{primary}")))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(rgb(ACCENT))
+                                        .cursor_pointer()
+                                        .child(self.tr("Hide tip"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cable_tip_hidden = true;
+                                            hide_cable_tip();
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
                     .when(version_mismatch, |this| {
@@ -5612,6 +5729,40 @@ mod tests {
             sticky_endpoint(&mut shown, &mut candidate, None, now + hold, hold),
             None
         );
+    }
+
+    #[test]
+    fn a_link_local_link_is_shown_as_a_direct_cable() {
+        let members = vec![member(
+            0,
+            config(Some("desktop"), Some("aa")),
+            state(
+                true,
+                true,
+                Some("[fe80::2%9]:4242"),
+                Some("[fe80::2%9]:51000"),
+                Some(1),
+            ),
+        )];
+        assert!(aggregate_peer(&members).expect("aggregate").via_cable);
+    }
+
+    #[test]
+    fn a_network_link_is_not_a_cable() {
+        let members = vec![member(
+            0,
+            config(Some("desktop"), Some("aa")),
+            state(true, true, Some("192.168.1.20:4242"), None, Some(1)),
+        )];
+        assert!(!aggregate_peer(&members).expect("aggregate").via_cable);
+        // only the incoming half on the cable still counts
+        let incoming_only = vec![member(
+            0,
+            config(Some("desktop"), Some("aa")),
+            state(true, true, None, Some("[fe80::2%9]:51000"), Some(1)),
+        )];
+        assert!(aggregate_peer(&incoming_only).expect("aggregate").via_cable);
+        assert!(!is_cable_addr(&"[2001:db8::2]:4242".parse().unwrap()));
     }
 
     #[test]

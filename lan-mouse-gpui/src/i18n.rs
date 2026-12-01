@@ -93,6 +93,12 @@ impl Language {
                 "Side" => "Lado",
                 "Screens" => "Telas",
                 "Keep the Wi-Fi awake" => "Manter o Wi-Fi acordado",
+                "direct cable" => "cabo direto",
+                "Cable" => "Cabo",
+                "Hide tip" => "Ocultar dica",
+                "Tip: for the fastest, steadiest cursor, connect the two PCs with a network cable. Just plug it in: Lan Mouse finds the other PC on the cable and switches to it without disconnecting, and back to the network when you unplug it." => {
+                    "Dica: para o cursor mais rápido e estável, ligue os dois PCs com um cabo de rede. É só conectar: o Lan Mouse encontra o outro PC pelo cabo e passa para ele sem desconectar, e volta para a rede quando você tira o cabo."
+                }
                 "While another PC is connected, a tiny constant traffic (about 3 KB/s) keeps both PCs' Wi-Fi radios from dozing, so motion never waits for them to wake up; on Linux the Wi-Fi power save is also turned off. Turn it off to compare, or to save battery." => {
                     "Enquanto outro PC está conectado, um tráfego mínimo constante (uns 3 KB/s) não deixa o Wi-Fi dos dois PCs cochilar, então o movimento nunca espera o rádio acordar; no Linux a economia de energia do Wi-Fi também é desligada. Desligue para comparar ou para poupar bateria."
                 }
