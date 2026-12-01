@@ -263,12 +263,16 @@ pub(crate) fn take_changed() -> bool {
 
 /// One-line description of the tuning in effect.
 pub(crate) fn summary() -> String {
-    if cfg!(windows) {
+    // `#[cfg]`, not `cfg!`: `linux_wifi` does not exist on Windows.
+    #[cfg(windows)]
+    {
         let status = STATUS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         describe(&status)
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         match linux_wifi::status() {
             Some(wifi) => format!("voice priority (DSCP CS6) · Wi-Fi power save {wifi}"),
             None => "voice priority (DSCP CS6)".to_string(),
