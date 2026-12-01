@@ -120,9 +120,19 @@ pub(crate) struct Pc {
     pub(crate) discovery_port: Option<u16>,
     env: TestEnv,
     task: JoinHandle<()>,
+    /// delivers the OS "about to sleep" notice to the service
+    sleep_tx: tokio::sync::mpsc::Sender<crate::sleep_watch::GoingToSleep>,
 }
 
 impl Pc {
+    /// The OS announces a suspend (logind `PrepareForSleep`); returns once
+    /// the service has handled it, as the real sleep waits for it.
+    pub(crate) async fn going_to_sleep(&self) {
+        let (event, done) = crate::sleep_watch::GoingToSleep::new();
+        self.sleep_tx.send(event).await.expect("service running");
+        done.await.expect("service answered the sleep notice");
+    }
+
     /// Frontend IPC socket of this PC's service (what the GUI connects to).
     pub(crate) fn ipc_socket(&self) -> std::path::PathBuf {
         self.env.runtime_dir().join("lan-mouse-socket.sock")
@@ -374,7 +384,10 @@ impl DeskBuilder {
             let clipboard = SharedClipboard::new();
             let service_clipboard = clipboard.clone();
             let lock_screen = screen.clone();
+            let (sleep_tx, sleep_rx) = tokio::sync::mpsc::channel(1);
             let options = ServiceOptions {
+                // the OS telling the service this PC is about to suspend
+                sleep_events: Some(sleep_rx),
                 discovery_beacon: self.discoverable,
                 // the PC's own lock state, as the OS would report it
                 lock_reader: Some(Rc::new(move || {
@@ -422,6 +435,7 @@ impl DeskBuilder {
                 discovery_port,
                 env,
                 task,
+                sleep_tx,
             });
         }
 

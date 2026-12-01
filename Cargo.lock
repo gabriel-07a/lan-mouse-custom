@@ -1644,6 +1644,7 @@ dependencies = [
  "webrtc-util",
  "windows",
  "winresource",
+ "zbus",
 ]
 
 [[package]]

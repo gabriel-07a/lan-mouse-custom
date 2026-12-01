@@ -1,5 +1,7 @@
 //! A PC whose lid is closed for a while (suspend) must work again on its own
-//! once it is opened, whatever OS each side runs.
+//! once it is opened, whatever OS each side runs - unless the OS announced
+//! the suspend (see the end of this file): then the links close before the
+//! sleep and stay closed until the user clicks Connect.
 //!
 //! A suspend takes the PC off the network and kills its OS input sessions:
 //! GNOME invalidates the portal sessions (capture and RemoteDesktop),
@@ -11,6 +13,7 @@
 use std::time::{Duration, Instant};
 
 use input_capture::Position;
+use lan_mouse_ipc::{FrontendRequest, connect_async_at};
 use tokio::task::LocalSet;
 
 use super::metrics::outward;
@@ -188,4 +191,116 @@ lunch_break_cases! {
     sway_drives_gnome_after_sway_lunch: "sway" -> "gnome", lid on HAND, mouse of HAND;
     gnome_drives_sway_after_sway_lunch: "gnome" -> "sway", lid on OTHER, mouse of HAND;
     windows_drives_x11_after_x11_lunch: "windows" -> "x11", lid on OTHER, mouse of HAND;
+}
+
+/// Every link of the desk is down and no client is trying to redial.
+fn all_disconnected(desk: &Desk) -> bool {
+    [HAND, OTHER].iter().all(|&name| {
+        desk.pc(name)
+            .clients
+            .get_client_states()
+            .iter()
+            .all(|(_, _, state)| {
+                !state.active && state.active_addr.is_none() && state.incoming_addr.is_none()
+            })
+    })
+}
+
+/// `name` has a live outgoing link that its peer can emulate on.
+fn linked(desk: &Desk, name: &str) -> bool {
+    desk.pc(name)
+        .clients
+        .get_client_states()
+        .iter()
+        .any(|(_, _, state)| state.alive && state.active_addr.is_some())
+}
+
+/// The OS announces the suspend before it happens (logind on Linux). Then
+/// closing the lid works like clicking Disconnect: the link closes on both
+/// PCs and nobody redials after the lid opens - the user asked that a laptop
+/// waking up never reconnects by itself. Connect on the PC that slept brings
+/// everything back.
+fn announced_sleep_stays_disconnected(hand_os: &str, other_os: &str, lid: &'static str) {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .parse_env(env_logger::Env::new().filter("LAN_MOUSE_LOG_LEVEL"))
+        .try_init();
+    let _slot = Slot::take();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(LocalSet::new().run_until(async {
+        let desk = Desk::builder()
+            .pc(HAND, 1536, 960)
+            .pc(OTHER, 2560, 1440)
+            .place(OTHER, Position::Right, HAND)
+            .place(HAND, Position::Left, OTHER)
+            .personality(HAND, os(hand_os))
+            .personality(OTHER, os(other_os))
+            .impaired(Impairment {
+                loss: 0.0,
+                jitter: Duration::ZERO,
+                duplicate: 0.0,
+            })
+            .start()
+            .await;
+        input_reaches(&desk, HAND, OTHER, Position::Right).await;
+        desk.move_mouse_on(HAND, -2000.0, 0.0).await;
+
+        desk.pc(lid).going_to_sleep().await;
+        desk.wait_until(
+            "both PCs disconnected before the sleep",
+            Duration::from_secs(5),
+            all_disconnected,
+        )
+        .await;
+        lunch_break(&desk, lid).await;
+
+        // Longer than every reconnect back-off: nothing may come back.
+        let quiet_until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < quiet_until {
+            assert!(
+                all_disconnected(&desk),
+                "desk-sim: a link came back by itself after {lid} woke up\n{}",
+                desk.report()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // The user clicks Connect on the PC that slept.
+        let (_events, mut requests) =
+            connect_async_at(&desk.pc(lid).ipc_socket(), Some(Duration::from_secs(5)))
+                .await
+                .expect("ipc");
+        let handle = desk
+            .pc(lid)
+            .clients
+            .get_client_states()
+            .first()
+            .map(|(handle, _, _)| *handle)
+            .expect("the PC that slept keeps its client");
+        requests
+            .request(FrontendRequest::Activate(handle, true))
+            .await
+            .expect("ipc request");
+        desk.wait_until(
+            "both PCs connected again after Connect",
+            Duration::from_secs(20),
+            |desk| linked(desk, HAND) && linked(desk, OTHER),
+        )
+        .await;
+        input_reaches(&desk, HAND, OTHER, Position::Right).await;
+    }));
+}
+
+#[test]
+fn an_announced_gnome_sleep_does_not_reconnect_by_itself() {
+    // The reported case: Windows drives Ubuntu, Ubuntu's lid closes.
+    announced_sleep_stays_disconnected("windows", "gnome", OTHER);
+}
+
+#[test]
+fn an_announced_sleep_of_the_driving_pc_does_not_reconnect_by_itself() {
+    announced_sleep_stays_disconnected("gnome", "windows", HAND);
 }

@@ -35,6 +35,7 @@ mod recovery;
 mod reset;
 pub mod service;
 mod service_core;
+mod sleep_watch;
 mod switch_hotkey;
 
 /// This app's semantic version, exchanged in the peer Hello handshake.

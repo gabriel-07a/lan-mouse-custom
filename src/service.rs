@@ -87,6 +87,8 @@ pub(crate) struct ServiceOptions {
     pub(crate) discovery_beacon: bool,
     /// keyboard lock state source replacing the OS one
     pub(crate) lock_reader: Option<LockReader>,
+    /// system sleep notices replacing the OS watcher (logind on Linux)
+    pub(crate) sleep_events: Option<crate::sleep_watch::SleepEvents>,
 }
 
 /// Reads this machine's keyboard lock state (see [`crate::lock_sync`]).
@@ -234,6 +236,8 @@ pub struct Service {
     discovery_beacon: bool,
     /// see [`ServiceOptions::lock_reader`]
     lock_reader: Option<LockReader>,
+    /// see [`ServiceOptions::sleep_events`]
+    sleep_events: Option<crate::sleep_watch::SleepEvents>,
 }
 
 #[derive(Debug)]
@@ -461,6 +465,7 @@ impl Service {
             isolated: options.isolated,
             discovery_beacon: options.discovery_beacon,
             lock_reader: options.lock_reader,
+            sleep_events: options.sleep_events,
         };
         Ok(service)
     }
@@ -500,6 +505,12 @@ impl Service {
                 self.announced_tx.clone(),
                 !self.isolated,
             ));
+        }
+
+        // Production only: an isolated (test) service must not react to the
+        // developer's laptop sleeping.
+        if self.sleep_events.is_none() && !self.isolated {
+            self.sleep_events = crate::sleep_watch::watch();
         }
 
         // Retry unanswered return hand-offs: DTLS application data is not
@@ -548,6 +559,10 @@ impl Service {
                 _ = lock_tick.tick() => self.poll_locks(),
                 _ = display_tick.tick() => self.share_displays(),
                 _ = link_log_tick.tick() => self.log_links(),
+                event = crate::sleep_watch::next(&mut self.sleep_events) => {
+                    self.disconnect_for_sleep();
+                    event.done();
+                }
                 _ = log_share_tick.tick(), if self.log_share.busy() => {
                     let out = self.log_share.poll(Instant::now());
                     self.send_log_frames(out);
@@ -3872,6 +3887,38 @@ impl Service {
         let mut store = self.devices.write().expect("lock");
         if let Some(addr) = store.allow_reconnect(fingerprint) {
             store.grant_handshake_budget(addr);
+        }
+    }
+
+    /// The system is about to suspend: disconnect every peer exactly like the
+    /// user clicking Disconnect, while the network is still up. The peer gets
+    /// the revoke and deactivates its own entry, so neither side redials
+    /// after the lid opens; Connect on either PC brings the link back.
+    fn disconnect_for_sleep(&mut self) {
+        let linked: Vec<ClientHandle> = self
+            .client_manager
+            .get_client_states()
+            .into_iter()
+            .filter(|(_, _, state)| state.active || state.incoming_addr.is_some())
+            .map(|(handle, _, _)| handle)
+            .collect();
+        for &handle in &linked {
+            log::info!("going to sleep: disconnecting client {handle}");
+            self.deactivate_client_and_peer(handle, true);
+        }
+        // Peers driving this machine without a client entry here.
+        let fingerprints: HashSet<String> = self
+            .incoming_conn_info
+            .values()
+            .map(|incoming| incoming.fingerprint.clone())
+            .filter(|fingerprint| !fingerprint.is_empty())
+            .collect();
+        for fingerprint in fingerprints {
+            log::info!("going to sleep: closing the session of {fingerprint}");
+            self.disconnect_fingerprint(&fingerprint);
+        }
+        if !linked.is_empty() {
+            self.save_config();
         }
     }
 
