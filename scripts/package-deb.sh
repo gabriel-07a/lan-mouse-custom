@@ -118,6 +118,15 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     # i.e. depth 3 below /home; the previous -maxdepth 2 never matched it.
     find /home -maxdepth 4 -type f -name de.feschber.LanMouse.desktop -delete >/dev/null 2>&1 || true
     rm -f /root/Desktop/de.feschber.LanMouse.desktop >/dev/null 2>&1 || true
+    # Direct-cable NetworkManager profile created by the service (one per
+    # user that used a cable; see src/wired/nm_direct.rs PROFILE_NAME).
+    if command -v nmcli >/dev/null 2>&1; then
+        nmcli -t -f UUID,NAME connection show 2>/dev/null | while IFS=: read -r uuid name; do
+            if [ "$name" = "Lan Mouse direct cable" ]; then
+                nmcli connection delete uuid "$uuid" >/dev/null 2>&1 || true
+            fi
+        done || true
+    fi
 fi
 exit 0
 PRERM

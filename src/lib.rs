@@ -44,3 +44,4 @@ pub(crate) fn local_app_version() -> lan_mouse_proto::AppVersion {
 }
 
 pub mod trusted;
+mod wired;

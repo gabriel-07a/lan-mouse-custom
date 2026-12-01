@@ -69,12 +69,12 @@ const RATE_LIMIT_ENTRIES: usize = 256;
 /// Used to keep the unauthenticated discovery port from being turned into a
 /// reflector/amplifier or a way to flood the service with fake devices.
 #[derive(Debug)]
-struct SourceRateLimiter {
+struct SourceRateLimiter<K = Ipv4Addr> {
     interval: Duration,
-    seen: HashMap<Ipv4Addr, Instant>,
+    seen: HashMap<K, Instant>,
 }
 
-impl SourceRateLimiter {
+impl<K: std::hash::Hash + Eq + Copy> SourceRateLimiter<K> {
     fn new(interval: Duration) -> Self {
         Self {
             interval,
@@ -82,11 +82,11 @@ impl SourceRateLimiter {
         }
     }
 
-    fn allow(&mut self, source: Ipv4Addr) -> bool {
+    fn allow(&mut self, source: K) -> bool {
         self.allow_at(source, Instant::now())
     }
 
-    fn allow_at(&mut self, source: Ipv4Addr, now: Instant) -> bool {
+    fn allow_at(&mut self, source: K, now: Instant) -> bool {
         if let Some(previous) = self.seen.get(&source) {
             if now.duration_since(*previous) < self.interval {
                 return false;
@@ -141,7 +141,7 @@ impl PerSecondBudget {
 }
 
 /// Payload a discovering fork sends back.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct BeaconReply {
     port: u16,
     link: LinkKind,
@@ -150,6 +150,12 @@ struct BeaconReply {
     /// certificate fingerprint, so the peer can be authorized in advance
     #[serde(default)]
     fingerprint: Option<String>,
+    /// Cable announcements only: `Some(false)` while the sender's cable
+    /// address may still change (see [`crate::wired::is_settled`]). The
+    /// receiver then takes it as "a peer is on this cable", never as an
+    /// address to dial. Absent (older builds, IPv4) means settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cable_settled: Option<bool>,
 }
 
 /// A device that announced itself without being asked.
@@ -242,7 +248,7 @@ pub fn link_kind_for_ip(ip: IpAddr) -> LinkKind {
 
 /// Bridges, tunnels and container networks are not "the local network": every
 /// container answers the liveness probe, which would bury the real devices.
-fn is_virtual_interface(name: &str) -> bool {
+pub(crate) fn is_virtual_interface(name: &str) -> bool {
     const VIRTUAL_PREFIXES: &[&str] = &[
         "docker",
         "br-",
@@ -271,7 +277,7 @@ fn is_virtual_interface(name: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-fn link_kind_of(name: &str) -> LinkKind {
+pub(crate) fn link_kind_of(name: &str) -> LinkKind {
     let lower = name.to_lowercase();
     if lower.starts_with("wl")
         || lower.contains("wi-fi")
@@ -593,6 +599,7 @@ pub async fn beacon_task(
             .unwrap_or_else(|_| "unknown".to_string()),
         version: env!("CARGO_PKG_VERSION").to_string(),
         fingerprint: Some(fingerprint),
+        cable_settled: None,
     };
     let payload = match encode(MAGIC, &reply) {
         Ok(payload) => payload,
@@ -679,6 +686,269 @@ pub async fn beacon_task(
             }
         }
     }
+}
+
+/// A Lan Mouse peer heard on a cable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WiredSeen {
+    /// certificate fingerprint the peer announced (verified on the handshake)
+    pub fingerprint: String,
+    /// the peer's dialable cable address: link-local, scoped, DTLS port
+    pub addr: SocketAddr,
+    /// local interface the announcement arrived on
+    pub interface: String,
+    /// whether that interface's addresses are final; an unsettled cable is
+    /// only a hint for the network manager, never a transport path
+    pub settled: bool,
+}
+
+/// What the cable discovery task reports to the service.
+#[derive(Debug, Clone)]
+pub enum WiredEvent {
+    /// A peer announced itself on a cable.
+    Seen(WiredSeen),
+    /// The set of wired links changed (cable plugged/unplugged, address
+    /// added/removed). Carries the current links.
+    Links(Vec<crate::wired::WiredLink>),
+}
+
+/// How often the wired links are re-read. A plugged cable is noticed (and
+/// announced on) within this time.
+const WIRED_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bind the IPv6-only discovery socket used on cables.
+///
+/// IPv6-only, so it shares the discovery port with the IPv4 beacon socket on
+/// Linux too (where a dual-stack `[::]` bind would collide with `0.0.0.0`).
+fn bind_wired_socket(discovery_port: u16) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(true)?;
+    // Our own announcements must not come back as a "peer".
+    socket.set_multicast_loop_v6(false)?;
+    socket.set_nonblocking(true)?;
+    let bind = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, discovery_port));
+    socket.bind(&bind.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Announce this machine on every cable and report peers heard there.
+///
+/// Uses a link-local multicast group ([`crate::wired::WIRED_GROUP`]) joined
+/// on each wired interface, so it works on a direct PC-to-PC cable where no
+/// IPv4 address exists. Announcements carry the same payload as the IPv4
+/// announcement; the fingerprint is only a hint, the DTLS handshake pins it.
+///
+/// Production only: it sends on the real network.
+pub async fn wired_beacon_task(
+    port: u16,
+    discovery_port: u16,
+    cancel: CancellationToken,
+    fingerprint: String,
+    tx: local_channel::mpsc::Sender<WiredEvent>,
+) {
+    let sock = match bind_wired_socket(discovery_port) {
+        Ok(sock) => sock,
+        Err(e) => {
+            log::warn!("cable discovery disabled (bind [::]:{discovery_port}/udp failed: {e})");
+            return;
+        }
+    };
+    log::info!("cable discovery listening on [::]:{discovery_port}/udp");
+
+    let reply = BeaconReply {
+        port,
+        link: LinkKind::Wired,
+        hostname: hostname::get()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "unknown".to_string()),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        fingerprint: Some(fingerprint.clone()),
+        cable_settled: None,
+    };
+    let unsettled_reply = BeaconReply {
+        cable_settled: Some(false),
+        ..reply.clone()
+    };
+    let (announce, announce_unsettled) = match (
+        encode(ANNOUNCE_MAGIC, &reply),
+        encode(ANNOUNCE_MAGIC, &unsettled_reply),
+    ) {
+        (Ok(settled), Ok(unsettled)) => (settled, unsettled),
+        (Err(e), _) | (_, Err(e)) => {
+            log::warn!("could not encode the cable announcement: {e}");
+            return;
+        }
+    };
+    // An unsettled cable is still announced, as a hint: two Linux machines
+    // whose cables both wait for DHCP would otherwise never hear each other
+    // and never take the cable over.
+    let payload_for = |settled: bool| {
+        if settled {
+            announce.as_slice()
+        } else {
+            announce_unsettled.as_slice()
+        }
+    };
+
+    let group = crate::wired::WIRED_GROUP;
+    let mut links: Vec<crate::wired::WiredLink> = Vec::new();
+    let mut joined: HashSet<u32> = HashSet::new();
+    let mut last_announce: HashMap<u32, Instant> = HashMap::new();
+    let mut limiter: SourceRateLimiter<IpAddr> =
+        SourceRateLimiter::new(ANNOUNCE_PER_SOURCE_INTERVAL);
+    let mut budget = PerSecondBudget::new(ANNOUNCE_BUDGET_PER_SECOND);
+    let mut refresh = tokio::time::interval(WIRED_REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut buf = [0u8; 1024];
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = refresh.tick() => {
+                let current = crate::wired::wired_links();
+                if current != links {
+                    log::info!(
+                        "wired links: {}",
+                        if current.is_empty() {
+                            "none".to_string()
+                        } else {
+                            current
+                                .iter()
+                                .map(|l| {
+                                    format!(
+                                        "{} ({}%{}{})",
+                                        l.name,
+                                        l.addr,
+                                        l.index,
+                                        if l.settled { "" } else { ", waiting for the network manager" }
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    );
+                    links = current;
+                    let _ = tx.send(WiredEvent::Links(links.clone()));
+                }
+                let scopes = crate::wired::wired_scopes(&links);
+                joined.retain(|index| {
+                    if scopes.contains(index) {
+                        return true;
+                    }
+                    let _ = sock.leave_multicast_v6(&group, *index);
+                    false
+                });
+                last_announce.retain(|index, _| scopes.contains(index));
+                for link in &links {
+                    if !joined.contains(&link.index) {
+                        match sock.join_multicast_v6(&group, link.index) {
+                            Ok(()) => {
+                                joined.insert(link.index);
+                            }
+                            Err(e) => {
+                                log::debug!("cable discovery: join on {} failed: {e}", link.name);
+                                continue;
+                            }
+                        }
+                    }
+                    let due = last_announce
+                        .get(&link.index)
+                        .is_none_or(|at| at.elapsed() >= crate::wired::WIRED_ANNOUNCE_INTERVAL);
+                    if due {
+                        let target = SocketAddr::V6(std::net::SocketAddrV6::new(
+                            group,
+                            discovery_port,
+                            0,
+                            link.index,
+                        ));
+                        if let Err(e) = sock.send_to(payload_for(link.settled), target).await {
+                            log::debug!("could not announce on {}: {e}", link.name);
+                        }
+                        last_announce.insert(link.index, Instant::now());
+                    }
+                }
+            }
+            received = sock.recv_from(&mut buf) => {
+                let (n, from) = match received {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        log::debug!("cable discovery receive error: {e}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Some(seen) = wired_seen_from(&buf[..n], from, &links, &fingerprint) else {
+                    continue;
+                };
+                if !limiter.allow(from.ip()) || !budget.allow() {
+                    log::trace!("rate limiting cable announcement from {from}");
+                    continue;
+                }
+                // Answer a peer we have not announced to recently right away,
+                // so both sides learn the cable within one round trip instead
+                // of waiting for the next interval.
+                if let SocketAddr::V6(v6) = from {
+                    let fresh = last_announce
+                        .get(&v6.scope_id())
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+                    if fresh {
+                        let target = SocketAddr::V6(std::net::SocketAddrV6::new(
+                            group,
+                            discovery_port,
+                            0,
+                            v6.scope_id(),
+                        ));
+                        let local_settled = links
+                            .iter()
+                            .any(|link| link.index == v6.scope_id() && link.settled);
+                        let _ = sock.send_to(payload_for(local_settled), target).await;
+                        last_announce.insert(v6.scope_id(), Instant::now());
+                    }
+                }
+                let _ = tx.send(WiredEvent::Seen(seen));
+            }
+        }
+    }
+}
+
+/// Validate one datagram received on the cable socket.
+///
+/// Only announcements from a link-local address on one of our wired links,
+/// not from this machine, carrying a fingerprint other than ours, count.
+fn wired_seen_from(
+    packet: &[u8],
+    from: SocketAddr,
+    links: &[crate::wired::WiredLink],
+    own_fingerprint: &str,
+) -> Option<WiredSeen> {
+    let SocketAddr::V6(from) = from else {
+        return None;
+    };
+    if !crate::wired::is_link_local_v6(from.ip()) {
+        return None;
+    }
+    let link = links.iter().find(|link| link.index == from.scope_id())?;
+    if crate::wired::is_own_wired_ip(links, IpAddr::V6(*from.ip())) {
+        return None;
+    }
+    let reply = parse_announce(packet)?;
+    let fingerprint = reply.fingerprint.filter(|f| !f.is_empty())?;
+    if fingerprint == own_fingerprint || reply.port == 0 {
+        return None;
+    }
+    Some(WiredSeen {
+        fingerprint,
+        addr: SocketAddr::V6(std::net::SocketAddrV6::new(
+            *from.ip(),
+            reply.port,
+            0,
+            from.scope_id(),
+        )),
+        interface: link.name.clone(),
+        // Usable as a path only when neither side's address may change.
+        settled: link.settled && reply.cable_settled != Some(false),
+    })
 }
 
 fn encode(prefix: &[u8; 8], reply: &BeaconReply) -> Result<Vec<u8>, serde_json::Error> {
@@ -785,6 +1055,131 @@ pub async fn probe_lan_mouse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cable_link() -> crate::wired::WiredLink {
+        crate::wired::WiredLink {
+            name: "enp3s0".into(),
+            index: 3,
+            addr: "fe80::1".parse().expect("v6"),
+            settled: true,
+        }
+    }
+
+    fn cable_announce(fingerprint: Option<&str>, port: u16) -> Vec<u8> {
+        encode(
+            ANNOUNCE_MAGIC,
+            &BeaconReply {
+                port,
+                link: LinkKind::Wired,
+                hostname: "peer".into(),
+                version: "0".into(),
+                fingerprint: fingerprint.map(str::to_owned),
+                cable_settled: None,
+            },
+        )
+        .expect("encode")
+    }
+
+    fn from(ip: &str, scope: u32) -> SocketAddr {
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            ip.parse().expect("v6"),
+            4245,
+            0,
+            scope,
+        ))
+    }
+
+    #[test]
+    fn a_cable_announcement_yields_the_dialable_scoped_address() {
+        let seen = wired_seen_from(
+            &cable_announce(Some("aa:bb"), 4242),
+            from("fe80::2", 3),
+            &[cable_link()],
+            "own",
+        )
+        .expect("accepted");
+        assert_eq!(seen.fingerprint, "aa:bb");
+        assert_eq!(seen.interface, "enp3s0");
+        assert!(seen.settled);
+        // The DTLS port from the payload, not the discovery source port.
+        assert_eq!(
+            seen.addr,
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::2".parse().unwrap(),
+                4242,
+                0,
+                3
+            ))
+        );
+    }
+
+    #[test]
+    fn a_peer_on_an_unsettled_cable_is_reported_as_unsettled() {
+        let mut link = cable_link();
+        link.settled = false;
+        let seen = wired_seen_from(
+            &cable_announce(Some("aa:bb"), 4242),
+            from("fe80::2", 3),
+            &[link],
+            "own",
+        )
+        .expect("still reported, for the network manager");
+        assert!(!seen.settled);
+    }
+
+    #[test]
+    fn a_peer_whose_own_cable_is_unsettled_is_only_a_hint() {
+        let mut reply: BeaconReply = serde_json::from_slice(
+            cable_announce(Some("aa:bb"), 4242)
+                .strip_prefix(ANNOUNCE_MAGIC.as_slice())
+                .unwrap(),
+        )
+        .unwrap();
+        reply.cable_settled = Some(false);
+        let packet = encode(ANNOUNCE_MAGIC, &reply).unwrap();
+        let seen = wired_seen_from(&packet, from("fe80::2", 3), &[cable_link()], "own")
+            .expect("reported, so the network manager can take the cable over");
+        assert!(!seen.settled, "its address may still change: never dial it");
+    }
+
+    #[test]
+    fn the_cable_flag_is_optional_on_the_wire() {
+        // Older builds and IPv4 announcements omit it: settled.
+        let legacy =
+            br#"{"port":4242,"link":"Wired","hostname":"h","version":"0","fingerprint":"aa"}"#;
+        let reply: BeaconReply = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(reply.cable_settled, None);
+        // A settled announcement does not carry the field at all.
+        let json = serde_json::to_string(&beacon(Some("aa"))).unwrap();
+        assert!(!json.contains("cable_settled"));
+    }
+
+    #[test]
+    fn cable_announcements_off_the_cable_or_from_ourselves_are_ignored() {
+        let links = [cable_link()];
+        let packet = cable_announce(Some("aa:bb"), 4242);
+        // another interface (e.g. Wi-Fi link-local)
+        assert!(wired_seen_from(&packet, from("fe80::2", 9), &links, "own").is_none());
+        // not link-local
+        assert!(wired_seen_from(&packet, from("2001:db8::2", 3), &links, "own").is_none());
+        // IPv4 source
+        assert!(
+            wired_seen_from(&packet, "10.0.0.2:4245".parse().unwrap(), &links, "own").is_none()
+        );
+        // our own address or our own fingerprint
+        assert!(wired_seen_from(&packet, from("fe80::1", 3), &links, "own").is_none());
+        assert!(wired_seen_from(&packet, from("fe80::2", 3), &links, "aa:bb").is_none());
+    }
+
+    #[test]
+    fn cable_announcements_need_a_fingerprint_and_a_port() {
+        let links = [cable_link()];
+        let source = from("fe80::2", 3);
+        assert!(wired_seen_from(&cable_announce(None, 4242), source, &links, "own").is_none());
+        assert!(wired_seen_from(&cable_announce(Some(""), 4242), source, &links, "own").is_none());
+        assert!(wired_seen_from(&cable_announce(Some("aa"), 0), source, &links, "own").is_none());
+        assert!(wired_seen_from(b"LMDISC01{}", source, &links, "own").is_none());
+    }
 
     /// "Test this host" on a machine where nothing listens must say no: the
     /// closed port answers with ICMP port-unreachable, which is not a DTLS
@@ -954,6 +1349,7 @@ garbage line
             hostname: "predator".into(),
             version: "0.11.0".into(),
             fingerprint: Some("aa:bb".into()),
+            cable_settled: None,
         };
         let mut payload = MAGIC.to_vec();
         payload.extend_from_slice(&serde_json::to_vec(&reply).unwrap());
@@ -972,6 +1368,7 @@ garbage line
             hostname: "DESKTOP-GABRIEL".into(),
             version: "0.2.20".into(),
             fingerprint: fingerprint.map(str::to_string),
+            cable_settled: None,
         }
     }
 

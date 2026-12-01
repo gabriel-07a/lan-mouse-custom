@@ -333,6 +333,8 @@ impl LanMouseListener {
         };
 
         let mut listener = bind_listener(port).await?;
+        let (wired_tx, mut wired_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut wired = WiredListeners::new(port, wired_tx);
 
         let conns: ConnMap = Default::default();
         let sessions: SessionMap = Default::default();
@@ -358,9 +360,14 @@ impl LanMouseListener {
                 let handshakes = Arc::new(tokio::sync::Semaphore::new(32));
                 let mut limiter = AttemptLimiter::new(HANDSHAKES_PER_IP, HANDSHAKE_WINDOW);
                 let mut rate_limited = 0u64;
+                let mut wired_tick = tokio::time::interval(WIRED_LISTEN_REFRESH);
+                wired_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
-                        c = listener.accept() => match c {
+                        _ = wired_tick.tick() => {
+                            wired.refresh(&crate::wired::wired_links()).await;
+                        }
+                        c = next_accept(&listener, &mut wired_rx) => match c {
                             Ok((conn, addr)) => {
                                 let addr = normalize_addr(addr);
                                 // An explicit "allow again" after a local
@@ -616,6 +623,7 @@ impl LanMouseListener {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;
                                     listener = new_listener;
+                                    wired.set_port(port);
                                     port_changed_tx.send(Ok(port)).expect("channel closed");
                                 }
                                 Err(e) => {
@@ -861,13 +869,131 @@ fn per_connection_verify(
 
 /// Listen on an IPv4-only socket.
 ///
-/// Lan Mouse deliberately does not accept or open IPv6 connections: all
+/// Lan Mouse deliberately does not accept or open IPv6 connections (except
+/// on a direct cable, see [`WiredListeners`]): all
 /// supported setups (Windows, macOS and Linux) work over IPv4, and keeping one
 /// family removes the address-flapping/duplicate-session failure modes that
 /// occurred when both A and AAAA records were available.
 async fn bind_listener(port: u16) -> Result<impl Listener, webrtc_util::Error> {
     let primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     webrtc_util::conn::conn_udp_listener::listen(primary).await
+}
+
+/// One accepted transport, before the DTLS handshake.
+type Accepted = (Arc<dyn Conn + Send + Sync>, SocketAddr);
+
+/// Accept from the IPv4 listener or from any cable listener.
+async fn next_accept(
+    primary: &impl Listener,
+    wired: &mut tokio::sync::mpsc::UnboundedReceiver<Accepted>,
+) -> Result<Accepted, Error> {
+    tokio::select! {
+        accepted = primary.accept() => accepted,
+        Some(accepted) = wired.recv() => Ok(accepted),
+    }
+}
+
+/// How often the cable addresses are re-read for the listeners.
+const WIRED_LISTEN_REFRESH: Duration = Duration::from_secs(1);
+
+/// The exception to the IPv4-only rule above: one listener per IPv6
+/// link-local address of a wired interface, so a peer on a direct cable (no
+/// IPv4 there) can connect. Bound to the exact scoped address, so it never
+/// overlaps the `0.0.0.0` listener and never accepts from anywhere but the
+/// cable. Accepted transports go through the same handshake and identity
+/// checks as the IPv4 ones.
+struct WiredListeners {
+    port: u16,
+    /// live listeners by address, with an id telling a listener apart from
+    /// a newer one on the same address
+    running: Rc<RefCell<HashMap<SocketAddr, (u64, tokio_util::sync::CancellationToken)>>>,
+    next_id: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<Accepted>,
+}
+
+impl WiredListeners {
+    fn new(port: u16, tx: tokio::sync::mpsc::UnboundedSender<Accepted>) -> Self {
+        Self {
+            port,
+            running: Default::default(),
+            next_id: 0,
+            tx,
+        }
+    }
+
+    /// Match the listeners to the current cable addresses.
+    async fn refresh(&mut self, links: &[crate::wired::WiredLink]) {
+        let wanted = links
+            .iter()
+            .filter(|link| link.settled)
+            .map(|link| crate::wired::listen_addr(link, self.port))
+            .collect::<std::collections::HashSet<_>>();
+        self.running.borrow_mut().retain(|addr, (_, cancel)| {
+            let keep = wanted.contains(addr);
+            if !keep {
+                log::info!("cable listener on {addr} stopped");
+                cancel.cancel();
+            }
+            keep
+        });
+        for addr in wanted {
+            if self.running.borrow().contains_key(&addr) {
+                continue;
+            }
+            // Fails while the address is still tentative (duplicate address
+            // detection); the next refresh retries.
+            let listener = match webrtc_util::conn::conn_udp_listener::listen(addr).await {
+                Ok(listener) => listener,
+                Err(e) => {
+                    log::debug!("cable listener on {addr} not ready: {e}");
+                    continue;
+                }
+            };
+            log::info!("cable listener on {addr}");
+            let cancel = tokio_util::sync::CancellationToken::new();
+            self.next_id += 1;
+            let id = self.next_id;
+            self.running.borrow_mut().insert(addr, (id, cancel.clone()));
+            let running = self.running.clone();
+            let tx = self.tx.clone();
+            spawn_local(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        accepted = listener.accept() => match accepted {
+                            Ok(accepted) => {
+                                if tx.send(accepted).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                log::debug!("cable listener on {addr} ended: {e}");
+                                break;
+                            }
+                        },
+                    }
+                }
+                let _ = listener.close().await;
+                // Forget this listener unless a newer one already replaced it,
+                // so the next refresh binds the address again.
+                let mut running = running.borrow_mut();
+                if running
+                    .get(&addr)
+                    .is_some_and(|(current, _)| *current == id)
+                {
+                    running.remove(&addr);
+                }
+            });
+        }
+    }
+
+    /// Rebind every cable listener on the new port (on the next refresh).
+    fn set_port(&mut self, port: u16) {
+        self.port = port;
+        for (_, (_, cancel)) in self.running.borrow_mut().drain() {
+            cancel.cancel();
+        }
+    }
 }
 
 /// Map IPv4-mapped IPv6 addresses (dual-stack sockets) back to IPv4, so

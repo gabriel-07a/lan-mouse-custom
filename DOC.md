@@ -49,6 +49,25 @@ earlier revisions of this document described. The actual flow is:
 - **Discovery**: UDP port **4245**. Instances broadcast a small announcement
   and answer probes. This is only a convenience/scan mechanism: a beacon is
   unauthenticated and must never be treated as proof of identity.
+- **Direct cable**: on wired interfaces only, instances also announce over
+  the IPv6 link-local multicast group `ff02::4c4d:4443` (UDP 4245) and listen
+  for DTLS on each wired `fe80::` address. A configured, pinned peer heard
+  there is dialed on the cable first, and a live link moves onto the cable
+  when it appears and back to the network when it goes away (the new path
+  must present the exact pinned certificate; the new transport is installed
+  before the old one is closed). This is the only IPv6 use; everything else
+  is IPv4-only. On Linux, NetworkManager drops a cable without DHCP and its
+  link-local address; the service then activates its own user-owned profile
+  `Lan Mouse direct cable` (IPv6 link-local only, no gateway, never
+  auto-connected) on that device, only when the cable has carrier and no IPv4
+  and either NetworkManager gave up or a peer was heard on it for 8 s without
+  DHCP. NetworkManager gives each profile a different link-local address,
+  so a Linux cable is only listened on and used once NetworkManager is done
+  with it (IPv4 or activated); before that its announcements carry
+  `cable_settled: false`, which the peer takes only as "a Lan Mouse peer is
+  on this cable" (it triggers the takeover on both sides), never as an
+  address to dial. A device the user disconnected by hand is left
+  alone; the package's `prerm` deletes the profile. See `src/wired.rs`.
 - **Transport**: one or more **DTLS-over-UDP** associations on port **4242**.
   Each side presents a self-signed certificate; the peer identity is the
   SHA-256 certificate fingerprint. Connections are direct, peer-to-peer, with

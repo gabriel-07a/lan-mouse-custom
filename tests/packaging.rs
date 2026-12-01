@@ -414,6 +414,22 @@ fn windows_installer_performs_a_reversible_clean_install_and_uninstall() {
 }
 
 #[test]
+fn deb_prerm_removes_the_direct_cable_profile() {
+    let script = read("scripts/package-deb.sh");
+    let source = read("src/wired/nm_direct.rs");
+    let name = "Lan Mouse direct cable";
+    assert!(
+        source.contains(&format!("PROFILE_NAME: &str = \"{name}\"")),
+        "the service's profile name changed: update the prerm too"
+    );
+    assert!(
+        script.contains(&format!("[ \"$name\" = \"{name}\" ]"))
+            && script.contains("nmcli connection delete uuid"),
+        "uninstall must delete the NetworkManager profile the service created"
+    );
+}
+
+#[test]
 fn deb_postrm_keeps_user_data_and_documents_the_reset() {
     let script = read("scripts/package-deb.sh");
     assert!(script.contains("DEBIAN/postrm"), "postrm maintainer script");

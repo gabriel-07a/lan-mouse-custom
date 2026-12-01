@@ -162,6 +162,14 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
     derruba a rede sozinho). Desligue para comparar ou poupar bateria;
   - o resto depende da rede: cabo em um dos PCs, ponto de acesso fixo
     (BSSID) e, no roteador, WMM ligado, TWT e band steering desligados.
+- **Cabo direto entre os dois PCs:** basta ligar o cabo, sem configurar IP.
+  O Lan Mouse encontra o outro PC pelo cabo (IPv6 link-local) e passa a
+  conexão para ele em poucos segundos, sem desconectar; ao tirar o cabo,
+  volta para o Wi-Fi sozinho. No Linux, como não há DHCP num cabo direto e
+  o NetworkManager desliga o cabo, o Lan Mouse ativa nesse cabo um perfil
+  próprio, "Lan Mouse direct cable" (só IPv6 link-local, sem gateway: a
+  internet continua no Wi-Fi). Cabo ligado num roteador não é tocado. O
+  perfil é removido ao desinstalar o pacote.
 - `scripts/analyze-connection-log.py <arquivos>` junta os dois lados e
   aponta, em cada handoff lento, se foi a mão que parou, o PC que manda
   ou a rede.

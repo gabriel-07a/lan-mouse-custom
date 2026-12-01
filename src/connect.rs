@@ -122,6 +122,12 @@ struct ConnCtx {
     grace: Duration,
     /// latency measurement of the live transport per client
     latency: Rc<RefCell<HashMap<ClientHandle, LinkMeters>>>,
+    /// handles whose live transport is being moved to another path
+    migrating: Rc<RefCell<HashSet<ClientHandle>>>,
+    /// when a move onto the cable last failed, per handle
+    cable_failed_at: Rc<RefCell<HashMap<ClientHandle, Instant>>>,
+    /// whether the [`path_watcher`] task is running
+    path_watch: Rc<Cell<bool>>,
 }
 
 /// Latency measurement state of one outgoing transport.
@@ -367,6 +373,9 @@ impl LanMouseConnection {
             auth_announced: Default::default(),
             grace: Duration::from_millis(connect_grace_ms),
             latency: Default::default(),
+            migrating: Default::default(),
+            cable_failed_at: Default::default(),
+            path_watch: Default::default(),
         };
         Self {
             sender: ConnectionSender { ctx },
@@ -1038,6 +1047,199 @@ async fn verify_connected_peer(
     }
 }
 
+/// How often live links are checked against the cable candidates.
+const PATH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// After a failed move onto the cable, wait this long before trying the cable
+/// again (a firewall or an old peer must not cost a handshake per second).
+const CABLE_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Which way a live link should move, if at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathMove {
+    /// The link runs over the network and the peer is reachable on a cable.
+    ToCable,
+    /// The link runs over a cable that is gone.
+    OffCable,
+}
+
+/// Decide whether the live transport at `active` should move.
+///
+/// `cable_backoff` suppresses [`PathMove::ToCable`] right after a failed
+/// attempt; leaving a dead cable is never delayed.
+fn path_move(active: SocketAddr, cable: &[SocketAddr], cable_backoff: bool) -> Option<PathMove> {
+    if crate::wired::is_wired_path(&active) {
+        (!cable.contains(&active)).then_some(PathMove::OffCable)
+    } else {
+        (!cable.is_empty() && !cable_backoff).then_some(PathMove::ToCable)
+    }
+}
+
+impl ConnCtx {
+    /// Start the [`path_watcher`] once, on the first established link.
+    fn ensure_path_watcher(&self) {
+        if self.path_watch.replace(true) {
+            return;
+        }
+        spawn_local(path_watcher(self.clone()));
+    }
+
+    /// The network (non-cable) addresses to dial for `handle`, in order.
+    fn network_candidates(&self, handle: ClientHandle) -> Vec<SocketAddr> {
+        let Some(ips) = self.client_manager.get_ips(handle) else {
+            return Vec::new();
+        };
+        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
+        let incoming = self.client_manager.incoming_addr(handle);
+        let preferred = self
+            .client_manager
+            .preferred_addr(handle)
+            .filter(|preferred| ips.contains(&preferred.ip()));
+        dialable_candidates(
+            outgoing_addrs(ips, port, incoming, preferred),
+            &local_ip_addresses(),
+        )
+    }
+}
+
+/// Keep every live link on the best path: onto a direct cable as soon as the
+/// peer is heard there, back onto the network when the cable goes away.
+async fn path_watcher(ctx: ConnCtx) {
+    let mut tick = tokio::time::interval(PATH_CHECK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let live = ctx
+            .active
+            .borrow()
+            .iter()
+            .map(|(handle, active)| (*handle, active.clone()))
+            .collect::<Vec<_>>();
+        for (handle, active) in live {
+            if ctx.migrating.borrow().contains(&handle) {
+                continue;
+            }
+            let cable = ctx.client_manager.wired_addrs(handle);
+            let backoff = ctx
+                .cable_failed_at
+                .borrow()
+                .get(&handle)
+                .is_some_and(|at| at.elapsed() < CABLE_RETRY_BACKOFF);
+            let Some(direction) = path_move(active.addr, &cable, backoff) else {
+                continue;
+            };
+            let addrs = match direction {
+                PathMove::ToCable => cable,
+                PathMove::OffCable => ctx.network_candidates(handle),
+            };
+            ctx.migrating.borrow_mut().insert(handle);
+            let ctx = ctx.clone();
+            spawn_local(async move {
+                migrate(&ctx, handle, active, addrs, direction).await;
+                ctx.migrating.borrow_mut().remove(&handle);
+            });
+        }
+    }
+}
+
+/// Move the live link of `handle` from `old` to the first of `addrs` that
+/// completes a handshake with the same, already pinned, certificate.
+///
+/// The new transport is installed before the old one is closed, so input keeps
+/// flowing; the peer keeps its logical session because it identifies us by
+/// certificate. If leaving a dead cable finds no other path, the link is torn
+/// down and the normal reconnect loop takes over.
+async fn migrate(
+    ctx: &ConnCtx,
+    handle: ClientHandle,
+    old: ActiveConnection,
+    addrs: Vec<SocketAddr>,
+    direction: PathMove,
+) {
+    let give_up = || async {
+        match direction {
+            PathMove::ToCable => {
+                ctx.cable_failed_at
+                    .borrow_mut()
+                    .insert(handle, Instant::now());
+            }
+            PathMove::OffCable => ctx.disconnect(handle, old.generation).await,
+        }
+    };
+    // Only a pinned peer may be moved: the new path is accepted on the exact
+    // certificate of the current link, never on first use.
+    let Some(expected) = ctx.client_manager.fingerprint(handle) else {
+        return;
+    };
+    if addrs.is_empty() {
+        give_up().await;
+        return;
+    }
+    log::info!(
+        "client {handle}: moving link {} -> {addrs:?} ({direction:?})",
+        old.addr
+    );
+    let (conn, addr) =
+        match connect_first(addrs, ctx.cert.clone(), ADDRESS_TIMEOUT, None, None).await {
+            Ok(connected) => connected,
+            Err(e) => {
+                log::info!("client {handle}: path change {direction:?} failed: {e}");
+                give_up().await;
+                return;
+            }
+        };
+    if peer_fingerprint(&conn).await.as_deref() != Some(expected.as_str()) {
+        log::warn!(
+            "client {handle}: {addr} presented another certificate, staying on {}",
+            old.addr
+        );
+        let _ = conn.close().await;
+        give_up().await;
+        return;
+    }
+    // The link may have been replaced, closed or deactivated while dialing.
+    if !ctx.is_current(handle, old.generation) || !ctx.client_manager.is_active(handle) {
+        let _ = conn.close().await;
+        return;
+    }
+    let generation = ctx.next_generation();
+    let active = ActiveConnection {
+        generation,
+        addr,
+        conn,
+    };
+    ctx.install(handle, active.clone());
+    ctx.cable_failed_at.borrow_mut().remove(&handle);
+    // Per-address bookkeeping belongs to the old transport.
+    ctx.ping_sent.borrow_mut().remove(&old.addr);
+    ctx.ping_response.borrow_mut().remove(&old.addr);
+    ctx.hello_sent.borrow_mut().remove(&old.addr);
+    ctx.auth_sessions.borrow_mut().remove(&old.addr);
+    ctx.auth_announced.borrow_mut().remove(&old.addr);
+    // Percentiles describe one path.
+    ctx.latency.borrow_mut().remove(&handle);
+    ctx.client_manager.set_active_addr(handle, Some(addr));
+    if !crate::wired::is_wired_path(&addr) {
+        ctx.client_manager.record_working_addr(handle, addr);
+    }
+    ctx.client_manager.set_rtt_ms(handle, None);
+    ctx.notify_connected(handle, true);
+    log::info!(
+        "client {handle}: link moved {} -> {addr} ({})",
+        old.addr,
+        if crate::wired::is_wired_path(&addr) {
+            "cable"
+        } else {
+            "network"
+        }
+    );
+    spawn_local(ping_pong(ctx.clone(), handle, active.clone()));
+    spawn_local(latency_probe(ctx.clone(), handle, active.clone()));
+    spawn_local(receive_loop(ctx.clone(), handle, active));
+    // The old loops see the new generation and exit without touching state.
+    let _ = old.conn.close().await;
+}
+
 async fn connect_to_handle(
     ctx: &ConnCtx,
     handle: ClientHandle,
@@ -1064,10 +1266,13 @@ async fn connect_to_handle(
             ctx.client_manager.clear_preferred_addr(handle);
             preferred = None;
         }
-        let addrs = dialable_candidates(
+        // A peer heard on a direct cable is dialed there first; the network
+        // addresses stay as the fallback.
+        let mut addrs = ctx.client_manager.wired_addrs(handle);
+        addrs.extend(dialable_candidates(
             outgoing_addrs(ips, port, incoming, preferred),
             &local_ip_addresses(),
-        );
+        ));
         if addrs.is_empty() {
             log::warn!(
                 "client {handle} has no dialable address: every candidate points at this machine"
@@ -1142,7 +1347,11 @@ async fn connect_to_handle(
             let _ = previous.conn.close().await;
         }
         ctx.client_manager.set_active_addr(handle, Some(addr));
-        ctx.client_manager.record_working_addr(handle, addr);
+        // A cable address is never part of the configured address set, so it
+        // must not replace the remembered network address.
+        if !crate::wired::is_wired_path(&addr) {
+            ctx.client_manager.record_working_addr(handle, addr);
+        }
         // The handshake succeeded. Treat the peer as available until a
         // `Pong(false)` or a timeout says otherwise: waiting for the first
         // Pong would otherwise make `send` fail right after connecting.
@@ -1156,6 +1365,7 @@ async fn connect_to_handle(
         spawn_local(ping_pong(ctx.clone(), handle, active.clone()));
         spawn_local(latency_probe(ctx.clone(), handle, active.clone()));
         spawn_local(receive_loop(ctx.clone(), handle, active));
+        ctx.ensure_path_watcher();
         Ok(())
     }
     .await;
@@ -1734,6 +1944,49 @@ mod tests {
         let v4a = sa("192.168.1.1", 4242);
         let v4b = sa("10.0.0.1", 4242);
         assert_eq!(dial_order([v4a, v4b], Some(v4b)), vec![v4b, v4a]);
+    }
+
+    fn cable(ip: &str, scope: u32) -> SocketAddr {
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            ip.parse().expect("v6"),
+            4242,
+            0,
+            scope,
+        ))
+    }
+
+    #[test]
+    fn a_network_link_moves_onto_a_cable_that_appears() {
+        let wifi = sa("192.168.1.10", 4242);
+        let wire = cable("fe80::2", 3);
+        assert_eq!(path_move(wifi, &[wire], false), Some(PathMove::ToCable));
+        assert_eq!(path_move(wifi, &[], false), None);
+    }
+
+    #[test]
+    fn a_failed_cable_is_not_retried_during_the_backoff() {
+        let wifi = sa("192.168.1.10", 4242);
+        assert_eq!(path_move(wifi, &[cable("fe80::2", 3)], true), None);
+    }
+
+    #[test]
+    fn a_cable_link_stays_while_the_cable_is_there() {
+        let wire = cable("fe80::2", 3);
+        assert_eq!(path_move(wire, &[wire], false), None);
+        // The backoff only delays moving onto a cable, never off it.
+        assert_eq!(path_move(wire, &[wire], true), None);
+    }
+
+    #[test]
+    fn a_cable_link_leaves_when_the_cable_goes_away() {
+        let wire = cable("fe80::2", 3);
+        assert_eq!(path_move(wire, &[], false), Some(PathMove::OffCable));
+        assert_eq!(path_move(wire, &[], true), Some(PathMove::OffCable));
+        // Same peer address on another interface is another cable.
+        assert_eq!(
+            path_move(wire, &[cable("fe80::2", 4)], false),
+            Some(PathMove::OffCable)
+        );
     }
 
     #[test]

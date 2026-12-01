@@ -153,6 +153,15 @@ pub struct Service {
     /// devices announced by peers between scans
     announced_rx: Receiver<discovery::Announced>,
     announced_tx: Sender<discovery::Announced>,
+    /// peers heard on a direct cable, and wired link changes
+    wired_rx: Receiver<discovery::WiredEvent>,
+    wired_tx: Sender<discovery::WiredEvent>,
+    /// interfaces where a known peer was heard, for the NetworkManager
+    /// direct-cable helper (Linux)
+    #[cfg(target_os = "linux")]
+    cable_peer_tx: Option<Sender<String>>,
+    /// scope ids of the current wired links
+    wired_scopes: std::collections::HashSet<u32>,
     /// last known devices, keyed by address
     discovered: HashMap<IpAddr, DiscoveredDevice>,
     /// cancels the background discovery listener
@@ -395,6 +404,7 @@ impl Service {
 
         let (discovery_tx, discovery_rx) = local_channel::mpsc::channel();
         let (announced_tx, announced_rx) = local_channel::mpsc::channel();
+        let (wired_tx, wired_rx) = local_channel::mpsc::channel();
         let port = config.port();
         let discovery_port = config.discovery_port();
         let lock_sync_mask = config.lock_sync_mask();
@@ -427,6 +437,11 @@ impl Service {
             discovery_tx,
             announced_rx,
             announced_tx,
+            wired_rx,
+            wired_tx,
+            #[cfg(target_os = "linux")]
+            cable_peer_tx: None,
+            wired_scopes: Default::default(),
             discovered: Default::default(),
             discovery_cancel: CancellationToken::new(),
             trusted_nets,
@@ -514,6 +529,30 @@ impl Service {
             ));
         }
 
+        // Direct cable support (see `crate::wired`). Production only: it
+        // announces on the real network and, on Linux, may bring a cable up
+        // through NetworkManager.
+        if !self.isolated {
+            #[cfg(target_os = "linux")]
+            crate::wired::nm_direct::prime();
+            spawn_local(discovery::wired_beacon_task(
+                self.port,
+                self.discovery_port,
+                self.discovery_cancel.clone(),
+                self.public_key_fingerprint.clone(),
+                self.wired_tx.clone(),
+            ));
+            #[cfg(target_os = "linux")]
+            {
+                let (tx, rx) = local_channel::mpsc::channel();
+                self.cable_peer_tx = Some(tx);
+                spawn_local(crate::wired::nm_direct::direct_cable_task(
+                    self.discovery_cancel.clone(),
+                    rx,
+                ));
+            }
+        }
+
         // Production only: an isolated (test) service must not react to the
         // developer's laptop sleeping.
         if self.sleep_events.is_none() && !self.isolated {
@@ -534,6 +573,8 @@ impl Service {
         link_log_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut display_tick = tokio::time::interval(DISPLAY_SHARE_INTERVAL);
         display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut wired_prune_tick = tokio::time::interval(WIRED_PRUNE_INTERVAL);
+        wired_prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut wake_tick = tokio::time::interval(crate::sleep_watch::WAKE_CHECK_INTERVAL);
         wake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut cursor_hide_tick = tokio::time::interval(crate::cursor_hide::HEARTBEAT_INTERVAL);
@@ -578,6 +619,12 @@ impl Service {
                     }
                 },
                 _ = wake_tick.tick(), if !self.isolated => self.check_wake(),
+                _ = wired_prune_tick.tick(), if !self.isolated => self.prune_wired(),
+                event = self.wired_rx.recv() => {
+                    if let Some(event) = event {
+                        self.handle_wired_event(event);
+                    }
+                }
                 _ = log_share_tick.tick(), if self.log_share.busy() => {
                     let out = self.log_share.poll(Instant::now());
                     self.send_log_frames(out);
@@ -3736,6 +3783,45 @@ impl Service {
     }
 
     /// Client that represents this certificate identity, if any.
+    /// A peer heard on a cable, or a change of the wired links.
+    fn handle_wired_event(&mut self, event: discovery::WiredEvent) {
+        match event {
+            discovery::WiredEvent::Links(links) => {
+                self.wired_scopes = crate::wired::wired_scopes(&links);
+                self.prune_wired();
+            }
+            discovery::WiredEvent::Seen(seen) => {
+                // Only a configured, pinned peer: the connection layer moves a
+                // link onto the cable only on the exact certificate it has.
+                let Some(handle) = self.client_with_fingerprint(&seen.fingerprint) else {
+                    log::trace!("cable announcement from unknown {}", seen.fingerprint);
+                    return;
+                };
+                if seen.settled && self.client_manager.note_wired_addr(handle, seen.addr) {
+                    log::info!(
+                        "client {handle} reachable on the cable ({}) at {}",
+                        seen.interface,
+                        seen.addr
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(tx) = &self.cable_peer_tx {
+                    let _ = tx.send(seen.interface);
+                }
+            }
+        }
+    }
+
+    /// Forget cable addresses whose cable is gone or that went quiet.
+    fn prune_wired(&mut self) {
+        for handle in self.client_manager.prune_wired(&self.wired_scopes) {
+            log::info!(
+                "client {handle}: cable path gone (remaining: {:?})",
+                self.client_manager.wired_addrs(handle)
+            );
+        }
+    }
+
     fn client_with_fingerprint(&self, fingerprint: &str) -> Option<ClientHandle> {
         self.client_manager.find_by_fingerprint(fingerprint)
     }
@@ -4518,6 +4604,9 @@ const REPORT_CONN_LOG_BYTES: u64 = 1024 * 1024;
 
 /// How often live links are snapshotted into the connection log.
 const LINK_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How often cable addresses that stopped being announced are dropped.
+const WIRED_PRUNE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How often this desktop's monitor layout is checked and sent to the peers.
 const DISPLAY_SHARE_INTERVAL: Duration = Duration::from_secs(3);

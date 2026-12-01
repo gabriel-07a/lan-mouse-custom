@@ -3,6 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     rc::Rc,
+    time::Instant,
 };
 
 use slab::Slab;
@@ -10,6 +11,9 @@ use slab::Slab;
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
 
 use crate::config::ConfigClient;
+
+/// A cable address and when it was last announced.
+type WiredAddr = (SocketAddr, Instant);
 
 #[derive(Clone, Default)]
 pub struct ClientManager {
@@ -21,6 +25,13 @@ pub struct ClientManager {
     /// reconnect tries the address/family that worked last before falling back
     /// to the other DNS answer, instead of racing A and AAAA on every attempt.
     preferred: Rc<RefCell<HashMap<ClientHandle, SocketAddr>>>,
+    /// Cable addresses (scoped IPv6 link-local) heard from each client on a
+    /// direct cable, with when they were last announced.
+    ///
+    /// In memory only: a link-local address is meaningless after the cable
+    /// or the interface index changes, so it is never written to the config
+    /// and never part of [`ClientState::ips`].
+    wired: Rc<RefCell<HashMap<ClientHandle, Vec<WiredAddr>>>>,
 }
 
 impl ClientManager {
@@ -127,7 +138,10 @@ impl ClientManager {
             .borrow()
             .iter()
             .find_map(|(k, (_, s))| {
-                if s.active && s.ips.contains(&addr.ip()) {
+                if s.active
+                    && (s.ips.contains(&addr.ip())
+                        || self.has_wired_ip(k as ClientHandle, addr.ip()))
+                {
                     Some(k)
                 } else {
                     None
@@ -171,6 +185,7 @@ impl ClientManager {
         // The slab reuses vacant handles, so never let a new client inherit
         // the previous session's address preference.
         self.preferred.borrow_mut().remove(&client);
+        self.wired.borrow_mut().remove(&client);
         // remove id from occupied ids
         self.clients.borrow_mut().try_remove(client as usize)
     }
@@ -539,10 +554,10 @@ impl ClientManager {
 
     /// Find any client (active or inactive) that has `ip` in its IP set.
     pub(crate) fn find_by_ip(&self, ip: IpAddr) -> Option<ClientHandle> {
-        self.clients
-            .borrow()
-            .iter()
-            .find_map(|(k, (_, s))| s.ips.contains(&ip).then_some(k as ClientHandle))
+        self.clients.borrow().iter().find_map(|(k, (_, s))| {
+            (s.ips.contains(&ip) || self.has_wired_ip(k as ClientHandle, ip))
+                .then_some(k as ClientHandle)
+        })
     }
 
     pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) {
@@ -764,6 +779,73 @@ impl ClientManager {
             .borrow()
             .get(handle as usize)
             .map(|(_, s)| s.ips.clone())
+    }
+
+    fn has_wired_ip(&self, handle: ClientHandle, ip: IpAddr) -> bool {
+        self.wired
+            .borrow()
+            .get(&handle)
+            .is_some_and(|addrs| addrs.iter().any(|(addr, _)| addr.ip() == ip))
+    }
+
+    /// Record a cable address announced by `handle`.
+    ///
+    /// Returns whether it is new (not just a refresh of a known address).
+    /// Non-cable addresses are ignored.
+    pub(crate) fn note_wired_addr(&self, handle: ClientHandle, addr: SocketAddr) -> bool {
+        self.note_wired_addr_at(handle, addr, Instant::now())
+    }
+
+    fn note_wired_addr_at(&self, handle: ClientHandle, addr: SocketAddr, now: Instant) -> bool {
+        if !crate::wired::is_wired_path(&addr) || !self.clients.borrow().contains(handle as usize) {
+            return false;
+        }
+        let mut wired = self.wired.borrow_mut();
+        let addrs = wired.entry(handle).or_default();
+        if let Some(entry) = addrs.iter_mut().find(|(known, _)| *known == addr) {
+            entry.1 = now;
+            return false;
+        }
+        addrs.push((addr, now));
+        addrs.sort_by_key(|(addr, _)| *addr);
+        true
+    }
+
+    /// The live cable addresses of `handle`, in a stable order.
+    pub(crate) fn wired_addrs(&self, handle: ClientHandle) -> Vec<SocketAddr> {
+        self.wired
+            .borrow()
+            .get(&handle)
+            .map(|addrs| addrs.iter().map(|(addr, _)| *addr).collect())
+            .unwrap_or_default()
+    }
+
+    /// Drop cable addresses whose interface is gone or that were not
+    /// announced within [`crate::wired::WIRED_CANDIDATE_TTL`].
+    ///
+    /// Returns the clients that lost an address.
+    pub(crate) fn prune_wired(&self, live_scopes: &HashSet<u32>) -> Vec<ClientHandle> {
+        self.prune_wired_at(live_scopes, Instant::now())
+    }
+
+    fn prune_wired_at(&self, live_scopes: &HashSet<u32>, now: Instant) -> Vec<ClientHandle> {
+        let mut changed = Vec::new();
+        self.wired.borrow_mut().retain(|handle, addrs| {
+            let before = addrs.len();
+            addrs.retain(|(addr, seen)| {
+                let SocketAddr::V6(v6) = addr else {
+                    return false;
+                };
+                live_scopes.contains(&v6.scope_id())
+                    && now.duration_since(*seen) < crate::wired::WIRED_CANDIDATE_TTL
+            });
+            if addrs.len() != before {
+                changed.push(*handle);
+            }
+            !addrs.is_empty()
+        });
+        changed.sort_unstable();
+        changed
     }
 }
 
@@ -1223,5 +1305,71 @@ mod tests {
         manager.record_working_addr(7, SocketAddr::new(ip(10), 4242));
         assert_eq!(manager.preferred_addr(7), None);
         assert!(manager.get_state(7).is_none());
+    }
+
+    fn scoped(ip: &str, scope: u32) -> SocketAddr {
+        SocketAddr::V6(std::net::SocketAddrV6::new(
+            ip.parse().expect("v6"),
+            4242,
+            0,
+            scope,
+        ))
+    }
+
+    #[test]
+    fn cable_addresses_are_kept_apart_from_the_configured_ips() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        let cable = scoped("fe80::2", 7);
+        assert!(manager.note_wired_addr(handle, cable));
+        assert!(
+            !manager.note_wired_addr(handle, cable),
+            "a refresh is not new"
+        );
+        assert_eq!(manager.wired_addrs(handle), vec![cable]);
+        assert!(manager.get_ips(handle).expect("client").is_empty());
+        assert_eq!(manager.find_by_ip(cable.ip()), Some(handle));
+    }
+
+    #[test]
+    fn only_scoped_link_local_addresses_are_cable_candidates() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        assert!(!manager.note_wired_addr(handle, "192.168.1.2:4242".parse().expect("v4")));
+        assert!(!manager.note_wired_addr(handle, scoped("fe80::2", 0)));
+        assert!(!manager.note_wired_addr(handle, scoped("2001:db8::2", 7)));
+        assert!(manager.wired_addrs(handle).is_empty());
+    }
+
+    #[test]
+    fn cable_addresses_expire_and_follow_the_interface() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        let start = Instant::now();
+        manager.note_wired_addr_at(handle, scoped("fe80::2", 7), start);
+        manager.note_wired_addr_at(handle, scoped("fe80::3", 8), start);
+        let live = HashSet::from([7, 8]);
+        assert!(manager.prune_wired_at(&live, start).is_empty());
+        // Interface 8 went away (cable unplugged).
+        assert_eq!(
+            manager.prune_wired_at(&HashSet::from([7]), start),
+            vec![handle]
+        );
+        assert_eq!(manager.wired_addrs(handle), vec![scoped("fe80::2", 7)]);
+        // The peer stopped announcing.
+        let later = start + crate::wired::WIRED_CANDIDATE_TTL;
+        assert_eq!(manager.prune_wired_at(&live, later), vec![handle]);
+        assert!(manager.wired_addrs(handle).is_empty());
+    }
+
+    #[test]
+    fn removing_a_client_forgets_its_cable_addresses() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        manager.note_wired_addr(handle, scoped("fe80::2", 7));
+        manager.remove_client(handle);
+        let reused = manager.add_client();
+        assert_eq!(reused, handle);
+        assert!(manager.wired_addrs(reused).is_empty());
     }
 }

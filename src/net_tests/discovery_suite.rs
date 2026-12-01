@@ -197,6 +197,7 @@ fn announcements_are_forwarded_and_rate_limited_per_address() {
                 hostname: "outro-pc".into(),
                 version: "9.9.9".into(),
                 fingerprint: Some("11:22".into()),
+                cable_settled: None,
             },
         )
         .unwrap();
