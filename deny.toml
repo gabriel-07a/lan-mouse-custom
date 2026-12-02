@@ -33,6 +33,12 @@ ignore = [
     # fixed tokio needs libc >= 0.2.190, which breaks xattr 0.2 pulled in by
     # gpui (zed-async-tar), and the GUI never constructs an AsyncFd.
     { id = "RUSTSEC-2026-0386", reason = "lan-mouse-gpui only: blocked by gpui's xattr 0.2; no AsyncFd use" },
+    # curve25519-dalek's AVX-512 backend can miscompute an Edwards/Ristretto
+    # scalar multiplication. Not reachable here: 4.1.3 only selects that
+    # backend on a nightly compiler (releases build on stable), and the only
+    # user is x25519-dalek (DTLS ECDHE), whose x-only multiplication the
+    # advisory lists as unaffected. No patched 4.x exists; webrtc-dtls pins 4.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly in 4.1.3; x25519 x-only path unaffected" },
 ]
 
 [licenses]
