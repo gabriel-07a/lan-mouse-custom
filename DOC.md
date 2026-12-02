@@ -110,6 +110,17 @@ earlier revisions of this document described. The actual flow is:
   from the same point instead of jumping to the edge centre. The event id is
   additive and capability-gated: older peers keep receiving plain `Enter` and
   use the legacy fallback.
+- **Instant return (`ENTRY_GUARDED`)**: a source advertising this bit drops
+  its own activation residual (the reverse burst of the edge activation and the
+  one backswing right after the first forward delta), recognised by its shape,
+  not by a timer. A receiver then accepts a return push as soon as the pointer
+  was moved 2 px into its screen; no return waits on elapsed time. A source
+  without the bit gets a 16 px positional deadband instead, and a receiver
+  without it keeps the source's timed 60/80 ms guard. The side whose capture
+  ends gives its pointer back before sending key-ups and `Leave`, and the
+  receiver disarms edge tracking in packet order, so a quick re-entry is never
+  undone by the previous `Leave`. An unanswered return request is retried
+  after 30 ms, doubling up to 300 ms (about 2 s in total).
 
 A beacon advertising a fingerprint is displayed as *unverified* until the
 fingerprint is known locally, pinned by a handshake, or accepted by the user.

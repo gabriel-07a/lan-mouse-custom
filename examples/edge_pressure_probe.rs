@@ -22,7 +22,7 @@ async fn main() {
     let mut emulation = InputEmulation::new(None).await.expect("emulation backend");
     emulation.create(0).await;
     emulation
-        .begin_remote_control(PointerEdge::Right, Some(0.5))
+        .begin_remote_control(PointerEdge::Right, Some(0.5), true)
         .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let motion = |dx: f64, dy: f64| Event::Pointer(PointerEvent::Motion { time: 0, dx, dy });

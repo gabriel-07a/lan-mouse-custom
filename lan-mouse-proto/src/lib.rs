@@ -96,6 +96,12 @@ pub mod capabilities {
     /// Legacy peers close the connection on an unknown event id, so the
     /// request must only be sent when the peer advertised this bit.
     pub const LOG_SHARE: u32 = 1 << 15;
+    /// The peer, as the source of a hand-off, drops the reverse residual of
+    /// its own edge activation (compositor warp / touchpad backswing) before
+    /// it reaches the receiver. A receiver can then accept a return push as
+    /// soon as the pointer was moved into its screen, with no settling wait;
+    /// a source without the bit gets a wider positional deadband instead.
+    pub const ENTRY_GUARDED: u32 = 1 << 16;
 }
 
 /// Diagnostic logs sent to a peer that asked for them
@@ -131,7 +137,8 @@ pub const CAPABILITIES: u32 = capabilities::ENTER_ACK
     | capabilities::CLIPBOARD_FILES
     | capabilities::DISPLAY_LAYOUT
     | capabilities::PLACEMENT_SYNC
-    | capabilities::LOG_SHARE;
+    | capabilities::LOG_SHARE
+    | capabilities::ENTRY_GUARDED;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]
@@ -1373,6 +1380,7 @@ mod extra_tests {
             capabilities::DISPLAY_LAYOUT,
             capabilities::PLACEMENT_SYNC,
             capabilities::LOG_SHARE,
+            capabilities::ENTRY_GUARDED,
         ];
         for bit in bits {
             assert_ne!(bit, 0, "capability bits must be non-zero");
@@ -1402,6 +1410,7 @@ mod extra_tests {
                 | capabilities::DISPLAY_LAYOUT
                 | capabilities::PLACEMENT_SYNC
                 | capabilities::LOG_SHARE
+                | capabilities::ENTRY_GUARDED
         );
     }
 

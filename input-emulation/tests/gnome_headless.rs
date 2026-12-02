@@ -216,7 +216,7 @@ async fn pushing_against_the_bottom_edge_under_remote_control_opens_the_dock() {
             // mid-height, and walks left onto the dock's monitor (with a
             // second monitor on the right it crosses that one first).
             emulation
-                .begin_remote_control(PointerEdge::Right, Some(0.5))
+                .begin_remote_control(PointerEdge::Right, Some(0.5), true)
                 .await;
             // the entry warp, before trusting the probe's x again
             motion(&mut emulation, -1.0, 0.0).await;

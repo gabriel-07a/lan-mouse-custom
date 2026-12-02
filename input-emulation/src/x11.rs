@@ -317,7 +317,12 @@ impl Emulation for X11Emulation {
         self.edge_return_latch.clear();
     }
 
-    async fn begin_remote_control(&mut self, edge: PointerEdge, along: Option<f32>) {
+    async fn begin_remote_control(
+        &mut self,
+        edge: PointerEdge,
+        along: Option<f32>,
+        _source_guarded: bool,
+    ) {
         self.remote_edge = Some(edge);
         self.edge_return_latch.clear();
         let Some(along) = along else {

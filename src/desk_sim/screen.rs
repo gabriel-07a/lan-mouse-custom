@@ -892,7 +892,12 @@ impl input_emulation::Emulation for SimEmulation {
         lock(&self.screen).edge_return = Some(notifier);
     }
 
-    async fn begin_remote_control(&mut self, edge: PointerEdge, along: Option<f32>) {
+    async fn begin_remote_control(
+        &mut self,
+        edge: PointerEdge,
+        along: Option<f32>,
+        _source_guarded: bool,
+    ) {
         lock(&self.screen).begin_remote(edge, along);
     }
 

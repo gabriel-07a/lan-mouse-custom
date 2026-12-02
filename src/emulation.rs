@@ -322,6 +322,7 @@ impl Emulation {
             reply_rx,
             devices,
             fingerprints: Default::default(),
+            peer_caps: Default::default(),
             last_injected,
         };
         let task = spawn_local(emulation_task.run());
@@ -592,6 +593,8 @@ struct ListenTask {
     devices: Option<Arc<RwLock<DeviceStore>>>,
     /// peer fingerprint per live connection, used for permission events
     fingerprints: HashMap<SocketAddr, String>,
+    /// capabilities each live connection advertised in its `Hello`
+    peer_caps: HashMap<SocketAddr, u32>,
     /// the last pointer motion a peer injected (read by the capture task)
     last_injected: crate::capture::LastInjected,
 }
@@ -632,7 +635,14 @@ impl ListenTask {
         last_enter.record(addr, serial);
         self.emulation_proxy.open(addr);
         let edge = to_pointer_edge(to_ipc_pos(pos));
-        self.emulation_proxy.begin_remote_control(edge, along);
+        // A source that has not (yet) said it filters its own activation
+        // residual gets the wider positional deadband; neither waits.
+        let source_guarded = self
+            .peer_caps
+            .get(&addr)
+            .is_some_and(|caps| caps & lan_mouse_proto::capabilities::ENTRY_GUARDED != 0);
+        self.emulation_proxy
+            .begin_remote_control(edge, along, source_guarded);
         handoff_trace::event(
             "receiver",
             "receiver.armed",
@@ -750,6 +760,11 @@ impl ListenTask {
                             ProtoEvent::Leave(_) => {
                                 driving.remove(&addr);
                                 self.emulation_proxy.remove(addr);
+                                // Disarm edge tracking here, in wire order, like
+                                // `handle_enter` arms it: done by the service
+                                // after `PeerLeft`, it landed behind a quick
+                                // re-entry's `Enter` and disarmed the new session.
+                                self.emulation_proxy.end_remote_control();
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                 // The peer is no longer driving this machine.
                                 // Without this the service kept the incoming
@@ -882,6 +897,7 @@ impl ListenTask {
                                 capabilities,
                                 app_version,
                             } => {
+                                self.peer_caps.insert(addr, capabilities);
                                 self.listener.reply(addr, ProtoEvent::Hello {
                                     commit: local_commit(),
                                     proto_version: PROTO_VERSION,
@@ -941,6 +957,7 @@ impl ListenTask {
                     Some(ListenEvent::Closed { addr }) => {
                         driving.remove(&addr);
                         self.fingerprints.remove(&addr);
+                        self.peer_caps.remove(&addr);
                         if last_response.remove(&addr).is_some() {
                             self.emulation_proxy.remove(addr);
                             last_enter.clear(addr);
@@ -1111,6 +1128,8 @@ enum ProxyRequest {
     RemoteEnter {
         edge: PointerEdge,
         along: Option<f32>,
+        /// the peer advertised `ENTRY_GUARDED`
+        source_guarded: bool,
     },
     /// The peer released the machine.
     RemoteLeave,
@@ -1249,9 +1268,13 @@ impl EmulationProxy {
     }
 
     /// Arm absolute-pointer edge-return tracking for a peer entering here.
-    fn begin_remote_control(&self, edge: PointerEdge, along: Option<f32>) {
+    fn begin_remote_control(&self, edge: PointerEdge, along: Option<f32>, source_guarded: bool) {
         self.request_tx
-            .send(ProxyRequest::RemoteEnter { edge, along })
+            .send(ProxyRequest::RemoteEnter {
+                edge,
+                along,
+                source_guarded,
+            })
             .ok()
             .unwrap_or_default();
     }
@@ -1306,7 +1329,7 @@ struct EmulationTask {
     selected_backend: Rc<Cell<Option<input_emulation::Backend>>>,
     /// RemoteEnter/RemoteLeave received while the backend was still being
     /// created: they must not be dropped (the service does not re-send Enter).
-    pending_remote: Option<(PointerEdge, Option<f32>)>,
+    pending_remote: Option<(PointerEdge, Option<f32>, bool)>,
     /// When the backend was armed for the current hand-off; used to log the
     /// first injected input latency (debug only).
     handoff_armed_at: Option<Instant>,
@@ -1420,8 +1443,12 @@ impl EmulationTask {
                     warmup = Some((event, addr));
                     break;
                 }
-                ProxyRequest::RemoteEnter { edge, along } => {
-                    self.pending_remote = Some((edge, along));
+                ProxyRequest::RemoteEnter {
+                    edge,
+                    along,
+                    source_guarded,
+                } => {
+                    self.pending_remote = Some((edge, along, source_guarded));
                 }
                 ProxyRequest::RemoteLeave => self.pending_remote = None,
                 ProxyRequest::SetAbsoluteSensitivity(gain) => {
@@ -1516,8 +1543,12 @@ impl EmulationTask {
                     // never open a portal dialog again on its own after the
                     // automatic attempts ran out
                     ProxyRequest::Input(..) | ProxyRequest::WarmUp => {}
-                    ProxyRequest::RemoteEnter { edge, along } => {
-                        self.pending_remote = Some((edge, along));
+                    ProxyRequest::RemoteEnter {
+                        edge,
+                        along,
+                        source_guarded,
+                    } => {
+                        self.pending_remote = Some((edge, along, source_guarded));
                     }
                     ProxyRequest::RemoteLeave => self.pending_remote = None,
                     ProxyRequest::SetAbsoluteSensitivity(gain) => {
@@ -1688,8 +1719,12 @@ impl EmulationTask {
                 result = &mut create => return Ok(Some(result?)),
                 request = next_proxy_request(&mut self.request_rx, &mut self.peeked_request) => match request.expect("channel closed") {
                     ProxyRequest::Terminate => return Ok(None),
-                    ProxyRequest::RemoteEnter { edge, along } => {
-                        self.pending_remote = Some((edge, along));
+                    ProxyRequest::RemoteEnter {
+                        edge,
+                        along,
+                        source_guarded,
+                    } => {
+                        self.pending_remote = Some((edge, along, source_guarded));
                     }
                     ProxyRequest::RemoteLeave => self.pending_remote = None,
                     ProxyRequest::Remove(addr) => {
@@ -1747,8 +1782,10 @@ impl EmulationTask {
 
         // A peer may have entered while the portal was still coming up: replay
         // the edge so absolute tracking arms for this session.
-        if let Some((edge, along)) = self.pending_remote {
-            emulation.begin_remote_control(edge, along).await;
+        if let Some((edge, along, source_guarded)) = self.pending_remote {
+            emulation
+                .begin_remote_control(edge, along, source_guarded)
+                .await;
             self.handoff_armed_at = Some(Instant::now());
         }
 
@@ -1828,12 +1865,18 @@ impl EmulationTask {
                     ProxyRequest::Open(addr) => {
                         self.closed.remove(&addr);
                     }
-                    ProxyRequest::RemoteEnter { edge, along } => {
+                    ProxyRequest::RemoteEnter {
+                        edge,
+                        along,
+                        source_guarded,
+                    } => {
                         // Remember the edge: if the backend restarts while the
                         // peer still drives, creation replays it and arms the
                         // new backend instead of injecting relative-only input.
-                        self.pending_remote = Some((edge, along));
-                        emulation.begin_remote_control(edge, along).await;
+                        self.pending_remote = Some((edge, along, source_guarded));
+                        emulation
+                            .begin_remote_control(edge, along, source_guarded)
+                            .await;
                         self.handoff_armed_at = Some(Instant::now());
                     }
                     ProxyRequest::RemoteLeave => {
@@ -2259,6 +2302,7 @@ mod tests {
             reply_rx,
             devices: None,
             fingerprints: HashMap::new(),
+            peer_caps: HashMap::new(),
             last_injected: Default::default(),
         };
         let _ = request_tx;

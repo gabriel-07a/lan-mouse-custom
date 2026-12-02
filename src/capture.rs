@@ -593,6 +593,59 @@ const HANDOFF_ENTRY_BAND_PX: f64 = 16.0;
 /// the corpus, including the synthetic old-receiver sequence with reverse
 /// deltas at 40-50 ms, while a deliberate return waits at most 80 ms.
 const HANDOFF_POSITION_GUARD: Duration = Duration::from_millis(80);
+/// Most reverse deltas dropped as the activation burst before the first
+/// forward delta (the burst is at most two deltas in every trace and in the
+/// desk simulator's GNOME personality).
+const ACTIVATION_BURST_MAX_DELTAS: u8 = 3;
+
+/// The activation residual recognised by its shape instead of a clock, used
+/// when the receiver advertises `ENTRY_GUARDED` (it decides returns by
+/// position alone, with no settling time of its own).
+///
+/// Every observed residual has the same structure: a reverse burst produced
+/// by the activation itself, before any forward motion (compositor warp), and
+/// a single reverse backswing right after the first forward delta (touchpad /
+/// pointer recoil). Counting *events* makes the guard independent of the
+/// mouse report rate - at 125 Hz the backswing arrives 8 ms after the forward
+/// delta, at 1000 Hz after 1 ms - and nothing waits on time: a deliberate
+/// quick return loses at most that one backswing-sized delta.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResidualShape {
+    /// A forward delta has been forwarded since `Begin`.
+    forwarded: bool,
+    /// Reverse deltas dropped as the activation burst.
+    burst_dropped: u8,
+    /// The post-forward backswing was dropped.
+    backswing_dropped: bool,
+}
+
+impl ResidualShape {
+    /// Whether the next reverse delta still fits the residual shape.
+    fn drops_reverse(&self) -> bool {
+        if self.forwarded {
+            !self.backswing_dropped
+        } else {
+            self.burst_dropped < ACTIVATION_BURST_MAX_DELTAS
+        }
+    }
+
+    fn on_dropped_reverse(&mut self) {
+        if self.forwarded {
+            self.backswing_dropped = true;
+        } else {
+            self.burst_dropped += 1;
+        }
+    }
+
+    fn on_forward(&mut self) {
+        self.forwarded = true;
+    }
+
+    /// The whole residual shape has passed: reverse motion is user intent.
+    fn settled(&self) -> bool {
+        !self.drops_reverse()
+    }
+}
 /// How long after a remote peer starts driving this machine an incoming
 /// (`EnterOnly`) capture begin is treated as settling jitter instead of a local
 /// take-back request.
@@ -788,6 +841,9 @@ struct CaptureTask {
     /// cleared early once the pointer is clearly inward, or when the bound
     /// expires so a held reverse gesture can never be blocked indefinitely.
     handoff_leading_until: Option<Instant>,
+    /// Shape-based residual guard for a receiver with `ENTRY_GUARDED`; `None`
+    /// uses the timed windows an older receiver needs.
+    residual_shape: Option<ResidualShape>,
     /// When the current hand-off began; used to log the first motion latency
     /// (debug only).
     handoff_begin_at: Option<Instant>,
@@ -885,6 +941,7 @@ impl CaptureTask {
             residual_reverse_px: None,
             reverse_guard_until: None,
             handoff_inward_px: None,
+            residual_shape: None,
             handoff_leading_until: None,
             handoff_begin_at: None,
             trace_window_until: None,
@@ -1883,9 +1940,21 @@ impl CaptureTask {
                 self.drop_motion_until = Some(handoff_began + PUSHED_MOTION_DROP);
             }
             self.residual_reverse_px = Some(HANDOFF_RESIDUAL_MAX_PX);
-            self.reverse_guard_until = Some(handoff_began + HANDOFF_REVERSE_GUARD);
+            // A receiver of this build decides returns by position alone, so
+            // only the physical activation residual needs filtering here, by
+            // its shape: no timed window at all.
+            let guarded_receiver = self
+                .conn
+                .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
+            self.residual_shape = guarded_receiver.then(ResidualShape::default);
+            let (fixed_guard, position_guard) = if guarded_receiver {
+                (Duration::ZERO, Duration::ZERO)
+            } else {
+                (HANDOFF_REVERSE_GUARD, HANDOFF_POSITION_GUARD)
+            };
+            self.reverse_guard_until = Some(handoff_began + fixed_guard);
             self.handoff_inward_px = Some(0.0);
-            self.handoff_leading_until = Some(handoff_began + HANDOFF_POSITION_GUARD);
+            self.handoff_leading_until = Some(handoff_began + position_guard);
             self.handoff_begin_at = Some(handoff_began);
             self.flush_handoff_window();
             input_capture::take_input_queue_delay_ms();
@@ -1992,7 +2061,11 @@ impl CaptureTask {
             let fixed_window = self.reverse_guard_until.is_some_and(|until| now < until);
             let position_guard = self.handoff_leading_until.is_some_and(|until| now < until);
             let near_edge = inward_px < HANDOFF_ENTRY_BAND_PX;
-            if near_edge && (fixed_window || position_guard) {
+            let guarding = match self.residual_shape {
+                Some(shape) => !shape.settled(),
+                None => fixed_window || position_guard,
+            };
+            if near_edge && guarding {
                 if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
                     dx, dy, ..
                 })) = event
@@ -2001,7 +2074,14 @@ impl CaptureTask {
                         .get_pos(handle)
                         .map(|pos| handoff_outward_px(pos, dx, dy))
                         .unwrap_or(0.0);
-                    if reverse_px > 0.0 {
+                    if reverse_px > 0.0
+                        && self
+                            .residual_shape
+                            .is_none_or(|shape| shape.drops_reverse())
+                    {
+                        if let Some(shape) = self.residual_shape.as_mut() {
+                            shape.on_dropped_reverse();
+                        }
                         // Reverse residual while the receiver cursor is still
                         // next to its entry edge: suppress the whole delta,
                         // however large. The remaining distance is trace
@@ -2011,14 +2091,7 @@ impl CaptureTask {
                         self.residual_reverse_px = Some(left_px);
                         // The filter started when the tracked displacement was
                         // armed (`Begin`); report progress for the trace.
-                        let begin = self
-                            .handoff_leading_until
-                            .and_then(|until| until.checked_sub(HANDOFF_POSITION_GUARD))
-                            .or_else(|| {
-                                self.reverse_guard_until
-                                    .and_then(|until| until.checked_sub(HANDOFF_REVERSE_GUARD))
-                            })
-                            .unwrap_or(now);
+                        let begin = self.handoff_begin_at.unwrap_or(now);
                         let guard_remaining_us = self
                             .handoff_leading_until
                             .map(|until| until.saturating_duration_since(now).as_micros())
@@ -2057,6 +2130,11 @@ impl CaptureTask {
                     // Forward motion is always forwarded immediately; integrate
                     // it into the tracked inward displacement. Lateral motion
                     // does not change the distance from the edge.
+                    if reverse_px < 0.0 {
+                        if let Some(shape) = self.residual_shape.as_mut() {
+                            shape.on_forward();
+                        }
+                    }
                     self.handoff_inward_px = Some(inward_px + (-reverse_px).max(0.0));
                 }
             } else {
@@ -2066,6 +2144,7 @@ impl CaptureTask {
                 self.handoff_leading_until = None;
                 self.residual_reverse_px = None;
                 self.reverse_guard_until = None;
+                self.residual_shape = None;
             }
         }
 
@@ -2447,6 +2526,17 @@ impl CaptureTask {
         self.switch_hotkey.reset();
         self.emergency.reset();
         self.drop_motion_until = None;
+        // Give the local pointer back first: the cursor reappears here the
+        // moment the return is decided, and the network teardown below
+        // (pending motion, key-ups, `Leave`) never delays it. The held keys
+        // are taken before, because releasing clears the capture's set.
+        let held_keys = capture.take_pressed_keys();
+        let active_pos = self.active_client.and_then(|handle| self.get_pos(handle));
+        let released = if let (Some(pos), Some(along)) = (active_pos, return_along) {
+            capture.release_at(pos, along).await
+        } else {
+            capture.release().await
+        };
         // Deliver pending motion before the synthesized key-up events and
         // `Leave` so the peer never observes an out-of-order button/key.
         // Teardown uses the non-blocking send path: releasing a connection
@@ -2463,10 +2553,8 @@ impl CaptureTask {
         self.reverse_guard_until = None;
         self.handoff_inward_px = None;
         self.handoff_leading_until = None;
+        self.residual_shape = None;
 
-        // Remember where this capture lives before clearing it: the peer's
-        // return coordinate is relative to that edge.
-        let active_pos = self.active_client.and_then(|handle| self.get_pos(handle));
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -2487,7 +2575,7 @@ impl CaptureTask {
             // then runs every subsequent keystroke through those held
             // mods until its watchdog times out (1+ s) or our Leave
             // arrives — and Leave can be lost over UDP/DTLS.
-            for key in capture.take_pressed_keys() {
+            for key in held_keys {
                 let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key: key as u32,
@@ -2522,11 +2610,7 @@ impl CaptureTask {
                 let _ = self.conn.send_now(ProtoEvent::Leave(0), handle).await;
             }
         }
-        if let (Some(pos), Some(along)) = (active_pos, return_along) {
-            capture.release_at(pos, along).await
-        } else {
-            capture.release().await
-        }
+        released
     }
 }
 
@@ -3067,6 +3151,8 @@ mod capture_handle_tests {
         supports_serialized_leave: bool,
         supports_edge_coordinate: bool,
         connected: bool,
+        /// optional protocol features the fake peer advertises
+        caps: u32,
     }
 
     impl FakeConnection {
@@ -3077,6 +3163,7 @@ mod capture_handle_tests {
                 supports_serialized_leave: true,
                 supports_edge_coordinate: true,
                 connected: true,
+                caps: 0,
             }
         }
     }
@@ -3093,6 +3180,10 @@ mod capture_handle_tests {
 
         fn peer_supports_edge_coordinate(&self, _handle: CaptureHandle) -> bool {
             self.supports_edge_coordinate
+        }
+
+        fn peer_supports(&self, _handle: CaptureHandle, cap: u32) -> bool {
+            self.caps & cap != 0
         }
 
         fn peer_rtt_ms(&self, _handle: CaptureHandle) -> Option<u32> {
@@ -3702,6 +3793,86 @@ mod capture_handle_tests {
         capture.terminate().await.expect("terminate");
     }
 
+    /// Build a capture task whose fake peer advertises `ENTRY_GUARDED`.
+    async fn guarded_receiver_task() -> (CaptureTask, Rc<RefCell<Vec<ProtoEvent>>>, InputCapture) {
+        let mut fake = FakeConnection::new();
+        fake.caps = lan_mouse_proto::capabilities::ENTRY_GUARDED;
+        let sent = fake.sent.clone();
+        let mut task = capture_task_with_connection(
+            vec![(7, Position::Left, CaptureType::Default)],
+            Box::new(fake),
+        );
+        let mut capture = InputCapture::new(Some(input_capture::Backend::Dummy))
+            .await
+            .expect("dummy capture");
+        task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
+            .await
+            .expect("begin");
+        (task, sent, capture)
+    }
+
+    /// A receiver of this build (`ENTRY_GUARDED`) decides returns by position
+    /// alone, so the source filters only the activation residual, by its
+    /// shape: no timed window is armed, and a quick come-back after the
+    /// crossing passes once the post-forward backswing slot is used.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_guarded_receiver_gets_the_shape_guard_without_any_window() {
+        let (mut task, sent, mut capture) = guarded_receiver_task().await;
+        let now = Instant::now();
+        for until in [task.reverse_guard_until, task.handoff_leading_until] {
+            assert!(
+                until.is_none_or(|until| until <= now),
+                "no timed window may be armed for a guarded receiver"
+            );
+        }
+        assert_eq!(task.residual_shape, Some(ResidualShape::default()));
+
+        // GNOME shape: activation burst, forward, post-forward backswing.
+        send_pointer(&mut task, &mut capture, 2.0, 0.0).await;
+        send_pointer(&mut task, &mut capture, 5.0, 0.0).await;
+        send_pointer(&mut task, &mut capture, -3.0, 0.0).await;
+        send_pointer(&mut task, &mut capture, 17.0, 0.0).await;
+        assert_eq!(sent_motions(&sent), vec![(-3.0, 0.0)]);
+
+        // The very next reverse delta is the user's: forwarded at once.
+        send_pointer(&mut task, &mut capture, 5.0, 0.0).await;
+        assert_eq!(
+            sent_motions(&sent),
+            vec![(-3.0, 0.0), (5.0, 0.0)],
+            "a quick return must not be swallowed"
+        );
+        capture.terminate().await.expect("terminate");
+    }
+
+    /// The deliberate-return scene of the corpus: one forward delta, then a
+    /// return. Only the backswing-sized first reverse delta is dropped, the
+    /// rest of the gesture goes through - nothing waits for a clock.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_guarded_receiver_loses_at_most_one_delta_of_a_quick_return() {
+        let (mut task, sent, mut capture) = guarded_receiver_task().await;
+        send_pointer(&mut task, &mut capture, -3.0, 0.0).await;
+        for _ in 0..3 {
+            send_pointer(&mut task, &mut capture, 9.0, 0.0).await;
+        }
+        assert_eq!(
+            sent_motions(&sent),
+            vec![(-3.0, 0.0), (9.0, 0.0), (9.0, 0.0)]
+        );
+        capture.terminate().await.expect("terminate");
+    }
+
+    /// A return straight away, with no forward delta at all, is bounded by
+    /// the activation-burst count instead of being dropped forever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_guarded_receiver_bounds_the_activation_burst_by_count() {
+        let (mut task, sent, mut capture) = guarded_receiver_task().await;
+        for _ in 0..(ACTIVATION_BURST_MAX_DELTAS + 2) {
+            send_pointer(&mut task, &mut capture, 4.0, 0.0).await;
+        }
+        assert_eq!(sent_motions(&sent), vec![(4.0, 0.0), (4.0, 0.0)]);
+        capture.terminate().await.expect("terminate");
+    }
+
     // -----------------------------------------------------------------
     // Old-receiver compatibility (Windows still on release 0.2.18)
     // -----------------------------------------------------------------
@@ -4120,6 +4291,11 @@ mod capture_handle_tests {
     fn the_reverse_guard_stays_short_and_small() {
         // Runtime checks (not const-eval) keep clippy quiet.
         assert_eq!(HANDOFF_REVERSE_GUARD.as_millis(), 60);
+        // The activation burst is at most two deltas in every trace.
+        assert!(
+            (2..=4).contains(&ACTIVATION_BURST_MAX_DELTAS),
+            "the activation burst bound must stay a few deltas"
+        );
         let budget = HANDOFF_RESIDUAL_MAX_PX;
         assert!(
             budget.is_finite() && budget > 0.0 && budget <= 32.0,

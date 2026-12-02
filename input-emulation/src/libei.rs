@@ -120,6 +120,8 @@ pub(crate) struct LibeiEmulation {
     /// normalised crossing coordinate along `remote_edge`, when the peer sent
     /// an `EnterAt`; `None` keeps the legacy edge-centre anchor
     entry_along: Option<f32>,
+    /// The driving peer drops its own activation residual (`ENTRY_GUARDED`).
+    source_guarded: bool,
     /// exact absolute-position tracker once armed
     absolute: Option<AbsoluteTracker>,
     /// service notifier for the return hand-off
@@ -168,13 +170,15 @@ const RETURN_MARGIN_PX: f64 = 0.0;
 /// back.
 const ENTRY_WORK_DEADBAND_PX: f64 = 2.0;
 
-/// Settling time after the receiver arms the absolute pointer.
+/// Inward deadband for a source that does not advertise `ENTRY_GUARDED`.
 ///
-/// A return request in this window is entrance jitter/activation residual, not
-/// the user handing control back: the hand-off has only just begun and the
-/// source's own reverse guard (0.2.19) is still settling the crossing. Bounded
-/// and short, so a deliberate immediate hand-back still works right after.
-const ENTRY_RETURN_SETTLE: Duration = Duration::from_millis(250);
+/// Such a source forwards its own activation residual (compositor warp,
+/// touchpad backswing: a leading forward delta of up to 12.4 px followed by a
+/// reverse swing, all observed in the hand-off traces). Requiring the pointer
+/// to have been moved this far in before an outward push returns ignores that
+/// residual by position alone; there is no settling time, so a return is never
+/// held by a clock.
+const LEGACY_ENTRY_DEADBAND_PX: f64 = 16.0;
 
 /// Pointer settings of this Wayland session.
 ///
@@ -358,9 +362,9 @@ struct AbsoluteTracker {
     /// since arming (`min_x`, `max_x`, `min_y`, `max_y`); debug diagnostics.
     reached: (f64, f64, f64, f64),
     fired: bool,
-    /// When the tracker was armed (remote `Enter`). Used for the settling
-    /// debounce before a return request is accepted.
-    armed_at: Instant,
+    /// Inward travel needed before an outward push is a return: the guarded
+    /// [`ENTRY_WORK_DEADBAND_PX`] or [`LEGACY_ENTRY_DEADBAND_PX`].
+    deadband_px: f64,
     /// Deepest inward displacement (logical px) reached since arming. The
     /// receiver cursor is parked on the entry edge at arm time; an outward push
     /// is only a real return once the pointer has actually been used inside the
@@ -440,7 +444,7 @@ impl AbsoluteTracker {
             y,
             reached: (x, x, y, y),
             fired: false,
-            armed_at: Instant::now(),
+            deadband_px: ENTRY_WORK_DEADBAND_PX,
             inward_travel_px: 0.0,
         })
     }
@@ -463,15 +467,12 @@ impl AbsoluteTracker {
 
     /// Whether an outward push may be accepted as a deliberate hand-back.
     ///
-    /// Both gates are needed for the mixed-build setup (old unguarded source):
-    /// the settling debounce ignores entrance residual in the first
-    /// [`ENTRY_RETURN_SETTLE`], and the work deadband ignores outward jitter
-    /// while the pointer has never actually been used inside this screen
-    /// ([`ENTRY_WORK_DEADBAND_PX`]). A genuine reverse beyond both still hands
-    /// control back - immediately once the user moved the pointer in.
+    /// Decided by position only, never by elapsed time: the pointer must have
+    /// been moved [`Self::deadband_px`] into this screen since arming. Outward
+    /// jitter while it is still parked on the entry edge is activation
+    /// residual; any push out after that returns at once.
     fn return_ready(&self) -> bool {
-        self.inward_travel_px >= ENTRY_WORK_DEADBAND_PX
-            && self.armed_at.elapsed() >= ENTRY_RETURN_SETTLE
+        self.inward_travel_px >= self.deadband_px
     }
 
     /// Clamp a real cursor position into the layout (half-open region bounds).
@@ -944,6 +945,10 @@ impl LibeiEmulation {
             log::warn!("absolute pointer has no usable region; automatic edge return disabled");
             return false;
         };
+        let mut tracker = tracker;
+        if !self.source_guarded {
+            tracker.deadband_px = LEGACY_ENTRY_DEADBAND_PX;
+        }
         let (x, y) = tracker.absolute();
         pointer.pointer.motion_absolute(x, y);
         pointer.device.frame(self.conn.serial(), self.now_micros());
@@ -1039,6 +1044,7 @@ impl LibeiEmulation {
             portal,
             remote_edge: None,
             entry_along: None,
+            source_guarded: true,
             absolute: None,
             edge_return: None,
             absolute_warned: false,
@@ -1075,9 +1081,15 @@ impl Emulation for LibeiEmulation {
         }
     }
 
-    async fn begin_remote_control(&mut self, edge: PointerEdge, along: Option<f32>) {
+    async fn begin_remote_control(
+        &mut self,
+        edge: PointerEdge,
+        along: Option<f32>,
+        source_guarded: bool,
+    ) {
         self.remote_edge = Some(edge);
         self.entry_along = along;
+        self.source_guarded = source_guarded;
         self.absolute = None;
         self.absolute_warned = false;
         self.last_motion_time = None;
@@ -1595,16 +1607,9 @@ mod absolute_tracker_tests {
         vec![(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 3840.0, 1080.0)]
     }
 
-    /// Mark the remote control as old enough for a return request (settle
-    /// elapsed) without moving the pointer.
-    fn settled(tracker: &mut AbsoluteTracker) {
-        tracker.armed_at = Instant::now() - ENTRY_RETURN_SETTLE - Duration::from_millis(1);
-    }
-
-    /// Mark the remote control as established for the geometry tests: settle
-    /// elapsed and the pointer was already used inside the screen.
+    /// Mark the remote control as established for the geometry tests: the
+    /// pointer was already used inside the screen.
     fn established(tracker: &mut AbsoluteTracker) {
-        settled(tracker);
         tracker.inward_travel_px = tracker.inward_travel_px.max(ENTRY_WORK_DEADBAND_PX);
     }
 
@@ -1705,7 +1710,6 @@ mod absolute_tracker_tests {
             Some(0.5),
         )
         .expect("left tracker");
-        settled(&mut tracker);
         assert_eq!(tracker.absolute(), (0.0, 800.0));
         assert_eq!(tracker.apply(100.0, 0.0), None);
         assert_eq!(tracker.apply(50.0, 10.0), None);
@@ -1721,7 +1725,6 @@ mod absolute_tracker_tests {
             Some(0.5),
         )
         .expect("right tracker");
-        settled(&mut right);
         assert_eq!(right.absolute(), (W - 1.0, 800.0));
         assert_eq!(right.apply(-100.0, 0.0), None);
         assert_eq!(right.apply(110.0, 0.0), Some(PointerEdge::Right));
@@ -2092,7 +2095,6 @@ mod absolute_tracker_tests {
     #[test]
     fn parked_edge_residual_does_not_request_a_return() {
         let mut tracker = tracker(PointerEdge::Right);
-        settled(&mut tracker);
         assert_eq!(tracker.inward_travel_px, 0.0);
         // 1 px of edge jitter, then a real 17.9 px backswing burst.
         assert_eq!(tracker.apply(1.0, 0.0), None);
@@ -2110,7 +2112,6 @@ mod absolute_tracker_tests {
     #[test]
     fn return_after_working_inside_is_immediate() {
         let mut tracker = tracker(PointerEdge::Right);
-        settled(&mut tracker);
         // The user moves the remote cursor into the screen.
         assert_eq!(tracker.apply(-10.0, 0.0), None);
         assert!(tracker.inward_travel_px >= ENTRY_WORK_DEADBAND_PX);
@@ -2118,25 +2119,36 @@ mod absolute_tracker_tests {
         assert_eq!(tracker.apply(14.0, 0.0), Some(PointerEdge::Right));
     }
 
-    /// The settle debounce: entrance residual during the first
-    /// [`ENTRY_RETURN_SETTLE`] is ignored even if the pointer was nudged in;
-    /// once the remote control is established the same push hands back.
+    /// No clock gates a return: right after arming, an outward push that
+    /// follows real inward work hands control back at once - the quick
+    /// cross-and-come-back gesture is never held.
     #[test]
-    fn entrance_residual_during_the_settle_window_is_ignored() {
+    fn an_immediate_return_after_working_inside_is_not_held() {
         let mut tracker = tracker(PointerEdge::Right);
-        // Fresh arm: settle not elapsed.
         assert_eq!(tracker.apply(-10.0, 0.0), None);
-        assert_eq!(tracker.apply(14.0, 0.0), None, "settle window must gate it");
-        assert!(!tracker.fired);
-        // The hand-off settled: the same outward push now returns.
-        settled(&mut tracker);
         assert_eq!(tracker.apply(14.0, 0.0), Some(PointerEdge::Right));
     }
 
-    /// During the settle window the injected pointer still has to move (no
-    /// frozen cursor): only the *return request* is gated, not the injection.
+    /// An unguarded (legacy) source forwards its activation residual: a
+    /// leading forward of up to 12.4 px followed by a reverse swing. The wider
+    /// positional deadband ignores it, and a push after real work returns.
     #[test]
-    fn inward_motion_during_the_settle_still_moves_the_cursor() {
+    fn a_legacy_source_residual_is_ignored_by_position() {
+        let mut tracker = tracker(PointerEdge::Right);
+        tracker.deadband_px = LEGACY_ENTRY_DEADBAND_PX;
+        // Observed serial-2 pattern: forward 12.39 px, backswing 16.94 px.
+        assert_eq!(tracker.apply(-12.39, 0.0), None);
+        assert_eq!(tracker.apply(16.94, 0.0), None, "residual must not return");
+        assert!(!tracker.fired);
+        // The user then works inside and pushes back: immediate return.
+        assert_eq!(tracker.apply(-20.0, 0.0), None);
+        assert_eq!(tracker.apply(24.0, 0.0), Some(PointerEdge::Right));
+    }
+
+    /// The injected pointer always moves (no frozen cursor): only the
+    /// *return request* is gated, never the injection.
+    #[test]
+    fn inward_motion_right_after_arming_moves_the_cursor() {
         let mut tracker = tracker(PointerEdge::Right);
         let (before, _) = tracker.absolute();
         assert_eq!(tracker.apply(-10.0, 0.0), None);
@@ -2161,7 +2173,6 @@ mod absolute_tracker_tests {
             Some(0.5),
         )
         .expect("right tracker");
-        settled(&mut tracker);
         assert_eq!(tracker.inward_travel_px, 0.0);
         assert_eq!(tracker.apply(-1.0, 0.0), None);
         assert!(!tracker.return_ready(), "1 px inward is below the deadband");
@@ -2289,7 +2300,6 @@ mod absolute_tracker_tests {
             Some(0.5),
         )
         .expect("bottom tracker");
-        settled(&mut tracker);
         assert_eq!(tracker.apply_motion(0.0, -10.0), AppliedMotion::default());
         let motion = tracker.apply_motion(0.0, 20.0);
         assert_eq!(motion.handoff, Some(PointerEdge::Bottom));

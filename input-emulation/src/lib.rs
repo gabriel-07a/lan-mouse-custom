@@ -240,8 +240,17 @@ impl InputEmulation {
     /// Arm edge-return tracking for a peer that entered through \`edge\` at the
     /// normalised crossing coordinate \`along\` (0.0 = top/left, 1.0 =
     /// bottom/right). \`None\` keeps the legacy edge-centre fallback.
-    pub async fn begin_remote_control(&mut self, edge: PointerEdge, along: Option<f32>) {
-        self.emulation.begin_remote_control(edge, along).await;
+    /// \`source_guarded\`: the peer filters its own activation residual
+    /// (\`ENTRY_GUARDED\`), so a return push needs only a minimal inward move.
+    pub async fn begin_remote_control(
+        &mut self,
+        edge: PointerEdge,
+        along: Option<f32>,
+        source_guarded: bool,
+    ) {
+        self.emulation
+            .begin_remote_control(edge, along, source_guarded)
+            .await;
     }
 
     /// Disarm edge-return tracking (peer released / disconnected).
@@ -582,7 +591,18 @@ pub trait Emulation: Send {
     /// exact crossing point and track the injected motion from there, which
     /// makes an exact edge-return detector possible. Backends without absolute
     /// support keep the default no-op.
-    async fn begin_remote_control(&mut self, _edge: PointerEdge, _along: Option<f32>) {}
+    ///
+    /// \`source_guarded\` tells whether the peer drops its own activation
+    /// residual (\`ENTRY_GUARDED\`). Return detection never waits for time:
+    /// a guarded source needs only a minimal inward move before an outward
+    /// push returns, an unguarded one a wider positional band.
+    async fn begin_remote_control(
+        &mut self,
+        _edge: PointerEdge,
+        _along: Option<f32>,
+        _source_guarded: bool,
+    ) {
+    }
 
     /// The peer no longer drives this machine; stop absolute tracking.
     async fn end_remote_control(&mut self) {}

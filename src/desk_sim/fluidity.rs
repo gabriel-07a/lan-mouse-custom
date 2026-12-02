@@ -142,8 +142,15 @@ pub(crate) fn run(case: Case) {
         }
         let desk = builder.start().await;
         play(&desk, &case).await;
-        let stuck = desk.stuck_inputs();
-        assert!(stuck.is_empty(), "{case:?}: {stuck:?}\n{}", desk.report());
+        // The local pointer is given back before the key-ups and `Leave`
+        // go out, so the peer's cleanup lands a moment after the scenario's
+        // last condition: an input is stuck only if it stays held.
+        desk.wait_until(
+            &format!("{case:?}: no input left held"),
+            Duration::from_secs(2),
+            |d| d.stuck_inputs().is_empty(),
+        )
+        .await;
     }));
 }
 

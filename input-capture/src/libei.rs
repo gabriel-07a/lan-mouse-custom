@@ -507,7 +507,9 @@ impl LibeiInputCapture {
             cancellation_token,
             terminated: false,
             finished: false,
-            session_bus: None,
+            // Open the bus now: connecting on the first crossing put the
+            // connection setup in front of that crossing's `Enter`.
+            session_bus: ashpd::zbus::Connection::session().await.ok(),
         };
 
         Ok(producer)
@@ -895,6 +897,10 @@ where
                     })
                     .map(CaptureEvent::BeginAt)
                     .unwrap_or(CaptureEvent::Begin);
+                // A release asked for before this activation belongs to the
+                // previous one: drop its stored permit so it cannot end this
+                // capture. Releases from here on are kept (`notify_one`).
+                let _ = notify_release.notified().now_or_never();
                 if event_tx.send((pos, begin)).await.is_err() {
                     return Err(CaptureError::EndOfStream);
                 }
@@ -1329,13 +1335,16 @@ impl LanMouseInputCapture for LibeiInputCapture {
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        self.notify_release.notify_waiters();
+        // `notify_one` keeps a permit when the capture loop is busy in an
+        // await (e.g. a full event channel) instead of losing the release
+        // and leaving the pointer grabbed.
+        self.notify_release.notify_one();
         Ok(())
     }
 
     async fn release_at(&mut self, pos: Position, along: f32) -> Result<(), CaptureError> {
         RETURN_TARGET.with(|target| *target.borrow_mut() = Some((pos, along)));
-        self.notify_release.notify_waiters();
+        self.notify_release.notify_one();
         Ok(())
     }
 

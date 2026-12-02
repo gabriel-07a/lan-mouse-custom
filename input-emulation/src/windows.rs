@@ -322,7 +322,12 @@ impl Emulation for WindowsEmulation {
         self.edge_return = Some(notifier);
     }
 
-    async fn begin_remote_control(&mut self, edge: PointerEdge, along: Option<f32>) {
+    async fn begin_remote_control(
+        &mut self,
+        edge: PointerEdge,
+        along: Option<f32>,
+        _source_guarded: bool,
+    ) {
         self.remote_edge = Some(edge);
         self.edge_return_latch.clear();
         // Fractional motion from the previous session must not leak into the

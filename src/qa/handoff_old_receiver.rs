@@ -1654,7 +1654,8 @@ fn harness_guard_model_matches_the_production_guard() {
         "const HANDOFF_REVERSE_GUARD: Duration = Duration::from_millis(60);",
         "fn handoff_outward_px(pos: Position, dx: f64, dy: f64) -> f64",
         "reverse_guard_until: Option<Instant>",
-        "self.reverse_guard_until = Some(handoff_began + HANDOFF_REVERSE_GUARD);",
+        "self.reverse_guard_until = Some(handoff_began + fixed_guard);",
+        "(HANDOFF_REVERSE_GUARD, HANDOFF_POSITION_GUARD)",
         "self.residual_reverse_px = Some(HANDOFF_RESIDUAL_MAX_PX);",
         // Final (task-7) window-only decision: the delta is dropped whole and
         // only the *telemetry* saturates at 0.

@@ -207,3 +207,33 @@ no Windows.
 
 Os itens P2/P3 não foram reconferidos.
 
+
+### Fase 3 — volta rápida sem espera por tempo (2026-12-02)
+
+Sintoma: atravessar e voltar logo em seguida segurava o cursor na borda.
+
+| Antes | Agora |
+|---|---|
+| Receptor libei: nenhuma volta antes de 250 ms (`ENTRY_RETURN_SETTLE`) | só posição: 2 px para dentro com origem nova; 16 px com origem sem `ENTRY_GUARDED` |
+| Origem: movimento reverso descartado por 60/80 ms | com receptor novo, o resíduo é reconhecido pela forma (rajada da ativação antes do 1º avanço + um backswing logo depois dele); nenhuma janela de tempo. Receptor antigo mantém 60/80 ms |
+| Cursor local só voltava depois de enviar key-ups e 2× `Leave` | volta primeiro; os envios saem em seguida, na mesma ordem para o peer |
+| `Leave` perdido: nova tentativa em 300 ms (tique fixo) | 30 → 60 → 120 → 240 → 300 ms, timer só armado com pedido pendente |
+| Release do libei podia se perder (`notify_waiters`) e deixar o ponteiro preso | `notify_one`, permissão antiga descartada a cada nova ativação |
+| Barramento D-Bus aberto na 1ª travessia (antes do `Enter`) | aberto ao criar a captura |
+
+- Protocolo: capability aditiva `ENTRY_GUARDED` (bit 16).
+- Bug exposto e corrigido: o desarme do backend (`RemoteLeave`) era pedido
+  pelo serviço depois do `PeerLeft` e chegava atrás do `Enter` de uma
+  re-travessia rápida, desarmando a sessão nova. Agora o listener desarma na
+  ordem dos pacotes, como já fazia ao armar. Os passeios aleatórios do
+  desk-sim reproduziam o caso.
+- Por que a guarda da origem não é só por posição: "+3 px e −9 px aos 6 ms"
+  (resíduo) e "+3 px e −9 px aos 250 ms" (volta proposital) chegam às mesmas
+  posições. A forma do resíduo (contagem de eventos) separa os dois sem
+  relógio; uma volta proposital perde no máximo um delta.
+- Testes: suíte do workspace, matriz completa do desk-sim (1881 casos) e os
+  12 passeios aleatórios passando. **Não validado ainda nos PCs reais.**
+- Fica de fora: a consulta `ButtonsHeld` ao gnome-shell continua na frente
+  do `Enter` ao sair do Ubuntu (normalmente ~1 ms, teto de 50 ms). Tirá-la
+  exige a extensão emitir um sinal de botões, que precisa ser testado num
+  GNOME real.

@@ -289,43 +289,39 @@ mod replay {
         input_capture.terminate().await.expect("terminate");
     }
 
-    /// Sensitivity check for the Windows -> Ubuntu direction: the old 0.2.18
-    /// source has no reverse guard (`v0.2.18:src/capture.rs` contains none),
-    /// so its activation residual can reach the current receiver after the
-    /// entrance settle - exactly the reported `pushed past the Right edge`
-    /// churn. The task-10 receiver deadband must still ignore the *immediate*
-    /// entrance residual (that half is what the deadband fixes), while a late
-    /// residual after the pointer was used inside the screen remains a real
-    /// return push (so the deadband is not a blanket return blocker).
+    /// The old 0.2.18 source has no reverse guard (`v0.2.18:src/capture.rs`
+    /// contains none) and no `ENTRY_GUARDED` bit, so the receiver uses the
+    /// wider positional deadband: its activation residual - immediate or a
+    /// late backswing while the pointer is still next to the edge - never
+    /// requests a return (the reported `pushed past the Right edge` churn),
+    /// and a push after real work inside the screen returns at once, with no
+    /// clock involved.
     #[test]
-    fn an_unguarded_0218_windows_source_triggers_the_new_ubuntu_receiver_after_settling() {
-        // `EnterAt` anchor.
-        let mut receiver =
-            super::new_receiver::NewUbuntuReceiver::new(super::old_receiver::Edge::Right);
-        // Entrance residual inside the settle window is ignored by task-10.
-        assert_eq!(
-            receiver.feed(&[(2.0, 0.0), (5.0, 0.0)]),
-            0,
-            "immediate entrance residual must be ignored by the receiver settle/deadband"
-        );
-        // The user works inside the screen for a moment...
-        assert_eq!(receiver.feed(&[(-3.0, 0.0)]), 0);
-        receiver.advance_ms(super::new_receiver::ENTRY_RETURN_SETTLE_MS);
-        // ...then the old unguarded source's late backswing arrives outward.
-        assert!(
-            receiver.feed(&[(17.0, 0.0)]) >= 1,
-            "a late residual after the settle must reproduce the receiver return request"
-        );
-
-        let mut legacy =
-            super::new_receiver::NewUbuntuReceiver::legacy(super::old_receiver::Edge::Right);
-        assert_eq!(legacy.feed(&[(2.0, 0.0), (5.0, 0.0)]), 0);
-        assert_eq!(legacy.feed(&[(-3.0, 0.0)]), 0);
-        legacy.advance_ms(super::new_receiver::ENTRY_RETURN_SETTLE_MS);
-        assert!(
-            legacy.feed(&[(17.0, 0.0)]) >= 1,
-            "the legacy along=None anchor must also reproduce the churn"
-        );
+    fn an_unguarded_0218_windows_source_is_kept_quiet_by_position() {
+        for mut receiver in [
+            super::new_receiver::NewUbuntuReceiver::new(super::old_receiver::Edge::Right)
+                .unguarded_source(),
+            super::new_receiver::NewUbuntuReceiver::legacy(super::old_receiver::Edge::Right)
+                .unguarded_source(),
+        ] {
+            assert_eq!(
+                receiver.feed(&[(2.0, 0.0), (5.0, 0.0)]),
+                0,
+                "immediate entrance residual must be ignored"
+            );
+            assert_eq!(receiver.feed(&[(-3.0, 0.0)]), 0);
+            assert_eq!(
+                receiver.feed(&[(17.0, 0.0)]),
+                0,
+                "a late backswing next to the edge must be ignored"
+            );
+            // The user works inside the screen, then pushes back: returns.
+            assert_eq!(receiver.feed(&[(-30.0, 0.0)]), 0);
+            assert!(
+                receiver.feed(&[(40.0, 0.0)]) >= 1,
+                "a deliberate push after real work must return at once"
+            );
+        }
     }
 
     /// Same-build Ubuntu -> Windows: the guarded source keeps the old 0.2.18
@@ -426,12 +422,11 @@ mod replay {
         replay_motion(&mut task, &mut input_capture, super::HANDLE, 8.0, 0.0).await;
         let forwarded = forwarded_motions(&sent.borrow());
         assert_eq!(forwarded, vec![(-3.0, 0.0), (8.0, 0.0)]);
-        // The receiver accepts a return only after the entrance settle (the
-        // crossing motion above is the required "work inside the screen").
+        // The crossing motion above is the required "work inside the
+        // screen"; no settling time is needed before the return.
         let mut new_receiver =
             super::new_receiver::NewUbuntuReceiver::new(super::old_receiver::Edge::Right);
         assert_eq!(new_receiver.feed(&forwarded[..1]), 0);
-        new_receiver.advance_ms(super::new_receiver::ENTRY_RETURN_SETTLE_MS);
         assert_eq!(
             new_receiver.feed(&forwarded[1..]),
             1,
@@ -926,9 +921,10 @@ fn legacy_forwarded_trace(pos: input_capture::Position, raw: &[(f64, f64)]) -> V
 // `RETURN_MARGIN_PX = 0.0`, `EDGE_ANCHOR_INSET = 2.0` for the legacy
 // (no-coordinate) `Enter`, exact entry-edge anchor for `EnterAt`, an outward
 // direction check, a 20 px re-arm inset after a return, and the task-10
-// return gates `ENTRY_WORK_DEADBAND_PX = 2.0` + `ENTRY_RETURN_SETTLE = 250 ms`
-// (an outward push is only a real return after the pointer has actually been
-// used inside the screen and the entrance settle has elapsed). This is the
+// positional return gate: `ENTRY_WORK_DEADBAND_PX = 2.0` for a guarded source,
+// `LEGACY_ENTRY_DEADBAND_PX = 16.0` for one without `ENTRY_GUARDED` (an
+// outward push is only a real return after the pointer has actually been used
+// inside the screen; no clock is involved). This is the
 // endpoint that generated the repeated `pushed past the Right edge` requests
 // while the old Windows source was controlling.
 // ---------------------------------------------------------------------------
@@ -945,8 +941,8 @@ mod new_receiver {
     pub const REARM_INSET_PX: f64 = 20.0;
     /// Inward displacement the pointer must reach before a return is accepted.
     pub const ENTRY_WORK_DEADBAND_PX: f64 = 2.0;
-    /// Entrance settle before a return is accepted.
-    pub const ENTRY_RETURN_SETTLE_MS: f64 = 250.0;
+    /// Deadband for a source that does not advertise `ENTRY_GUARDED`.
+    pub const LEGACY_ENTRY_DEADBAND_PX: f64 = 16.0;
 
     #[derive(Clone, Debug)]
     pub struct NewUbuntuReceiver {
@@ -955,8 +951,8 @@ mod new_receiver {
         pub y: f64,
         pub fired: bool,
         pub returns: Vec<(f64, f64)>,
-        /// Virtual time in ms since arming.
-        pub now_ms: f64,
+        /// Inward travel needed before a return (guarded or legacy source).
+        pub deadband_px: f64,
         /// Deepest inward displacement reached since arming.
         pub inward_travel_px: f64,
     }
@@ -977,7 +973,7 @@ mod new_receiver {
                 y,
                 fired: false,
                 returns: Vec::new(),
-                now_ms: 0.0,
+                deadband_px: ENTRY_WORK_DEADBAND_PX,
                 inward_travel_px: 0.0,
             }
         }
@@ -998,21 +994,21 @@ mod new_receiver {
                 y,
                 fired: false,
                 returns: Vec::new(),
-                now_ms: 0.0,
+                deadband_px: ENTRY_WORK_DEADBAND_PX,
                 inward_travel_px: 0.0,
             }
         }
 
-        /// Advance the virtual clock (used to cross the entrance settle).
-        pub fn advance_ms(&mut self, ms: f64) {
-            self.now_ms += ms;
+        /// The driving source does not advertise `ENTRY_GUARDED`.
+        pub fn unguarded_source(mut self) -> Self {
+            self.deadband_px = LEGACY_ENTRY_DEADBAND_PX;
+            self
         }
 
         /// Whether an outward push may be accepted as a deliberate hand-back:
-        /// the user must have used the screen (work deadband) and the entrance
-        /// settle must have elapsed (`ENTRY_RETURN_SETTLE`).
+        /// the user must have used the screen (positional deadband only).
         fn return_ready(&self) -> bool {
-            self.inward_travel_px >= ENTRY_WORK_DEADBAND_PX && self.now_ms >= ENTRY_RETURN_SETTLE_MS
+            self.inward_travel_px >= self.deadband_px
         }
 
         /// Inward distance of `(x, y)` from the entry edge (positive inside).
@@ -1343,14 +1339,18 @@ fn the_bidirectional_guard_and_deadband_stay_bounded() {
         deadband > 0.0 && deadband <= 8.0,
         "the receiver work deadband must stay small (got {deadband} px)"
     );
-    let settle_ms: u64 = emulation
-        .split_once("ENTRY_RETURN_SETTLE: Duration = Duration::from_millis(")
-        .and_then(|(_, rest)| rest.split(')').next())
-        .and_then(|value| value.trim().parse().ok())
-        .expect("ENTRY_RETURN_SETTLE must stay a named millisecond constant");
     assert!(
-        settle_ms > 0 && settle_ms <= 500,
-        "the receiver entrance settle must stay short (got {settle_ms} ms)"
+        !emulation.contains("ENTRY_RETURN_SETTLE"),
+        "the receiver must not gate a return on elapsed time"
+    );
+    let legacy: f64 = emulation
+        .split_once("LEGACY_ENTRY_DEADBAND_PX: f64 = ")
+        .and_then(|(_, rest)| rest.split(';').next())
+        .and_then(|value| value.trim().parse().ok())
+        .expect("LEGACY_ENTRY_DEADBAND_PX must stay a named numeric constant");
+    assert!(
+        legacy > 12.39 && legacy <= 32.0,
+        "the legacy deadband must cover the observed leading forward and stay small (got {legacy} px)"
     );
 }
 

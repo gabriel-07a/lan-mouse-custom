@@ -562,9 +562,6 @@ impl Service {
         // Retry unanswered return hand-offs: DTLS application data is not
         // retransmitted, so a single lost `Leave` must not be able to latch the
         // remote-control state forever.
-        let mut return_retry = tokio::time::interval(RETURN_RETRY_INTERVAL);
-        return_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        return_retry.tick().await;
         let mut lock_tick = tokio::time::interval(crate::lock_sync::POLL_INTERVAL);
         lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut log_share_tick = tokio::time::interval(Duration::from_millis(20));
@@ -595,6 +592,9 @@ impl Service {
         };
 
         loop {
+            // Retries of an unconfirmed return hand-off: armed only while a
+            // request waits for its confirmation.
+            let return_due = self.return_requests.next_due();
             tokio::select! {
                 request = self.frontend_listener.next() => {
                     self.handle_frontend_request(request);
@@ -733,7 +733,12 @@ impl Service {
                     }
                 },
                 _ = self.config.changed() => self.handle_config_change(),
-                _ = return_retry.tick() => self.retry_return_requests(),
+                _ = async {
+                    match return_due {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => self.retry_return_requests(),
                 _ = async {
                     // SIGTERM (systemd stop / graphical session logout). On
                     // platforms without it this branch never completes.
@@ -1419,7 +1424,8 @@ impl Service {
                 // return hand-off is complete.
                 log::debug!("handoff: peer {addr} released, local control returned");
                 self.return_requests.confirmed(addr);
-                self.emulation.remote_leave();
+                // The listener already disarmed the backend in wire order
+                // (a later `Enter` may have re-armed it by now).
                 self.peer_released(addr, &fingerprint);
             }
             EmulationEvent::AutoAuthorized {
@@ -4621,14 +4627,27 @@ async fn wait_for_sigterm(signal: &mut Option<tokio::signal::unix::Signal>) {
     }
 }
 
-/// How often an unanswered return hand-off request is retried.
 /// Minimum time between reopening the same connection-request prompt.
 const CONNECTION_ATTEMPT_PROMPT_COOLDOWN: Duration = Duration::from_secs(10);
-/// How often an unanswered return hand-off request is retried.
+/// First retry of an unanswered return hand-off request. The request already
+/// goes out twice, so a retry only runs after a burst loss (common on Wi-Fi);
+/// the cursor must not sit on the peer's edge for long because of it.
+const RETURN_FIRST_RETRY: Duration = Duration::from_millis(30);
+/// Longest gap between retries (the delay doubles from
+/// [`RETURN_FIRST_RETRY`] up to this).
 const RETURN_RETRY_INTERVAL: Duration = Duration::from_millis(300);
 /// Maximum number of retransmissions per hand-off episode. A peer that is
-/// alive but never confirms (legacy build) must not be spammed forever.
-const RETURN_MAX_ATTEMPTS: u32 = 8;
+/// alive but never confirms (legacy build) must not be spammed forever; with
+/// the backoff this still waits about 2 s before giving up, as before.
+const RETURN_MAX_ATTEMPTS: u32 = 10;
+
+/// Delay before the next retry after `attempts` sends of a request.
+fn return_retry_delay(attempts: u32) -> Duration {
+    let doublings = attempts.saturating_sub(1).min(8);
+    RETURN_FIRST_RETRY
+        .saturating_mul(1 << doublings)
+        .min(RETURN_RETRY_INTERVAL)
+}
 
 /// How much of the connection log goes into a diagnostic report (and so into
 /// the logs sent to a peer).
@@ -4726,7 +4745,7 @@ impl ReturnHandoff {
                 exhausted.push(*addr);
                 return false;
             }
-            if now.duration_since(request.last_sent) >= RETURN_RETRY_INTERVAL {
+            if now.duration_since(request.last_sent) >= return_retry_delay(request.attempts) {
                 request.attempts = request.attempts.saturating_add(1);
                 request.last_sent = now;
                 due.push((*addr, request.serial, request.along));
@@ -4734,6 +4753,18 @@ impl ReturnHandoff {
             true
         });
         due
+    }
+
+    /// When the next request is due for a retry (or for its exhaustion to be
+    /// reported); `None` when nothing waits for a confirmation.
+    fn next_due(&self) -> Option<Instant> {
+        if !self.exhausted.is_empty() {
+            return Some(Instant::now());
+        }
+        self.pending
+            .values()
+            .map(|request| request.last_sent + return_retry_delay(request.attempts))
+            .min()
     }
 
     /// Sessions that exhausted their retry budget since the last call.
@@ -4849,9 +4880,10 @@ fn discovered_hostname(
 #[cfg(test)]
 mod tests {
     use super::{
-        IncomingTeardownPlan, RETURN_MAX_ATTEMPTS, RETURN_RETRY_INTERVAL, ReturnHandoff,
-        ShutdownPlan, discovered_hostname, incoming_teardown_plan, merge_clipboard_status,
-        reverse_client_compatible, should_release_after_last_client, shutdown_plan,
+        IncomingTeardownPlan, RETURN_FIRST_RETRY, RETURN_MAX_ATTEMPTS, RETURN_RETRY_INTERVAL,
+        ReturnHandoff, ShutdownPlan, discovered_hostname, incoming_teardown_plan,
+        merge_clipboard_status, return_retry_delay, reverse_client_compatible,
+        should_release_after_last_client, shutdown_plan,
     };
     use lan_mouse_ipc::{DiscoveredDevice, LinkKind};
     use std::collections::HashMap;
@@ -5067,14 +5099,31 @@ mod tests {
             "the request was just sent directly; no immediate retry"
         );
         assert!(
-            handoff.due(now + RETURN_RETRY_INTERVAL / 2).is_empty(),
+            handoff.due(now + RETURN_FIRST_RETRY / 2).is_empty(),
             "not due yet"
         );
+        assert_eq!(handoff.next_due(), Some(now + RETURN_FIRST_RETRY));
         assert_eq!(
-            handoff.due(now + RETURN_RETRY_INTERVAL),
+            handoff.due(now + RETURN_FIRST_RETRY),
             vec![(addr(1), 7, None)],
             "the same serial is retried (the peer re-confirms on a retried request)"
         );
+    }
+
+    /// A lost request is repaired fast, then the retries back off to the old
+    /// interval; the whole budget still spans about two seconds.
+    #[test]
+    fn handoff_retries_back_off_from_a_fast_first_retry() {
+        assert_eq!(return_retry_delay(1), RETURN_FIRST_RETRY);
+        assert_eq!(return_retry_delay(2), RETURN_FIRST_RETRY * 2);
+        assert_eq!(return_retry_delay(30), RETURN_RETRY_INTERVAL);
+        let total: std::time::Duration = (1..RETURN_MAX_ATTEMPTS).map(return_retry_delay).sum();
+        assert!(
+            (std::time::Duration::from_millis(1500)..=std::time::Duration::from_millis(3000))
+                .contains(&total),
+            "the retry budget must stay about two seconds: {total:?}"
+        );
+        assert_eq!(ReturnHandoff::default().next_due(), None);
     }
 
     #[test]
