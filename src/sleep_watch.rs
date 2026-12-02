@@ -52,8 +52,9 @@ pub(crate) enum SleepNotice {
     /// the OS announced a shutdown, reboot or logoff
     ShuttingDown(GoingToSleep),
     /// the PC slept without an announcement. In production the service's own
-    /// [`WakeDetector`] notices it; the desk simulator sends this instead.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// [`WakeDetector`] notices it; the desk simulator (unix tests only) sends
+    /// this instead.
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     WokeUnannounced,
 }
 

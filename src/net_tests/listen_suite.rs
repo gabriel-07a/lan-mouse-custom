@@ -136,9 +136,12 @@ fn an_unknown_device_that_nobody_asked_for_raises_no_request() {
 }
 
 /// The first datagram of a real DTLS client (its ClientHello), captured on a
-/// socket that never answers.
+/// socket that never answers. Only the Linux-only replay test uses it.
+#[cfg(target_os = "linux")]
 async fn a_client_hello() -> Vec<u8> {
-    let sink = UdpSocket::bind("127.0.0.1:0").await.expect("bind sink");
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind sink");
     let port = sink.local_addr().expect("addr").port();
     let client =
         tokio::task::spawn_local(dial(port, cert("hello-capture"), Duration::from_secs(2)));
@@ -173,7 +176,9 @@ fn abandoned_handshakes_do_not_lock_the_listener_out() {
         let mut silent = Vec::new();
         for i in 0..40u8 {
             let source = Ipv4Addr::new(127, 0, 1, 2 + i / 15);
-            let socket = UdpSocket::bind((source, 0)).await.expect("bind source");
+            let socket = tokio::net::UdpSocket::bind((source, 0))
+                .await
+                .expect("bind source");
             socket
                 .send_to(&hello, loopback(l.port))
                 .await

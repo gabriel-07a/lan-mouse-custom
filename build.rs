@@ -31,6 +31,8 @@ fn main() {
     let wlroots_emulation = unix && !macos && wlroots_emulation;
     let x11_emulation = unix && !macos && x11_emulation;
 
+    // set by cargo-llvm-cov for instrumented (coverage) builds
+    println!("cargo::rustc-check-cfg=cfg(coverage)");
     println!("cargo::rustc-check-cfg=cfg(layer_shell_capture)");
     println!("cargo::rustc-check-cfg=cfg(libei_capture)");
     println!("cargo::rustc-check-cfg=cfg(x11_capture)");
