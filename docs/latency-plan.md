@@ -237,3 +237,27 @@ Sintoma: atravessar e voltar logo em seguida segurava o cursor na borda.
   do `Enter` ao sair do Ubuntu (normalmente ~1 ms, teto de 50 ms). Tirá-la
   exige a extensão emitir um sinal de botões, que precisa ser testado num
   GNOME real.
+
+**Suíte de handoff (`src/desk_sim/handoff_suite.rs`).** Cada cenário roda
+nos 12 pares de SO do desk-sim (GNOME, Windows, sway como origem; os mesmos
+mais X11 como destino). O GNOME simulado agora decide a volta como o
+rastreador do libei (2 px com origem nova, 16 px sem `ENTRY_GUARDED`).
+
+| Teste | Garante |
+|---|---|
+| `a_quick_return_is_not_held_by_a_timer` | atravessar e voltar: cursor livre em casa em ≤ 50 ms |
+| `a_tiny_overshoot_comes_straight_back` | passar ~4 px e corrigir: volta em ≤ 50 ms |
+| `ten_quick_round_trips_in_a_row_all_land` | 10 idas e voltas sem pausa; receptor termina solto |
+| `a_re_entry_right_after_a_return_is_not_undone` | voltar e sair de novo num só movimento |
+| `crossing_again_right_after_the_hotkey_is_not_undone` | atalho e saída imediata: o `Leave` antigo não desfaz a entrada nova |
+| `both_sides_negotiate_the_guarded_entry` | dois builds novos já usam `ENTRY_GUARDED` na 1ª travessia |
+| `the_activation_residual_never_bounces_back` | resíduo do GNOME a 1000 Hz e a 125 Hz não faz vai-e-volta |
+
+Conferido por mutação: cada regressão abaixo faz a suíte falhar.
+- Tirar `ENTRY_GUARDED`: falham a negociação e a volta de poucos px.
+- Voltar a janela de 80 ms na origem: falha a volta de poucos px.
+- Desligar a guarda de resíduo: falham os 7 testes.
+- Desarmar pelo serviço, depois do `PeerLeft`: falha o teste do atalho.
+
+A ordem "solta o cursor antes de enviar" não aparece no simulador (a rede
+local é rápida demais para medir a diferença).

@@ -77,6 +77,10 @@ pub(crate) struct Personality {
     pub(crate) emulation_edge_return: bool,
     /// The capture backend can tell which mouse buttons are held.
     pub(crate) reports_buttons: bool,
+    /// Receiver side: the emulation's edge return needs the pointer to have
+    /// been moved into the screen first, like the libei tracker (2 px with a
+    /// source that advertises `ENTRY_GUARDED`, 16 px without). No clock.
+    pub(crate) return_deadband: bool,
     /// The capture backend notices this PC's own mouse while a peer drives it
     /// (Windows hooks flag injected input; Wayland and X11 share one cursor
     /// between the physical mouse and the virtual pointer).
@@ -96,6 +100,7 @@ impl Personality {
             begin_on_edge_touch: false,
             emulation_edge_return: true,
             reports_buttons: true,
+            return_deadband: false,
             detects_local_input: false,
         }
     }
@@ -114,6 +119,7 @@ impl Personality {
             emulation_edge_return: true,
             // through the cursor extension
             reports_buttons: true,
+            return_deadband: true,
             detects_local_input: false,
         }
     }
@@ -130,6 +136,7 @@ impl Personality {
             begin_on_edge_touch: false,
             emulation_edge_return: true,
             reports_buttons: true,
+            return_deadband: false,
             detects_local_input: true,
         }
     }
@@ -149,6 +156,7 @@ impl Personality {
             begin_on_edge_touch: true,
             emulation_edge_return: false,
             reports_buttons: false,
+            return_deadband: false,
             detects_local_input: false,
         }
     }
@@ -165,6 +173,7 @@ impl Personality {
             begin_on_edge_touch: false,
             emulation_edge_return: true,
             reports_buttons: false,
+            return_deadband: false,
             detects_local_input: false,
         }
     }
@@ -265,6 +274,14 @@ pub(crate) struct ScreenState {
     edge_contact: Option<EdgeContact>,
     /// a peer drives this screen and has not moved the pointer yet
     awaiting_first_motion: bool,
+    /// inward travel the edge return needs this session (see
+    /// [`Personality::return_deadband`])
+    return_deadband_px: f64,
+    /// deepest inward distance from the entry edge reached this session
+    inward_travel_px: f64,
+    /// whether the peer driving this screen was recognised as guarding its
+    /// own activation residual (`ENTRY_GUARDED`), per remote begin
+    pub(crate) source_guarded: Vec<bool>,
     /// the OS input sessions of this PC (shared with the backends, which
     /// check it without taking the screen lock)
     sessions: Arc<Sessions>,
@@ -309,6 +326,9 @@ impl ScreenState {
             edge_return: None,
             edge_contact: None,
             awaiting_first_motion: false,
+            return_deadband_px: 0.0,
+            inward_travel_px: 0.0,
+            source_guarded: Vec::new(),
             sessions: Arc::default(),
             capture_sessions: 0,
             emulation_sessions: 0,
@@ -548,9 +568,16 @@ impl ScreenState {
         self.record(ScreenEvent::CaptureReleased { at });
     }
 
-    fn begin_remote(&mut self, edge: PointerEdge, along: Option<f32>) {
+    fn begin_remote(&mut self, edge: PointerEdge, along: Option<f32>, source_guarded: bool) {
         self.remote_edge = Some(edge);
         self.edge_contact = None;
+        self.source_guarded.push(source_guarded);
+        self.inward_travel_px = 0.0;
+        self.return_deadband_px = match (self.personality.return_deadband, source_guarded) {
+            (false, _) => 0.0,
+            (true, true) => 2.0,
+            (true, false) => 16.0,
+        };
         // like the libei/Windows absolute trackers: warp to the crossing point
         // (edge centre when the peer sent no coordinate)
         self.place_on_edge(to_position(edge), along.unwrap_or(0.5));
@@ -584,6 +611,13 @@ impl ScreenState {
         let Some(edge) = self.remote_edge else {
             return;
         };
+        let inward = match edge {
+            PointerEdge::Left => self.cursor.0,
+            PointerEdge::Right => self.max_x() - self.cursor.0,
+            PointerEdge::Top => self.cursor.1,
+            PointerEdge::Bottom => self.max_y() - self.cursor.1,
+        };
+        self.inward_travel_px = self.inward_travel_px.max(inward);
         self.jittery_begin();
         let touch = if self.personality.begin_on_edge_touch {
             1.0
@@ -607,6 +641,10 @@ impl ScreenState {
         }
         if !past || !self.personality.emulation_edge_return {
             self.edge_contact = None;
+            return;
+        }
+        if self.inward_travel_px < self.return_deadband_px {
+            // pushed out before the pointer was used inside: entry residual
             return;
         }
         let now = Instant::now();
@@ -896,9 +934,9 @@ impl input_emulation::Emulation for SimEmulation {
         &mut self,
         edge: PointerEdge,
         along: Option<f32>,
-        _source_guarded: bool,
+        source_guarded: bool,
     ) {
-        lock(&self.screen).begin_remote(edge, along);
+        lock(&self.screen).begin_remote(edge, along, source_guarded);
     }
 
     async fn end_remote_control(&mut self) {

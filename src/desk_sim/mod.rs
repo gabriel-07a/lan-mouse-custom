@@ -39,6 +39,8 @@ mod fluidity_matrix;
 #[cfg(test)]
 mod frontend_scenarios;
 #[cfg(test)]
+mod handoff_suite;
+#[cfg(test)]
 mod lock_scenarios;
 #[cfg(test)]
 mod network_scenarios;
