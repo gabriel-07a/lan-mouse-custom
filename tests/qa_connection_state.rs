@@ -29,6 +29,7 @@ fn state() -> ClientState {
         last_error: None,
         pairing_code: None,
         last_pong_at: Some(1_760_000_000_123),
+        unreachable_since: Some(1_760_000_000_000),
         dns_ips: vec![
             "192.0.2.10".parse::<IpAddr>().expect("v4"),
             "2001:db8::10".parse::<IpAddr>().expect("v6"),
@@ -72,6 +73,7 @@ fn client_state_round_trips_through_json() {
     assert_eq!(decoded.alive, original.alive);
     assert_eq!(decoded.rtt_ms, original.rtt_ms);
     assert_eq!(decoded.last_pong_at, original.last_pong_at);
+    assert_eq!(decoded.unreachable_since, original.unreachable_since);
     assert_eq!(
         decoded.ips, original.ips,
         "ips is a set: serialization must not change its contents"

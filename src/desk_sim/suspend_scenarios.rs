@@ -352,3 +352,63 @@ fn an_unannounced_windows_sleep_does_not_reconnect_by_itself() {
     // Windows holds the mouse and sleeps; the GNOME PC keeps redialing.
     sleep_stays_disconnected("windows", "gnome", HAND, false);
 }
+
+/// The user shuts a PC down: the other one must show it disconnected right
+/// away instead of "connecting" to a PC that is off, and must not redial it.
+fn shutdown_disconnects_the_peer(hand_os: &str, other_os: &str, off: &'static str) {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .parse_env(env_logger::Env::new().filter("LAN_MOUSE_LOG_LEVEL"))
+        .try_init();
+    let _slot = Slot::take();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(LocalSet::new().run_until(async {
+        let desk = Desk::builder()
+            .pc(HAND, 1536, 960)
+            .pc(OTHER, 2560, 1440)
+            .place(OTHER, Position::Right, HAND)
+            .place(HAND, Position::Left, OTHER)
+            .personality(HAND, os(hand_os))
+            .personality(OTHER, os(other_os))
+            .impaired(Impairment {
+                loss: 0.0,
+                jitter: Duration::ZERO,
+                duplicate: 0.0,
+            })
+            .start()
+            .await;
+        input_reaches(&desk, HAND, OTHER, Position::Right).await;
+
+        desk.pc(off).shutting_down().await;
+        desk.wait_until(
+            "both PCs disconnected before the shutdown",
+            Duration::from_secs(5),
+            all_disconnected,
+        )
+        .await;
+        // Longer than every reconnect back-off: nobody redials.
+        let quiet_until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < quiet_until {
+            assert!(
+                all_disconnected(&desk),
+                "desk-sim: a link came back after {off} announced its shutdown\n{}",
+                desk.report()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }));
+}
+
+#[test]
+fn a_gnome_shutdown_shows_the_windows_pc_disconnected() {
+    // The reported case: Ubuntu is turned off while Windows drives it.
+    shutdown_disconnects_the_peer("windows", "gnome", OTHER);
+}
+
+#[test]
+fn a_windows_shutdown_shows_the_gnome_pc_disconnected() {
+    shutdown_disconnects_the_peer("windows", "gnome", HAND);
+}

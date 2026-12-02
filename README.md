@@ -197,6 +197,21 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
 - Clicar em **Conectar** também religa a captura ou a emulação que tiver
   parado, então reconectar sempre resolve.
 
+### Quando o outro PC desliga ou some
+
+- Desligar, reiniciar ou sair da sessão funciona como a suspensão: pouco
+  antes, o Lan Mouse desconecta todos os PCs (aviso `PrepareForShutdown` do
+  logind no Linux, `WM_ENDSESSION` no Windows) e o outro PC mostra
+  **Desconectado** na hora, sem ficar tentando. Clique em **Conectar** quando
+  ele voltar. Reiniciar só o serviço (atualização, `systemctl restart`) não
+  conta como desligar e reconecta sozinho.
+- Se o PC some sem avisar (queda de energia, cabo puxado, travou), o outro
+  mostra **Conectando…** e, depois de 20 s sem nenhuma resposta, passa a
+  mostrar **Desconectado** ("o outro PC não responde há …"). O serviço
+  continua tentando por trás e reconecta sozinho quando ele voltar; **Conectar**
+  tenta de novo na hora. No `cli list` aparece
+  `disconnected (peer offline, retrying)`.
+
 ### Atualizações pelo próprio app
 
 - Em **Configurações → Atualizações**, o app procura versão nova no GitHub ao

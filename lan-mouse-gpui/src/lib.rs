@@ -320,6 +320,29 @@ fn spaced_code(code: &str) -> String {
     }
 }
 
+/// When every active member reports its peer offline, the most recent time
+/// one of them lost it; `None` while any active member may still reach it.
+fn offline_since(
+    members: &[(ClientHandle, ClientConfig, ClientState)],
+    now_ms: u64,
+) -> Option<u64> {
+    let mut active = members
+        .iter()
+        .filter(|(_, _, state)| state.active)
+        .peekable();
+    active.peek()?;
+    active
+        .map(|(_, _, state)| {
+            state
+                .peer_offline(now_ms)
+                .then_some(state.unreachable_since)
+                .flatten()
+        })
+        .collect::<Option<Vec<u64>>>()?
+        .into_iter()
+        .max()
+}
+
 /// One logical peer rendered as a single card: every configured client whose
 /// certificate fingerprint is the same device.
 #[derive(Clone, Debug, PartialEq)]
@@ -345,6 +368,10 @@ struct PeerAggregate {
     /// six-digit code while the other PC has not approved this one yet
     pairing_code: Option<String>,
     last_pong_at: Option<u64>,
+    /// No active member has heard from the peer for
+    /// [`lan_mouse_ipc::PEER_OFFLINE_AFTER_MS`]; the latest
+    /// `unreachable_since` among them otherwise `None`.
+    offline_since: Option<u64>,
     rtt_ms: Option<u32>,
     /// the link runs over a direct cable (IPv6 link-local, see the service's
     /// `src/wired.rs`)
@@ -482,6 +509,7 @@ fn aggregate_peer(members: &[(ClientHandle, ClientConfig, ClientState)]) -> Opti
             .iter()
             .filter_map(|(_, _, state)| state.last_pong_at)
             .max(),
+        offline_since: offline_since(members, unix_ms_now()),
         rtt_ms: link_state
             .rtt_ms
             .or_else(|| members.iter().find_map(|(_, _, state)| state.rtt_ms)),
@@ -1633,6 +1661,7 @@ impl Dashboard {
             aggregate.has_incoming,
             aggregate.last_pong_at,
             unix_ms_now(),
+            aggregate.offline_since.is_some() && aggregate.pairing_code.is_none(),
         );
         Some((aggregate, state))
     }
@@ -2187,6 +2216,10 @@ impl Dashboard {
             .last_pong_at
             .map(|seen| now.saturating_sub(seen) / 1000)
             .unwrap_or_default();
+        let offline_secs = peer
+            .offline_since
+            .map(|since| now.saturating_sub(since) / 1000)
+            .unwrap_or_default();
         // Debounce the displayed endpoint: the service can rewrite `active_addr`
         // on every Pong, which would make a dual-stack card flap between IPv4 and
         // IPv6. A new endpoint only replaces the shown one after it persisted for
@@ -2223,6 +2256,9 @@ impl Dashboard {
         let detail = match self.language {
             Language::English => match state {
                 LinkState::Disabled => "offline".to_string(),
+                LinkState::Offline => format!(
+                    "the other PC has not answered for {offline_secs}s (off or unreachable) — it reconnects by itself when it is back"
+                ),
                 LinkState::Connecting if peer.has_outgoing => {
                     format!("link to {display_endpoint} up — waiting for a reply")
                 }
@@ -2250,6 +2286,9 @@ impl Dashboard {
             },
             Language::PortugueseBrazil => match state {
                 LinkState::Disabled => "offline".to_string(),
+                LinkState::Offline => format!(
+                    "o outro PC não responde há {offline_secs}s (desligado ou fora da rede) — reconecta sozinho quando voltar"
+                ),
                 LinkState::Connecting if peer.has_outgoing => {
                     format!("link para {display_endpoint} ativo — aguardando resposta")
                 }
@@ -2282,7 +2321,7 @@ impl Dashboard {
         };
         let (state_color, state_bg) = if state.is_degraded() {
             (AMBER, 0x342b12)
-        } else if state == LinkState::Disabled {
+        } else if matches!(state, LinkState::Disabled | LinkState::Offline) {
             (MUTED, 0x1d222a)
         } else if state == LinkState::Receiving {
             (ACCENT, 0x1b2a3a)
@@ -2575,7 +2614,12 @@ impl Dashboard {
                                 ),
                         )
                     })
-                    .when(peer.last_error.is_some() && peer.pairing_code.is_none(), |this| {
+                    // Offline already explains the timeouts in plain words.
+                    .when(
+                        peer.last_error.is_some()
+                            && peer.pairing_code.is_none()
+                            && state != LinkState::Offline,
+                        |this| {
                         // The other PC no longer accepts this one and nobody
                         // asked: a hint with the way out, not a raw error.
                         let not_accepted = peer.last_error.as_deref()
@@ -5335,7 +5379,7 @@ mod tests {
 
     #[test]
     fn disabled_peer_is_offline_and_offers_connect() {
-        let derived = link_state(false, false, false, false, None, NOW);
+        let derived = link_state(false, false, false, false, None, NOW, false);
         assert_eq!(derived, LinkState::Disabled);
         assert_eq!(derived.badge(), "Disconnected");
         let action = row_action(derived, false);
@@ -5349,7 +5393,7 @@ mod tests {
     #[test]
     fn enabled_client_without_link_is_connecting_and_offers_cancel() {
         for alive in [false, true] {
-            let derived = link_state(true, alive, false, false, None, NOW);
+            let derived = link_state(true, alive, false, false, None, NOW, false);
             assert_eq!(derived, LinkState::Connecting);
             assert_eq!(derived.badge(), "Connecting…");
             let action = row_action(derived, true);
@@ -5367,7 +5411,7 @@ mod tests {
     fn handshake_without_round_trip_is_not_connected() {
         for alive in [false, true] {
             for incoming in [false, true] {
-                let derived = link_state(true, alive, true, incoming, None, NOW);
+                let derived = link_state(true, alive, true, incoming, None, NOW, false);
                 assert_eq!(derived, LinkState::Connecting);
                 assert_ne!(derived.badge(), "Connected");
             }
@@ -5378,24 +5422,24 @@ mod tests {
     fn fresh_round_trip_is_the_only_way_to_claim_connected() {
         let fresh = Some(NOW - 1_000);
         assert_eq!(
-            link_state(true, true, true, false, fresh, NOW),
+            link_state(true, true, true, false, fresh, NOW, false),
             LinkState::Connected
         );
         assert_eq!(
-            link_state(true, true, true, true, fresh, NOW),
+            link_state(true, true, true, true, fresh, NOW, false),
             LinkState::ConnectedBidirectional
         );
         assert_eq!(LinkState::Connected.badge(), "Connected");
         // Boundary: exactly the freshness window still counts as fresh.
         let boundary = Some(NOW - LINK_FRESH_WINDOW_MS);
         assert_eq!(
-            link_state(true, true, true, false, boundary, NOW),
+            link_state(true, true, true, false, boundary, NOW, false),
             LinkState::Connected
         );
         // A single millisecond past it is a dead link, not a healthy one.
         let stale = Some(NOW - LINK_FRESH_WINDOW_MS - 1);
         assert_eq!(
-            link_state(true, true, true, false, stale, NOW),
+            link_state(true, true, true, false, stale, NOW, false),
             LinkState::Reconnecting
         );
     }
@@ -5403,7 +5447,7 @@ mod tests {
     #[test]
     fn stale_link_is_reconnecting_not_connected() {
         let stale = Some(NOW - 30_000);
-        let derived = link_state(true, true, true, false, stale, NOW);
+        let derived = link_state(true, true, true, false, stale, NOW, false);
         assert_eq!(derived, LinkState::Reconnecting);
         assert_ne!(derived.badge(), "Connected");
         assert!(derived.is_degraded());
@@ -5412,7 +5456,7 @@ mod tests {
 
     #[test]
     fn peer_emulation_disabled_is_degraded_not_green() {
-        let derived = link_state(true, false, true, false, Some(NOW), NOW);
+        let derived = link_state(true, false, true, false, Some(NOW), NOW, false);
         assert_eq!(derived, LinkState::ConnectedDegraded);
         assert!(derived.is_degraded());
         // The link is real, so the badge still says Connected — the note explains
@@ -5425,7 +5469,7 @@ mod tests {
     fn incoming_session_never_claims_connected() {
         for outgoing in [false, true] {
             for pong in [None, Some(NOW), Some(NOW - 60_000)] {
-                let derived = link_state(false, true, outgoing, true, pong, NOW);
+                let derived = link_state(false, true, outgoing, true, pong, NOW, false);
                 assert_eq!(derived, LinkState::Receiving);
                 assert_eq!(derived.badge(), "Peer connected");
                 assert_ne!(derived.badge(), "Connected");
@@ -5444,9 +5488,70 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_silent_past_the_offline_window_is_shown_disconnected() {
+        let shown = link_state(true, false, false, false, None, NOW, true);
+        assert_eq!(shown, LinkState::Offline);
+        assert_eq!(shown.badge(), "Disconnected");
+        assert!(!shown.is_degraded());
+        // Any live direction wins over the offline report.
+        assert_eq!(
+            link_state(true, false, false, true, None, NOW, true),
+            LinkState::Receiving
+        );
+        assert_eq!(
+            link_state(true, true, true, false, Some(NOW), NOW, true),
+            LinkState::Connected
+        );
+        // A client turned off is simply disabled.
+        assert_eq!(
+            link_state(false, false, false, false, None, NOW, true),
+            LinkState::Disabled
+        );
+    }
+
+    #[test]
+    fn a_peer_is_offline_only_when_every_active_member_lost_it() {
+        let lost = |since: u64| ClientState {
+            active: true,
+            unreachable_since: Some(since),
+            ..Default::default()
+        };
+        let window = lan_mouse_ipc::PEER_OFFLINE_AFTER_MS;
+        let now = NOW;
+        let fresh_loss = vec![member(0, config(Some("pc"), Some("aa")), lost(now - 1_000))];
+        assert_eq!(offline_since(&fresh_loss, now), None, "still connecting");
+
+        let gone = now - window - 1_000;
+        let old_loss = vec![member(0, config(Some("pc"), Some("aa")), lost(gone))];
+        assert_eq!(offline_since(&old_loss, now), Some(gone));
+
+        // A second address of the same PC that may still answer keeps it
+        // "connecting".
+        let mixed = vec![
+            member(0, config(Some("pc"), Some("aa")), lost(gone)),
+            member(
+                1,
+                config(Some("pc"), Some("aa")),
+                ClientState {
+                    active: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        assert_eq!(offline_since(&mixed, now), None);
+
+        // A refusal with a pairing code means the PC is up.
+        let mut pairing = lost(gone);
+        pairing.pairing_code = Some("123456".into());
+        let pairing = vec![member(0, config(Some("pc"), Some("aa")), pairing)];
+        assert_eq!(offline_since(&pairing, now), None);
+    }
+
+    #[test]
     fn action_table_matches_each_state() {
         let expectation = [
             (LinkState::Disabled, RowAction::Connect, true),
+            (LinkState::Offline, RowAction::Connect, true),
             (LinkState::Connecting, RowAction::Cancel, false),
             (LinkState::Reconnecting, RowAction::Disconnect, false),
             (LinkState::ConnectedDegraded, RowAction::Disconnect, false),
@@ -5513,6 +5618,7 @@ mod tests {
             peer.has_incoming,
             peer.last_pong_at,
             NOW,
+            false,
         );
         assert_eq!(derived, LinkState::ConnectedBidirectional);
     }
@@ -5828,6 +5934,7 @@ mod tests {
             peer.has_incoming,
             peer.last_pong_at,
             now,
+            false,
         );
         assert!(
             !matches!(

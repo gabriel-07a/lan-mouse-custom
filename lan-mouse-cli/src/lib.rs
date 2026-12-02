@@ -609,6 +609,11 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                     let port = config.port;
                     let pos = config.pos;
                     let active = state.active;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_millis() as u64)
+                        .unwrap_or_default();
+                    let offline = state.peer_offline(now_ms);
                     let ips = state.ips;
                     let status = match (
                         state.active,
@@ -625,6 +630,11 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                         // other PC; otherwise the link is simply being set up.
                         (true, None, _, None) if state.pairing_code.is_some() => {
                             "waiting-approval".to_string()
+                        }
+                        // Silent for a while: the other PC is off or gone.
+                        // The service keeps redialing it in the background.
+                        (true, None, _, None) if offline => {
+                            "disconnected (peer offline, retrying)".to_string()
                         }
                         (true, None, _, None) => "connecting".to_string(),
                         (true, Some(out), false, None) => format!("reconnecting ({out})"),

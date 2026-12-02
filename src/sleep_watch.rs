@@ -1,5 +1,12 @@
 //! Notice that this machine suspends, so no link comes back by itself after
-//! the lid opens.
+//! the lid opens, and that it shuts down, so the peer shows it disconnected
+//! instead of dialing a PC that is off.
+//!
+//! A shutdown, reboot or logoff the OS announces (logind
+//! `PrepareForShutdown` on Linux, `WM_ENDSESSION` on Windows) is handled like
+//! an announced suspend: every peer is disconnected while the network is
+//! still up. A plain service restart (update, `systemctl restart`) is not a
+//! shutdown and still reconnects by itself.
 //!
 //! Two ways, on every OS:
 //!
@@ -22,8 +29,8 @@ use std::{
 
 use tokio::sync::{mpsc, oneshot};
 
-/// The system is about to sleep. The service answers with [`Self::done`]
-/// once its links are closed; the sleep waits for that (bounded).
+/// The system is about to sleep or shut down. The service answers with
+/// [`Self::done`] once its links are closed; the OS waits for that (bounded).
 pub(crate) struct GoingToSleep {
     done: oneshot::Sender<()>,
 }
@@ -42,6 +49,8 @@ impl GoingToSleep {
 pub(crate) enum SleepNotice {
     /// the OS announced the suspend
     GoingToSleep(GoingToSleep),
+    /// the OS announced a shutdown, reboot or logoff
+    ShuttingDown(GoingToSleep),
     /// the PC slept without an announcement. In production the service's own
     /// [`WakeDetector`] notices it; the desk simulator sends this instead.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -62,7 +71,8 @@ pub(crate) async fn next(events: &mut Option<SleepEvents>) -> SleepNotice {
     future::pending().await
 }
 
-/// Start watching the OS for announced suspends, where it can tell.
+/// Start watching the OS for announced suspends and shutdowns, where it can
+/// tell.
 pub(crate) fn watch() -> Option<SleepEvents> {
     #[cfg(target_os = "linux")]
     {
@@ -73,7 +83,8 @@ pub(crate) fn watch() -> Option<SleepEvents> {
     #[cfg(windows)]
     {
         let (tx, rx) = mpsc::channel(1);
-        windows_power::register(tx).then_some(rx)
+        let shutdown = windows_session::watch(tx.clone());
+        (windows_power::register(tx) || shutdown).then_some(rx)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -179,47 +190,76 @@ mod logind {
             "org.freedesktop.login1.Manager",
         )
         .await?;
-        let mut signals = manager.receive_signal("PrepareForSleep").await?;
-        let mut inhibitor = inhibit(&manager).await;
-        log::info!("watching for system sleep: links close before a suspend and stay closed");
-        while let Some(message) = signals.next().await {
+        let mut sleep_signals = manager.receive_signal("PrepareForSleep").await?;
+        let mut shutdown_signals = manager.receive_signal("PrepareForShutdown").await?;
+        let mut sleep_inhibitor = inhibit(&manager, Kind::Sleep).await;
+        let mut shutdown_inhibitor = inhibit(&manager, Kind::Shutdown).await;
+        log::info!(
+            "watching for system sleep and shutdown: links close before either and stay closed"
+        );
+        loop {
+            let (kind, message) = tokio::select! {
+                message = sleep_signals.next() => (Kind::Sleep, message),
+                message = shutdown_signals.next() => (Kind::Shutdown, message),
+            };
+            let Some(message) = message else { break };
             let starting: bool = message.body().deserialize()?;
-            if starting {
-                log::info!("system is going to sleep: disconnecting every peer");
-                let (event, done) = GoingToSleep::new();
-                if tx.send(SleepNotice::GoingToSleep(event)).await.is_err() {
-                    break;
+            let inhibitor = match kind {
+                Kind::Sleep => &mut sleep_inhibitor,
+                Kind::Shutdown => &mut shutdown_inhibitor,
+            };
+            if !starting {
+                match kind {
+                    Kind::Sleep => log::info!(
+                        "system woke up: peers stay disconnected until Connect is clicked"
+                    ),
+                    Kind::Shutdown => log::info!("system shutdown cancelled"),
                 }
-                let _ = tokio::time::timeout(SERVICE_DEADLINE, done).await;
-                tokio::time::sleep(FLUSH).await;
-                // let the sleep proceed
-                drop(inhibitor.take());
-            } else {
-                log::info!("system woke up: peers stay disconnected until Connect is clicked");
-                inhibitor = inhibit(&manager).await;
+                *inhibitor = inhibit(&manager, kind).await;
+                continue;
             }
+            let (event, done) = GoingToSleep::new();
+            let notice = match kind {
+                Kind::Sleep => {
+                    log::info!("system is going to sleep: disconnecting every peer");
+                    SleepNotice::GoingToSleep(event)
+                }
+                Kind::Shutdown => {
+                    log::info!("system is shutting down: disconnecting every peer");
+                    SleepNotice::ShuttingDown(event)
+                }
+            };
+            if tx.send(notice).await.is_err() {
+                break;
+            }
+            let _ = tokio::time::timeout(SERVICE_DEADLINE, done).await;
+            tokio::time::sleep(FLUSH).await;
+            // let the sleep or shutdown proceed
+            drop(inhibitor.take());
         }
         Ok(())
     }
 
-    /// A delay inhibitor: logind holds the sleep (at most its
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Sleep,
+        Shutdown,
+    }
+
+    /// A delay inhibitor: logind holds the sleep or shutdown (at most its
     /// `InhibitDelayMaxSec`) until the descriptor is closed.
-    async fn inhibit(manager: &zbus::Proxy<'_>) -> Option<OwnedFd> {
+    async fn inhibit(manager: &zbus::Proxy<'_>, kind: Kind) -> Option<OwnedFd> {
+        let (what, why) = match kind {
+            Kind::Sleep => ("sleep", "Disconnect peers before sleeping"),
+            Kind::Shutdown => ("shutdown", "Disconnect peers before shutting down"),
+        };
         match manager
-            .call::<_, _, OwnedFd>(
-                "Inhibit",
-                &(
-                    "sleep",
-                    "Lan Mouse",
-                    "Disconnect peers before sleeping",
-                    "delay",
-                ),
-            )
+            .call::<_, _, OwnedFd>("Inhibit", &(what, "Lan Mouse", why, "delay"))
             .await
         {
             Ok(fd) => Some(fd),
             Err(e) => {
-                log::warn!("could not delay system sleep ({e}); a peer may miss the disconnect");
+                log::warn!("could not delay system {what} ({e}); a peer may miss the disconnect");
                 None
             }
         }
@@ -311,6 +351,143 @@ mod windows_power {
             _ => {}
         }
         ERROR_SUCCESS.0
+    }
+}
+
+/// Shutdown, reboot and logoff on Windows. The daemon has no window and no
+/// console, so it would only learn about them when it is killed: a hidden
+/// top-level window receives `WM_QUERYENDSESSION` / `WM_ENDSESSION` (a
+/// message-only window does not).
+#[cfg(windows)]
+mod windows_session {
+    use std::{
+        sync::OnceLock,
+        time::{Duration, Instant},
+    };
+
+    use tokio::sync::{mpsc, oneshot::error::TryRecvError};
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG,
+                RegisterClassW, TranslateMessage, WINDOW_STYLE, WM_ENDSESSION, WM_QUERYENDSESSION,
+                WNDCLASSW,
+            },
+        },
+        core::w,
+    };
+
+    use super::{GoingToSleep, SleepNotice};
+
+    /// Windows kills an application about 5 s after `WM_ENDSESSION`; the
+    /// service and the revoke flush must fit well inside it.
+    const SERVICE_DEADLINE: Duration = Duration::from_millis(2000);
+    const FLUSH: Duration = Duration::from_millis(400);
+
+    static TX: OnceLock<mpsc::Sender<SleepNotice>> = OnceLock::new();
+
+    /// Start the window thread. Returns whether it could start.
+    pub(super) fn watch(tx: mpsc::Sender<SleepNotice>) -> bool {
+        if TX.set(tx).is_err() {
+            return true;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("lan-mouse-session-watch".into())
+            .spawn(run);
+        if let Err(e) = spawned {
+            log::warn!("could not watch for system shutdown ({e}); a peer keeps dialing this PC");
+            return false;
+        }
+        true
+    }
+
+    fn run() {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: w!("lan-mouse-session-window-class"),
+            ..Default::default()
+        };
+        // SAFETY: `class` is a valid window class with a static name.
+        if unsafe { RegisterClassW(&class) } == 0 {
+            log::warn!(
+                "could not watch for system shutdown (RegisterClassW: {}); a peer keeps dialing this PC",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        // Top-level and never shown: only such a window receives the end of
+        // session messages.
+        // SAFETY: the class was registered above; no parent, menu or param.
+        let created = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("lan-mouse-session-window-class"),
+                w!("lan-mouse-session-window"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if let Err(e) = created {
+            log::warn!("could not watch for system shutdown ({e}); a peer keeps dialing this PC");
+            return;
+        }
+        log::info!("watching for system shutdown: links close before it");
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is a valid out pointer; the loop serves this thread's
+        // window until the process exits.
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            // Never block a shutdown.
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                // wParam is FALSE when the shutdown was cancelled.
+                if wparam.0 != 0 {
+                    disconnect_peers();
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// Blocks (bounded) until the service closed its links: the process may
+    /// be terminated as soon as `WM_ENDSESSION` returns.
+    fn disconnect_peers() {
+        let Some(tx) = TX.get() else { return };
+        log::info!("system is shutting down: disconnecting every peer");
+        let (event, mut done) = GoingToSleep::new();
+        if tx.try_send(SleepNotice::ShuttingDown(event)).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + SERVICE_DEADLINE;
+        while Instant::now() < deadline {
+            match done.try_recv() {
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        std::thread::sleep(FLUSH);
     }
 }
 

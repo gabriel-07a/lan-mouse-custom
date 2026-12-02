@@ -734,7 +734,7 @@ pub(crate) fn configure_low_latency_udp(socket: &UdpSocket) {
 /// `last_pong_at` is a frontend-facing timestamp (not a monotonic `Instant`):
 /// the GUI compares it with the system clock, and it must survive being read
 /// out of the IPC state snapshot.
-fn unix_ms_now() -> u64 {
+pub(crate) fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
@@ -1427,6 +1427,14 @@ async fn connect_to_handle(
             ctx.client_manager
                 .set_last_error(handle, Some(error.to_string()));
             let presented = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            // A peer that presented its certificate is up, even if it refused
+            // this PC; one that never answered may be off (see
+            // `ClientState::unreachable_since`).
+            if presented.is_some() {
+                ctx.client_manager.clear_unreachable(handle);
+            } else {
+                ctx.client_manager.note_peer_unanswered(handle);
+            }
             pairing_code_after_refusal(
                 &crypto::certificate_fingerprint(&ctx.cert),
                 presented.as_deref(),

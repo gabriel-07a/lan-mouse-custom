@@ -303,6 +303,15 @@ pub struct ClientState {
     /// link goes down (disconnect/deactivate).
     #[serde(default)]
     pub last_pong_at: Option<u64>,
+    /// Unix timestamp in milliseconds since which the peer has not answered
+    /// at all: the link to it dropped, or every dial since then went
+    /// unanswered (the PC is off or gone from the network). The service keeps
+    /// redialing so the link comes back by itself; frontends show the client
+    /// as disconnected once [`ClientState::peer_offline`] says so. `None`
+    /// while linked, while the peer answers (even if it refuses this PC) and
+    /// while the client is off.
+    #[serde(default)]
+    pub unreachable_since: Option<u64>,
     /// ips from dns
     pub dns_ips: Vec<IpAddr>,
     /// all ip addresses associated with a particular client
@@ -355,6 +364,25 @@ pub struct ClientState {
     /// ([`lan_mouse_proto`] `DISPLAY_LAYOUT`); empty otherwise.
     #[serde(default)]
     pub peer_displays: Vec<DisplayRect>,
+}
+
+/// How long an enabled client may go without any answer from its peer before
+/// frontends show it as disconnected instead of "connecting".
+pub const PEER_OFFLINE_AFTER_MS: u64 = 20_000;
+
+impl ClientState {
+    /// The client is on, but its peer has not answered for
+    /// [`PEER_OFFLINE_AFTER_MS`] and no link exists in either direction: the
+    /// other PC is off or unreachable. The service still redials it.
+    pub fn peer_offline(&self, now_ms: u64) -> bool {
+        self.active
+            && self.active_addr.is_none()
+            && self.incoming_addr.is_none()
+            && self.pairing_code.is_none()
+            && self
+                .unreachable_since
+                .is_some_and(|since| now_ms.saturating_sub(since) >= PEER_OFFLINE_AFTER_MS)
+    }
 }
 
 /// Latency percentiles of a peer link, in microseconds over a recent window.
@@ -1311,6 +1339,7 @@ mod tests {
             last_error: Some("timeout".to_string()),
             pairing_code: Some("482913".to_string()),
             last_pong_at: Some(1_700_000_000_123),
+            unreachable_since: None,
             dns_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))],
             ips: HashSet::from([IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]),
             has_pressed_keys: true,

@@ -10,7 +10,7 @@ use slab::Slab;
 
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
 
-use crate::config::ConfigClient;
+use crate::{config::ConfigClient, connect::unix_ms_now};
 
 /// A cable address and when it was last announced.
 type WiredAddr = (SocketAddr, Instant);
@@ -110,6 +110,8 @@ impl ClientManager {
         match clients.get_mut(handle as usize) {
             Some((_, s)) if !s.active => {
                 s.active = true;
+                // A fresh Connect gives the peer a new chance to answer.
+                s.unreachable_since = None;
                 true
             }
             _ => false,
@@ -132,6 +134,7 @@ impl ClientManager {
                 s.last_error = None;
                 // No live link, therefore no round-trip proof either.
                 s.last_pong_at = None;
+                s.unreachable_since = None;
                 true
             }
             _ => false,
@@ -544,7 +547,30 @@ impl ClientManager {
 
     pub(crate) fn set_active_addr(&self, handle: ClientHandle, addr: Option<SocketAddr>) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            if addr.is_some() {
+                s.unreachable_since = None;
+            } else if s.active_addr.is_some() && s.active && s.unreachable_since.is_none() {
+                // The link dropped: the peer has been silent since now.
+                s.unreachable_since = Some(unix_ms_now());
+            }
             s.active_addr = addr;
+        }
+    }
+
+    /// A dial to `handle` got no answer at all (no certificate seen).
+    pub(crate) fn note_peer_unanswered(&self, handle: ClientHandle) {
+        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            if s.active && s.active_addr.is_none() && s.unreachable_since.is_none() {
+                s.unreachable_since = Some(unix_ms_now());
+            }
+        }
+    }
+
+    /// The peer of `handle` answered a dial (even if it refused this PC), or
+    /// the user pressed Connect and it gets a new chance to answer.
+    pub(crate) fn clear_unreachable(&self, handle: ClientHandle) {
+        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            s.unreachable_since = None;
         }
     }
 
@@ -1413,5 +1439,39 @@ mod tests {
         // an unknown handle is ignored
         manager.note_user_connect(99);
         assert!(!manager.user_connect_recent(99));
+    }
+
+    #[test]
+    fn the_offline_clock_runs_only_while_the_peer_never_answers() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        let since = |m: &ClientManager| m.get_state(handle).expect("client").1.unreachable_since;
+        // Off: nothing to report.
+        manager.note_peer_unanswered(handle);
+        assert_eq!(since(&manager), None);
+
+        manager.activate_client(handle);
+        manager.note_peer_unanswered(handle);
+        let first = since(&manager).expect("an unanswered dial starts the clock");
+        manager.note_peer_unanswered(handle);
+        assert_eq!(since(&manager), Some(first), "later dials keep the start");
+
+        // An answer, even a refusal, means the PC is up.
+        manager.clear_unreachable(handle);
+        assert_eq!(since(&manager), None);
+
+        // A link that drops starts it again; a new link stops it.
+        let addr = SocketAddr::new(ip(10), 4242);
+        manager.set_active_addr(handle, Some(addr));
+        assert_eq!(since(&manager), None);
+        manager.set_active_addr(handle, None);
+        assert!(since(&manager).is_some(), "the link dropped");
+        manager.set_active_addr(handle, Some(addr));
+        assert_eq!(since(&manager), None);
+
+        // Turning the client off forgets it.
+        manager.set_active_addr(handle, None);
+        manager.deactivate_client(handle);
+        assert_eq!(since(&manager), None);
     }
 }

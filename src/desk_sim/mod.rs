@@ -136,6 +136,18 @@ impl Pc {
         done.await.expect("service answered the sleep notice");
     }
 
+    /// The OS announces a shutdown, reboot or logoff (logind
+    /// `PrepareForShutdown`, Windows `WM_ENDSESSION`); returns once the
+    /// service has handled it.
+    pub(crate) async fn shutting_down(&self) {
+        let (event, done) = crate::sleep_watch::GoingToSleep::new();
+        self.sleep_tx
+            .send(crate::sleep_watch::SleepNotice::ShuttingDown(event))
+            .await
+            .expect("service running");
+        done.await.expect("service answered the shutdown notice");
+    }
+
     /// The service notices on waking that the PC slept without an
     /// announcement (what its clock check does on a real machine).
     pub(crate) async fn woke_unannounced(&self) {

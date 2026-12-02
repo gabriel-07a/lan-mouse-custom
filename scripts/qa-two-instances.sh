@@ -581,6 +581,43 @@ activate_on_startup = true"
     check_contains "B bidirecional antes do teste" "bidirectional" "$(first_status b)"
     vanish_case b a
     vanish_case a b
+    poweroff_case b a
+}
+
+# A PC turned off without any notice (power cut): after 20 s without an
+# answer the observer shows it disconnected but keeps redialing, and the link
+# comes back by itself when the PC boots again. SIGKILL + restart is the
+# reboot; a SIGSTOP this long would look like a suspend to the stopped
+# service's wake detector, which then rightly stays disconnected.
+poweroff_case() {
+    local gone="$1" observer="$2" pid
+    pid="${DAEMON_PID[$gone]}"
+    kill -STOP "$pid"
+    local waited=0
+    while [ "$waited" -lt 150 ]; do
+        case "$(first_status "$observer")" in
+            *"peer offline"*) break ;;
+        esac
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    note "$observer depois de ${waited}x200ms sem $gone: $(first_status "$observer")"
+    check_contains "$observer mostra $gone desconectado depois de 20 s sem resposta" \
+        "disconnected (peer offline, retrying)" "$(first_status "$observer")"
+    kill -KILL "$pid"
+    wait "$pid" 2>/dev/null || true
+    unset "DAEMON_PID[$gone]"
+    start_daemon "$gone" || return 0
+    enable_emulation "$gone"
+    waited=0
+    while [ "$waited" -lt 100 ]; do
+        case "$(first_status "$observer")" in
+            *bidirectional*) break ;;
+        esac
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    check_contains "$observer reconecta sozinho quando $gone liga de novo" "bidirectional" "$(first_status "$observer")"
 }
 
 # Bug 4 precondition: the app loads whatever config exists. The installer is

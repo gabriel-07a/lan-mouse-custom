@@ -26,6 +26,10 @@ pub(crate) enum LinkState {
     Disabled,
     /// Enabled, an outgoing link may exist, but no round-trip was observed yet.
     Connecting,
+    /// Enabled, but the peer has not answered for
+    /// [`lan_mouse_ipc::PEER_OFFLINE_AFTER_MS`] (the other PC is off or gone).
+    /// Shown as disconnected; the service still redials in the background.
+    Offline,
     /// The link answered before but the peer went silent: never claim Connected.
     Reconnecting,
     /// Link up and answering, but the peer reports its emulation as disabled.
@@ -43,7 +47,7 @@ impl LinkState {
     /// Badge text. Only states backed by a recent round-trip claim "Connected".
     pub(crate) fn badge(self) -> &'static str {
         match self {
-            Self::Disabled => "Disconnected",
+            Self::Disabled | Self::Offline => "Disconnected",
             Self::Connecting => "Connecting…",
             Self::Reconnecting => "Reconnecting…",
             Self::Connected | Self::ConnectedBidirectional | Self::ConnectedDegraded => "Connected",
@@ -90,7 +94,9 @@ impl RowAction {
 }
 
 /// Derive the card state from the service-published properties and the last
-/// observed `Pong` timestamp.
+/// observed `Pong` timestamp. `peer_offline`: the service reports that the
+/// peer has not answered for a while (see
+/// [`lan_mouse_ipc::ClientState::peer_offline`]).
 pub(crate) fn link_state(
     active: bool,
     alive: bool,
@@ -98,6 +104,7 @@ pub(crate) fn link_state(
     has_incoming: bool,
     last_pong_at: Option<u64>,
     now_ms: u64,
+    peer_offline: bool,
 ) -> LinkState {
     if !active {
         return if has_incoming {
@@ -109,6 +116,8 @@ pub(crate) fn link_state(
     if !has_outgoing {
         return if has_incoming {
             LinkState::Receiving
+        } else if peer_offline {
+            LinkState::Offline
         } else {
             LinkState::Connecting
         };
@@ -132,7 +141,8 @@ pub(crate) fn link_state(
 /// Pick the single action for a state (same table as the GTK frontend).
 pub(crate) fn row_action(state: LinkState, active: bool) -> RowAction {
     match state {
-        LinkState::Disabled => RowAction::Connect,
+        // Offline: the client is still on, so Connect only dials right away.
+        LinkState::Disabled | LinkState::Offline => RowAction::Connect,
         LinkState::Connecting => RowAction::Cancel,
         LinkState::Reconnecting => RowAction::Disconnect,
         LinkState::Connected | LinkState::ConnectedBidirectional | LinkState::ConnectedDegraded => {

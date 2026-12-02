@@ -614,6 +614,12 @@ impl Service {
                         self.disconnect_for_sleep();
                         event.done();
                     }
+                    // Like a suspend: the peer shows this PC disconnected
+                    // instead of dialing it while it is off.
+                    crate::sleep_watch::SleepNotice::ShuttingDown(event) => {
+                        self.disconnect_for_sleep();
+                        event.done();
+                    }
                     crate::sleep_watch::SleepNotice::WokeUnannounced => {
                         self.disconnect_after_wake(None);
                     }
@@ -4008,8 +4014,9 @@ impl Service {
         }
     }
 
-    /// The system is about to suspend: disconnect every peer exactly like the
-    /// user clicking Disconnect, while the network is still up. The peer gets
+    /// The system is about to suspend or shut down: disconnect every peer
+    /// exactly like the user clicking Disconnect, while the network is still
+    /// up. The peer gets
     /// the revoke and deactivates its own entry, so neither side redials
     /// after the lid opens; Connect on either PC brings the link back.
     fn disconnect_for_sleep(&mut self) {
@@ -4021,7 +4028,7 @@ impl Service {
             .map(|(handle, _, _)| handle)
             .collect();
         for &handle in &linked {
-            log::info!("going to sleep: disconnecting client {handle}");
+            log::info!("suspend or shutdown: disconnecting client {handle}");
             self.deactivate_client_and_peer(handle, true);
         }
         // Peers driving this machine without a client entry here.
@@ -4032,7 +4039,7 @@ impl Service {
             .filter(|fingerprint| !fingerprint.is_empty())
             .collect();
         for fingerprint in fingerprints {
-            log::info!("going to sleep: closing the session of {fingerprint}");
+            log::info!("suspend or shutdown: closing the session of {fingerprint}");
             self.disconnect_fingerprint(&fingerprint);
         }
         // Nothing is left to refuse on waking: the peers got the revoke.
@@ -4332,6 +4339,14 @@ impl Service {
             self.capture.connect(handle);
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
+        } else if self.client_manager.active_addr(handle).is_none() {
+            // Already on, but its peer has not answered (the card may show it
+            // disconnected): Connect dials now instead of waiting for the
+            // next background retry, and restarts the offline clock.
+            self.client_manager.clear_unreachable(handle);
+            self.capture.connect(handle);
+            self.broadcast_client(handle);
+            log::info!("client {handle} already active: dialing it again now");
         }
     }
 
