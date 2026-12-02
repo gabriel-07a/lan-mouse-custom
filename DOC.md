@@ -271,10 +271,19 @@ visible wherever the peer left it (usually at the shared edge). It is *parked*:
   peer was driving), the same overlay is shown under the current cursor
   position. The first physical mouse event (the low level hook sees no
   `LLMHF_INJECTED` flag) hides it again, before the event is passed on so a
-  click without motion still reaches the window underneath. A peer entering
-  again or a local capture starting also restores it.
+  click without motion still reaches the window underneath. Injected motion
+  that still lands after the park (the peer's last packets) moves the overlay
+  with the pointer, since the overlay only hides a cursor that is under it. A
+  peer entering again or a local capture starting also restores it.
 - **GNOME**: the service writes the `cursor-park` marker for the bundled
-  extension (see the README).
+  extension (see the README). It writes it at the return (`EdgeReturn`) and
+  again when the peer confirms (`PeerLeft`); the extension takes the park
+  origin anew on every rewrite and lets it follow the pointer for the 250 ms
+  settle, so the peer's motion of the round trip (a diagonal return slides
+  the cursor along the edge) is not mistaken for the local mouse. The
+  heartbeat age is compared in microseconds (whole seconds aged it by up to
+  a second), and if Mutter draws the pointer again while it should be hidden
+  (`visibility-changed`), the extension re-applies its inhibitor.
 
 On GNOME the sending side uses the same marker when control comes back to it:
 the capture's heartbeat (`cursor-hide`) is replaced by `cursor-park`, written

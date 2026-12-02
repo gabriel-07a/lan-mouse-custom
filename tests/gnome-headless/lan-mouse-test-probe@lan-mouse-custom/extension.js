@@ -87,6 +87,18 @@ export default class TestProbe extends Extension {
         });
     }
 
+    // What the user sees: 1 when Mutter draws the pointer, 0 when it is
+    // hidden, -1 when the tracker cannot tell.
+    _cursorVisible() {
+        try {
+            const tracker = global.backend?.get_cursor_tracker?.() ??
+                global.display?.get_cursor_tracker?.();
+            return tracker ? (tracker.get_pointer_visible() ? 1 : 0) : -1;
+        } catch {
+            return -1;
+        }
+    }
+
     _write() {
         this._maybeScreenshot();
         const [x, y] = global.get_pointer();
@@ -105,6 +117,7 @@ export default class TestProbe extends Extension {
             ...this._dockSettings(),
             overview: Main.overview.visible,
             startupComplete: !Main.layoutManager._startingUp && !Main.overview.visible,
+            cursorVisible: this._cursorVisible(),
         };
         try {
             const tmp = `${this._path}.tmp`;

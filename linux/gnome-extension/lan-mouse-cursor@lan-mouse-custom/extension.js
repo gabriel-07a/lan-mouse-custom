@@ -14,11 +14,14 @@ import Gio from 'gi://Gio';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const HEARTBEAT_MS = 3_000;
-const EXTENSION_VERSION = '10';
+const EXTENSION_VERSION = '11';
 const POLL_MS = 50;
 // Ignore pointer movement right after a hand-off: the peer may still deliver
-// a few injected motion events while it releases its capture. Requiring two
-// consecutive polls beyond this distance also filters remote jitter.
+// injected motion for a round trip while it releases its capture. The park
+// origin follows the pointer during this window and the window restarts
+// whenever the service rewrites the marker (it does when the peer confirms
+// the return), so only movement after the peer's last motion counts. Requiring
+// two consecutive polls beyond this distance also filters remote jitter.
 const PARK_SETTLE_MS = 250;
 const PARK_MOVE_PX = 12;
 const PARK_CONFIRM_POLLS = 2;
@@ -72,12 +75,16 @@ export default class LanMouseCursorExtension extends Extension {
         // but restore it as soon as the local pointer moves.
         this._parkFile = Gio.File.new_for_path(`${runtime}/cursor-park`);
         this._parkOrigin = null;
+        // mtime and content of the marker the origin belongs to: a rewrite
+        // (a new park, or the peer confirming the return) starts over.
+        this._parkStamp = '';
         this._parkSeenAt = 0;
         this._parkAwayPolls = 0;
         this._parkSettleMs = PARK_SETTLE_MS;
         this._parkConfirmPolls = PARK_CONFIRM_POLLS;
         this._parkMovePx = PARK_MOVE_PX;
         this._positionId = 0;
+        this._visibilityId = 0;
         this._loadedFile = Gio.File.new_for_path(
             `${runtime}/cursor-extension-loaded`
         );
@@ -142,6 +149,10 @@ export default class LanMouseCursorExtension extends Extension {
             this._cursorTracker.disconnect(this._positionId);
         }
         this._positionId = 0;
+        if (this._visibilityId && this._cursorTracker) {
+            this._cursorTracker.disconnect(this._visibilityId);
+        }
+        this._visibilityId = 0;
         this._stateFile = null;
         this._setInhibited(false);
         this._uninhibitSeat();
@@ -184,6 +195,21 @@ export default class LanMouseCursorExtension extends Extension {
                 );
             } catch (_error) {
                 this._positionId = 0;
+            }
+        }
+        if (this._cursorTracker && !this._visibilityId) {
+            // Mutter showing the pointer while it should be hidden is
+            // corrected at once instead of on the next poll.
+            try {
+                this._visibilityId = this._cursorTracker.connect(
+                    'visibility-changed',
+                    () => {
+                        if (this._inhibited)
+                            this._sync();
+                    }
+                );
+            } catch (_error) {
+                this._visibilityId = 0;
             }
         }
         return this._cursorTracker !== null;
@@ -261,6 +287,13 @@ export default class LanMouseCursorExtension extends Extension {
                 this._cursorTracker.inhibit_cursor_visibility();
                 this._inhibited = true;
                 this._writeStatus('inhibited');
+            } else if (inhibit && this._cursorTracker.get_pointer_visible?.()) {
+                // Hidden as far as we know, yet Mutter draws the pointer
+                // again (a cursor renderer re-attached by a focus or sprite
+                // change). Take the inhibitor back so it is applied anew.
+                this._cursorTracker.uninhibit_cursor_visibility();
+                this._cursorTracker.inhibit_cursor_visibility();
+                this._writeStatus('reinhibited');
             } else if (!inhibit && this._inhibited) {
                 this._cursorTracker.uninhibit_cursor_visibility();
                 this._inhibited = false;
@@ -286,17 +319,23 @@ export default class LanMouseCursorExtension extends Extension {
         return '';
     }
 
+    // Modification time in microseconds. Whole seconds aged a fresh heartbeat
+    // by up to a second, enough to show the cursor mid-capture.
+    _modifiedUs(file) {
+        const info = file.query_info(
+            'time::modified,time::modified-usec',
+            Gio.FileQueryInfoFlags.NONE,
+            null
+        );
+        return info.get_attribute_uint64('time::modified') * 1_000_000 +
+            info.get_attribute_uint32('time::modified-usec');
+    }
+
     _sync() {
         let hide = false;
         try {
-            const info = this._stateFile.query_info(
-                'time::modified',
-                Gio.FileQueryInfoFlags.NONE,
-                null
-            );
-            const modified = info.get_attribute_uint64('time::modified');
-            const now = GLib.get_real_time() / 1_000_000;
-            hide = now - modified < HEARTBEAT_MS / 1000;
+            const age = GLib.get_real_time() - this._modifiedUs(this._stateFile);
+            hide = age < HEARTBEAT_MS * 1000;
         } catch (_error) {
             hide = false;
         }
@@ -307,11 +346,18 @@ export default class LanMouseCursorExtension extends Extension {
         try {
             if (this._parkFile.query_exists(null)) {
                 const [x, y] = global.get_pointer();
-                if (!this._parkOrigin) {
+                const kind = this._readParkKind();
+                const stamp = `${this._modifiedUs(this._parkFile)}:${kind}`;
+                if (!this._parkOrigin || stamp !== this._parkStamp) {
+                    // A new marker, or one rewritten since the origin was
+                    // taken (possibly removed and recreated between two
+                    // syncs): the cursor moved since, so the old origin would
+                    // read as local movement and show it.
+                    this._parkStamp = stamp;
                     this._parkOrigin = [x, y];
                     this._parkSeenAt = Date.now();
                     this._parkAwayPolls = 0;
-                    const ownReturn = this._readParkKind() === PARK_KIND_RETURN;
+                    const ownReturn = kind === PARK_KIND_RETURN;
                     this._parkSettleMs = ownReturn ? 0 : PARK_SETTLE_MS;
                     this._parkConfirmPolls = ownReturn ? 1 : PARK_CONFIRM_POLLS;
                     this._parkMovePx = ownReturn ? PARK_MOVE_PX_RETURN : PARK_MOVE_PX;
@@ -319,6 +365,8 @@ export default class LanMouseCursorExtension extends Extension {
                     // poll adds a visible delay to the return hand-off.
                     hide = true;
                 } else if (Date.now() - this._parkSeenAt < this._parkSettleMs) {
+                    // The peer's last motion still lands: follow it.
+                    this._parkOrigin = [x, y];
                     hide = true;
                 } else {
                     const dx = x - this._parkOrigin[0];
@@ -341,6 +389,7 @@ export default class LanMouseCursorExtension extends Extension {
                 }
             } else {
                 this._parkOrigin = null;
+                this._parkStamp = '';
                 this._parkAwayPolls = 0;
             }
         } catch (_error) {

@@ -206,11 +206,15 @@ impl CursorHide {
 
     /// Refresh the heartbeat if a capture is active. Called from the service
     /// loop on the same cadence as `HEARTBEAT_INTERVAL`.
+    ///
+    /// A touch half an interval old is refreshed too: requiring a full
+    /// interval skipped the tick that came a hair early, leaving nearly two
+    /// intervals between writes, close to the extension's 3 s expiry.
     pub(crate) fn tick(&mut self) {
         if self.active
             && self
                 .last_touch
-                .is_none_or(|last| last.elapsed() >= HEARTBEAT_INTERVAL)
+                .is_none_or(|last| last.elapsed() >= HEARTBEAT_INTERVAL / 2)
         {
             self.touch();
         }
@@ -395,6 +399,29 @@ mod tests {
             "an own return must skip the settle delay"
         );
         assert_ne!(PARK_RETURN, PARK_REMOTE);
+    }
+
+    /// The service tick fires about once per `HEARTBEAT_INTERVAL`; one that
+    /// comes a hair early must still refresh, or two intervals pass between
+    /// writes and the extension's 3 s expiry gets close.
+    #[test]
+    fn an_early_tick_still_refreshes_the_heartbeat() {
+        let (dir, path) = temp_path("early-tick");
+        {
+            let mut hide = CursorHide::with_path(Some(path.clone()));
+            hide.enter(7);
+            let written = Instant::now() - (HEARTBEAT_INTERVAL - Duration::from_millis(5));
+            hide.last_touch = Some(written);
+            hide.tick();
+            assert!(
+                hide.last_touch.is_some_and(|touched| touched > written),
+                "a tick just under one interval after the last write refreshes it"
+            );
+            let refreshed = hide.last_touch;
+            hide.tick();
+            assert_eq!(hide.last_touch, refreshed, "no rewrite on every call");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

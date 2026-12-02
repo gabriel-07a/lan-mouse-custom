@@ -523,3 +523,191 @@ async fn a_dropped_eis_connection_keeps_failing_until_emulation_restarts() {
         })
         .await;
 }
+
+/// Whether Mutter really draws the pointer, as the probe sees it (`None`:
+/// the probe cannot tell).
+fn cursor_drawn() -> Option<bool> {
+    let text = std::fs::read_to_string(probe_path()?).ok()?;
+    let start = text.find("\"cursorVisible\":")? + "\"cursorVisible\":".len();
+    let rest = &text[start..];
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    match rest[..end].trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+async fn wait_drawn(drawn: bool, what: &str, within: Duration) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < within {
+        if cursor_drawn() == Some(drawn) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!(
+        "{what}: the cursor was not {} within {within:?} (probe {:?}, extension {:?})",
+        if drawn { "drawn" } else { "hidden" },
+        cursor_drawn(),
+        std::fs::read_to_string(cursor_dir().join("cursor-extension-status"))
+    );
+}
+
+/// The cursor stays hidden on screen for all of `period`.
+async fn stays_hidden(what: &str, period: Duration) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < period {
+        assert_ne!(
+            cursor_drawn(),
+            Some(true),
+            "{what}: the cursor showed after {:?} (extension {:?})",
+            started.elapsed(),
+            std::fs::read_to_string(cursor_dir().join("cursor-extension-status"))
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn remove_markers() {
+    let dir = cursor_dir();
+    let _ = std::fs::remove_file(dir.join("cursor-hide"));
+    let _ = std::fs::remove_file(dir.join("cursor-park"));
+}
+
+/// "Handing off from Ubuntu to Windows, the Ubuntu cursor sometimes stays
+/// visible": a peer drives this screen and the user moves back to the peer
+/// diagonally. The peer keeps sending motion for a round trip after the
+/// return, which slides the cursor along the edge it left through; the
+/// service rewrites the park marker when the peer confirms (PeerLeft). None
+/// of that is the local user, so the cursor must stay hidden; the local
+/// mouse moving afterwards shows it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_parked_cursor_stays_hidden_through_the_peers_last_motion() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, session, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+            remove_markers();
+            let screen = read_probe().expect("probe");
+            let park = cursor_dir().join("cursor-park");
+            std::fs::create_dir_all(cursor_dir()).unwrap();
+            for round in 0..5 {
+                walk_to(
+                    &mut emulation,
+                    screen.mx + screen.width - 1,
+                    screen.my + screen.height / 3,
+                )
+                .await;
+                wait_drawn(true, "before the return", Duration::from_secs(2)).await;
+
+                // the return: the service parks at once (EdgeReturn) ...
+                std::fs::write(&park, b"1").unwrap();
+                // ... the peer's motion of the round trip slides the cursor
+                // down the edge (a 1000 Hz mouse, 40 ms of Wi-Fi round trip)
+                for _ in 0..20 {
+                    motion(&mut emulation, 4.0, 3.0).await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                // ... and the peer confirms: the service parks again
+                std::fs::write(&park, b"1").unwrap();
+                stays_hidden(
+                    &format!("round {round}: parked after the peer's last motion"),
+                    Duration::from_millis(800),
+                )
+                .await;
+                assert!(park.exists(), "round {round}: the park marker was dropped");
+
+                // the local user takes this mouse: the cursor comes back
+                for _ in 0..10 {
+                    motion(&mut emulation, -3.0, 0.0).await;
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                }
+                wait_drawn(
+                    true,
+                    &format!("round {round}: the local mouse moved"),
+                    Duration::from_millis(500),
+                )
+                .await;
+            }
+            remove_markers();
+            stop(&bus, &session).await;
+        })
+        .await;
+}
+
+/// The service refreshes the heartbeat about once a second; a heartbeat a
+/// little over two seconds old is still a live capture and must keep the
+/// cursor hidden. The extension used to compare whole-second mtimes, which
+/// aged such a heartbeat by up to a second more and showed the cursor in the
+/// middle of controlling the other PC.
+#[tokio::test(flavor = "current_thread")]
+async fn a_heartbeat_two_seconds_old_still_hides_the_cursor() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, session, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+            remove_markers();
+            std::fs::create_dir_all(cursor_dir()).unwrap();
+            let heartbeat = cursor_dir().join("cursor-hide");
+            for round in 0..3 {
+                std::fs::write(&heartbeat, b"1").unwrap();
+                wait_drawn(false, "heartbeat written", Duration::from_secs(2)).await;
+                // A clock early in its second, a heartbeat written late in
+                // the second three seconds back: about 2.1 s old.
+                let now = loop {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap();
+                    if (50..200).contains(&now.subsec_millis()) {
+                        break now;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                let written = std::time::UNIX_EPOCH + Duration::new(now.as_secs() - 3, 990_000_000);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&heartbeat)
+                    .unwrap()
+                    .set_modified(written)
+                    .unwrap();
+                stays_hidden(
+                    &format!("round {round}: a 2.1 s old heartbeat"),
+                    Duration::from_millis(300),
+                )
+                .await;
+                // and the injected pointer events of a session never show it
+                for _ in 0..20 {
+                    motion(&mut emulation, 2.0, 1.0).await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                std::fs::write(&heartbeat, b"1").unwrap();
+                stays_hidden(
+                    &format!("round {round}: motion while hidden"),
+                    Duration::from_millis(200),
+                )
+                .await;
+                std::fs::remove_file(&heartbeat).unwrap();
+                wait_drawn(true, "heartbeat removed", Duration::from_secs(2)).await;
+            }
+            remove_markers();
+            stop(&bus, &session).await;
+        })
+        .await;
+}

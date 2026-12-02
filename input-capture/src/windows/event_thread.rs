@@ -297,6 +297,13 @@ fn restores_parked_cursor(parked: bool, injected: bool) -> bool {
     parked && !injected
 }
 
+/// Whether an event should move the parked overlay along with the pointer:
+/// injected motion (the peer's last packets, or another injector) moves the
+/// cursor but does not mean the local user is back.
+fn keeps_parked_overlay_on_cursor(parked: bool, injected: bool, message: u32) -> bool {
+    parked && injected && message == WM_MOUSEMOVE
+}
+
 /// Hide the cursor where the remote peer left it, until the local user moves
 /// the mouse or a peer/capture takes over again.
 fn park_cursor() {
@@ -1091,11 +1098,14 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         // the overlay before passing the event on lets a click that did not
         // move the pointer reach the window under it instead of the overlay.
         let mouse_low_level: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if restores_parked_cursor(
-            CURSOR_PARKED.get(),
-            mouse_low_level.flags & LLMHF_INJECTED != 0,
-        ) {
+        let injected = mouse_low_level.flags & LLMHF_INJECTED != 0;
+        if restores_parked_cursor(CURSOR_PARKED.get(), injected) {
             unpark_cursor();
+        } else if keeps_parked_overlay_on_cursor(CURSOR_PARKED.get(), injected, wparam.0 as u32) {
+            // The peer's last injected motion still lands after the park:
+            // the overlay only hides the cursor while it is under it, so it
+            // follows the pointer instead of leaving it visible beside it.
+            show_hidden_pointer((mouse_low_level.pt.x, mouse_low_level.pt.y));
         }
         // A peer drives this machine and somebody moved this machine's own
         // mouse: the last hand that moved wins.
@@ -1679,6 +1689,10 @@ mod tests {
             "residual injected motion from the peer must keep it hidden"
         );
         assert!(!restores_parked_cursor(false, false));
+        assert!(keeps_parked_overlay_on_cursor(true, true, WM_MOUSEMOVE));
+        assert!(!keeps_parked_overlay_on_cursor(true, false, WM_MOUSEMOVE));
+        assert!(!keeps_parked_overlay_on_cursor(false, true, WM_MOUSEMOVE));
+        assert!(!keeps_parked_overlay_on_cursor(true, true, WM_LBUTTONDOWN));
     }
 }
 
