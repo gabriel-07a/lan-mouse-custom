@@ -145,6 +145,9 @@ pub struct Service {
     /// devices authorized with [`FrontendRequest::AuthorizeDevice`] whose
     /// reverse client entry must be created once their address is known
     pending_reverse: HashMap<String, (String, Position)>,
+    /// the peer this PC's keyboard and mouse are driving right now
+    /// (between `ClientEntered` and `ClientLeft`)
+    driving: Option<ClientHandle>,
     /// prompt cooldown per fingerprint (see [`ConnectionAttemptNotifier`])
     connection_attempt_notifier: ConnectionAttemptNotifier,
     /// results of network scans / probes, produced by background tasks
@@ -432,6 +435,7 @@ impl Service {
             auto_reverse_clients: Default::default(),
             auto_activated_clients: Default::default(),
             pending_reverse: Default::default(),
+            driving: None,
             connection_attempt_notifier: Default::default(),
             discovery_rx,
             discovery_tx,
@@ -682,6 +686,7 @@ impl Service {
                             self.capture.destroy(handle);
                             self.cursor_hide.leave(handle);
                         }
+                        self.release_if_driving_a_lost_link(handle);
                         // A successful outgoing connection with an unpinned
                         // client learns the peer certificate (TOFU) and pins
                         // it, so later connections cannot be impersonated.
@@ -1745,6 +1750,7 @@ impl Service {
                 self.emulation.push_pointer(pos);
             }
             ICaptureEvent::ClientEntered(handle) => {
+                self.driving = Some(handle);
                 // A pointer push that started this entry is done.
                 self.emulation.stop_pointer_push();
                 log::info!("entering client {handle} ...");
@@ -1768,10 +1774,34 @@ impl Service {
                 self.apply_peer_placement(handle, placement)
             }
             ICaptureEvent::ClientLeft(handle) => {
+                if self.driving == Some(handle) {
+                    self.driving = None;
+                }
                 log::info!("leaving client {handle} ...");
                 self.cursor_hide.leave(handle);
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
+        }
+    }
+
+    /// The link to the PC being driven is gone (network drop, the other PC
+    /// quit, crashed or rebooted): give the keyboard and mouse back to this
+    /// PC. Sending over a dead link raises no error (UDP), so without this
+    /// the pointer stayed captured and hidden, with no cursor on either
+    /// screen, until the release chord.
+    fn release_if_driving_a_lost_link(&mut self, handle: ClientHandle) {
+        if self.driving != Some(handle) {
+            return;
+        }
+        let linked = self
+            .client_manager
+            .get_state(handle)
+            .is_some_and(|(_, state)| state.active_addr.is_some());
+        if !linked {
+            log::warn!("link to client {handle} lost while driving it: the mouse comes back here");
+            self.driving = None;
+            self.emulation.stop_pointer_push();
+            self.capture.release();
         }
     }
 

@@ -171,6 +171,9 @@ async fn meu_cenario() {
 | `pc(nome).clipboard.applied()` | cópias vindas de peers que o PC gravou no clipboard |
 | `pc(nome).state()` | `ScreenState` completo, incluindo `log` com todos os `ScreenEvent` |
 | `report()` | estado de todos os PCs, clipboard, últimos eventos com tempo, links e pasta de arquivos |
+| `.impaired(Impairment)` + `network_down(bool)` | põe um relé entre os PCs (perda, jitter, duplicação) e derruba/volta a rede entre eles |
+| `restart(pc)` | fecha o serviço como o Sair da bandeja (`Shutdown` pelo IPC) e sobe de novo com o que ele salvou (atualização, reinício do app ou do PC) |
+| `reinstall(pc)` | apaga config e certificado e sobe como instalação nova, na mesma porta: identidade nova que não conhece ninguém (SO reinstalado, o outro SO de um dual boot) |
 
 Toda espera tem prazo; não há `sleep` para sincronizar. Quando um prazo
 estoura, a mensagem de pânico já traz o `report()`.
@@ -271,6 +274,32 @@ Fala com o serviço pelo IPC, com as mesmas requisições da GUI.
 | `a_device_added_from_the_network_page_without_a_name_connects` | sondar B, `AddClient` com o endereço da varredura e sem nome, aprovar em B (`RespondPending`), conectar e passar o mouse |
 | `a_device_added_from_the_network_page_with_an_unresolvable_name_connects` | o mesmo com um nome que nunca resolve (RFC 6761), como o nome de um Windows numa rede sem resolução local; o cliente leva esse nome |
 | `the_scan_reports_the_port_and_identity_add_needs` | a sonda devolve porta, impressão digital e nome; uma porta sem beacon não é oferecida |
+
+### Conexões (`connection_scenarios.rs`)
+
+Situações reais de conexão. Cada uma confere o que o usuário vê: se o link
+volta sem clique (ou fica fora quando deve), onde está o cursor, que nada
+ficou pressionado e que o mouse atravessa depois.
+
+| Cenário | O que garante |
+|---|---|
+| `restarting_the_other_pc_reconnects_by_itself` | o app do outro PC reinicia: o link volta sozinho |
+| `restarting_the_pc_with_the_mouse_reconnects_by_itself` | o mesmo com o PC do mouse |
+| `two_restarts_in_a_row_reconnect` | dois reinícios seguidos: sessões meio abertas do primeiro não barram o segundo |
+| `restarting_the_driven_pc_gives_the_cursor_back` | o PC controlado reinicia com o mouse nele: o cursor volta para o PC do mouse, nada preso |
+| `a_short_network_blip_needs_no_click` | meio segundo sem rede (troca de ponto de acesso) |
+| `a_flapping_network_ends_connected` | rede caindo e voltando 6 vezes: termina conectado, uma sessão por sentido |
+| `a_network_drop_while_driving_gives_the_cursor_back` | a rede cai com o mouse no outro PC: o cursor volta para este PC em vez de ficar capturado e escondido |
+| `a_pc_that_stops_answering_right_after_approval_still_connects` | o PC aprovado não responde por 3,2 s logo após a aprovação (o Windows recém-instalado): conecta sem segundo Conectar |
+| `a_reinstalled_pc_gets_no_input_until_paired_again` | o outro PC reinstalado (identidade nova, mesmo endereço) não recebe nada até ser aprovado; ao adicioná-lo de novo, este PC é avisado de que a identidade mudou, aprova, e o link segue |
+| `a_revoked_pc_stays_out_until_allowed_again` | um PC revogado não entra nem com Conectar, e não gera pedido; depois de permitido de novo, conecta |
+| `both_pcs_pressing_connect_at_once_end_with_one_link` | os dois apertam Conectar ao mesmo tempo: um link que fica estável |
+
+**Achado e corrigido:** com a rede caindo (ou o outro PC reiniciando)
+enquanto o mouse estava nele, este PC continuava capturado com o cursor
+escondido, sem cursor em nenhuma tela, até o atalho de liberar. O envio por
+UDP num link morto não dá erro; agora, quando a camada de conexão fecha o
+link do PC controlado, o serviço devolve o mouse (`release_if_driving_a_lost_link`).
 
 ## Ele pega bug? (verificação por mutação)
 

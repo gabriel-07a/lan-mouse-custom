@@ -33,6 +33,8 @@ mod bad_network;
 #[cfg(test)]
 mod clipboard_scenarios;
 #[cfg(test)]
+mod connection_scenarios;
+#[cfg(test)]
 mod fluidity;
 #[cfg(test)]
 mod fluidity_matrix;
@@ -124,6 +126,79 @@ pub(crate) struct Pc {
     task: JoinHandle<()>,
     /// delivers the OS "about to sleep" notice to the service
     sleep_tx: tokio::sync::mpsc::Sender<crate::sleep_watch::SleepNotice>,
+    /// `config.toml` of a fresh install (no clients, no devices): what
+    /// [`Desk::reinstall`] puts back
+    fresh_toml: String,
+    discoverable: bool,
+}
+
+/// A running service of one PC.
+struct Launched {
+    clients: ClientManager,
+    task: JoinHandle<()>,
+    sleep_tx: tokio::sync::mpsc::Sender<crate::sleep_watch::SleepNotice>,
+}
+
+/// Start the real service of PC `name` from the `config.toml` in `env`, on
+/// the simulated screen and clipboard.
+async fn launch(
+    name: &'static str,
+    env: &TestEnv,
+    screen: &SharedScreen,
+    clipboard: &SharedClipboard,
+    discoverable: bool,
+) -> Launched {
+    let config_path = env.root().join("config/lan-mouse/config.toml");
+    let config = Config::load_for_test(&config_path).expect("desk-sim config");
+    let capture_screen = screen.clone();
+    let emulation_screen = screen.clone();
+    let service_clipboard = clipboard.clone();
+    let lock_screen = screen.clone();
+    let (sleep_tx, sleep_rx) = tokio::sync::mpsc::channel(1);
+    let options = ServiceOptions {
+        // the OS telling the service this PC is about to suspend
+        sleep_events: Some(sleep_rx),
+        discovery_beacon: discoverable,
+        // the PC's own lock state, as the OS would report it
+        lock_reader: Some(Rc::new(move || {
+            let mut state = lock(&lock_screen);
+            state.lock_reads += 1;
+            Some(crate::lock_sync::Locks {
+                known: lan_mouse_proto::lock_bits::CAPS | lan_mouse_proto::lock_bits::NUM,
+                on: state.locks,
+            })
+        })),
+        ipc_socket: Some(env.runtime_dir().join("lan-mouse-socket.sock")),
+        audit_path: Some(env.state_dir().join("audit.jsonl")),
+        isolated: true,
+        capture_backend: Some(Rc::new(move || {
+            InputCapture::from_backend(Box::new(SimCapture::new(capture_screen.clone())))
+        })),
+        emulation_backend: Some(Rc::new(move || {
+            InputEmulation::from_backend(Box::new(SimEmulation::new(emulation_screen.clone())))
+        })),
+        // in-memory clipboard: the OS one would open the GNOME
+        // RemoteDesktop portal dialog for every simulated PC
+        clipboard_backend: Some(Rc::new(move || {
+            Box::new(service_clipboard.clone()) as Box<dyn Clipboard>
+        })),
+        // received copied files stay inside this PC's temporary home
+        clipboard_received_dir: Some(env.state_dir().join("received")),
+    };
+    let mut service = Service::with_options(config, options)
+        .await
+        .unwrap_or_else(|e| panic!("desk-sim: service {name} failed to start: {e}"));
+    let clients = service.client_manager();
+    let task = spawn_local(async move {
+        if let Err(e) = service.run().await {
+            log::error!("desk-sim: service {name} stopped: {e}");
+        }
+    });
+    Launched {
+        clients,
+        task,
+        sleep_tx,
+    }
 }
 
 impl Pc {
@@ -386,6 +461,7 @@ impl DeskBuilder {
                 toml.push_str(top);
                 toml.push('\n');
             }
+            let fresh_toml = toml.clone();
             for &(_, side, target) in self.links.iter().filter(|(of, ..)| *of == name) {
                 write!(
                     toml,
@@ -404,8 +480,7 @@ impl DeskBuilder {
                 toml.push_str(extra);
                 toml.push('\n');
             }
-            let config_path = env.write("config/lan-mouse/config.toml", &toml);
-            let config = Config::load_for_test(&config_path).expect("desk-sim config");
+            env.write("config/lan-mouse/config.toml", &toml);
 
             let mut state = ScreenState::new(name, width, height);
             if let Some((_, bits)) = self.initial_locks.iter().find(|(n, _)| *n == name) {
@@ -415,53 +490,12 @@ impl DeskBuilder {
                 state.personality = personality.clone();
             }
             let screen = state.shared();
-            let capture_screen = screen.clone();
-            let emulation_screen = screen.clone();
             let clipboard = SharedClipboard::new();
-            let service_clipboard = clipboard.clone();
-            let lock_screen = screen.clone();
-            let (sleep_tx, sleep_rx) = tokio::sync::mpsc::channel(1);
-            let options = ServiceOptions {
-                // the OS telling the service this PC is about to suspend
-                sleep_events: Some(sleep_rx),
-                discovery_beacon: self.discoverable,
-                // the PC's own lock state, as the OS would report it
-                lock_reader: Some(Rc::new(move || {
-                    let mut state = lock(&lock_screen);
-                    state.lock_reads += 1;
-                    Some(crate::lock_sync::Locks {
-                        known: lan_mouse_proto::lock_bits::CAPS | lan_mouse_proto::lock_bits::NUM,
-                        on: state.locks,
-                    })
-                })),
-                ipc_socket: Some(env.runtime_dir().join("lan-mouse-socket.sock")),
-                audit_path: Some(env.state_dir().join("audit.jsonl")),
-                isolated: true,
-                capture_backend: Some(Rc::new(move || {
-                    InputCapture::from_backend(Box::new(SimCapture::new(capture_screen.clone())))
-                })),
-                emulation_backend: Some(Rc::new(move || {
-                    InputEmulation::from_backend(Box::new(SimEmulation::new(
-                        emulation_screen.clone(),
-                    )))
-                })),
-                // in-memory clipboard: the OS one would open the GNOME
-                // RemoteDesktop portal dialog for every simulated PC
-                clipboard_backend: Some(Rc::new(move || {
-                    Box::new(service_clipboard.clone()) as Box<dyn Clipboard>
-                })),
-                // received copied files stay inside this PC's temporary home
-                clipboard_received_dir: Some(env.state_dir().join("received")),
-            };
-            let mut service = Service::with_options(config, options)
-                .await
-                .unwrap_or_else(|e| panic!("desk-sim: service {name} failed to start: {e}"));
-            let clients = service.client_manager();
-            let task = spawn_local(async move {
-                if let Err(e) = service.run().await {
-                    log::error!("desk-sim: service {name} stopped: {e}");
-                }
-            });
+            let Launched {
+                clients,
+                task,
+                sleep_tx,
+            } = launch(name, &env, &screen, &clipboard, self.discoverable).await;
             pcs.push(Pc {
                 name,
                 screen,
@@ -472,6 +506,8 @@ impl DeskBuilder {
                 env,
                 task,
                 sleep_tx,
+                fresh_toml,
+                discoverable: self.discoverable,
             });
         }
 
@@ -553,6 +589,80 @@ impl Desk {
             "network_down needs an impaired desk"
         );
         self.blackout.set(down);
+    }
+
+    /// Quit `name`'s service the way the tray's Quit or `cli shutdown` does
+    /// and wait until it has stopped.
+    async fn stop_service(&mut self, name: &str) {
+        let index = self.index_of(name);
+        let socket = self.pcs[index].ipc_socket();
+        if let Ok((_, mut requests)) =
+            lan_mouse_ipc::connect_async_at(&socket, Some(Duration::from_secs(5))).await
+        {
+            let _ = requests
+                .request(lan_mouse_ipc::FrontendRequest::Shutdown)
+                .await;
+        }
+        let pc = &mut self.pcs[index];
+        if tokio::time::timeout(Duration::from_secs(10), &mut pc.task)
+            .await
+            .is_err()
+        {
+            panic!("desk-sim: service {name} did not stop within 10 s of Quit");
+        }
+    }
+
+    fn index_of(&self, name: &str) -> usize {
+        self.pcs
+            .iter()
+            .position(|pc| pc.name == name)
+            .unwrap_or_else(|| panic!("unknown PC {name}"))
+    }
+
+    /// Quit `name`'s service and start it again with what it saved (an app
+    /// restart, an update, a reboot).
+    pub(crate) async fn restart(&mut self, name: &str) {
+        self.stop_service(name).await;
+        self.relaunch(name).await;
+    }
+
+    /// Wipe `name`'s Lan Mouse data (configuration and certificate) and start
+    /// it as a fresh install: a new identity that knows nobody, on the same
+    /// port (a reinstalled OS, the other OS of a dual boot).
+    pub(crate) async fn reinstall(&mut self, name: &str) {
+        self.stop_service(name).await;
+        let index = self.index_of(name);
+        let pc = &self.pcs[index];
+        let dir = pc.env.root().join("config/lan-mouse");
+        std::fs::remove_dir_all(&dir).expect("wipe the config directory");
+        pc.env
+            .write("config/lan-mouse/config.toml", &pc.fresh_toml.clone());
+        self.relaunch(name).await;
+    }
+
+    async fn relaunch(&mut self, name: &str) {
+        let index = self.index_of(name);
+        let pc = &self.pcs[index];
+        // The stopped service's sockets close as its last tasks wind down
+        // (a real restart starts a new process after the old one exited).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UdpSocket::bind((Ipv4Addr::UNSPECIFIED, pc.port)).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "desk-sim: port {} of {name} still taken 10 s after Quit",
+                pc.port
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let Launched {
+            clients,
+            task,
+            sleep_tx,
+        } = launch(pc.name, &pc.env, &pc.screen, &pc.clipboard, pc.discoverable).await;
+        let pc = &mut self.pcs[index];
+        pc.clients = clients;
+        pc.task = task;
+        pc.sleep_tx = sleep_tx;
     }
 
     /// Move the physical mouse of the hand PC (the first one added).
