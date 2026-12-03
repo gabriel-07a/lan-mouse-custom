@@ -204,7 +204,7 @@ pub(crate) mod linux_wifi {
 
 /// Ask the OS to prioritise the datagrams of a connected UDP socket.
 #[cfg(not(windows))]
-pub(crate) fn prioritize_socket(_socket: &tokio::net::UdpSocket) {}
+pub(crate) fn prioritize_socket(_socket: std::sync::Arc<tokio::net::UdpSocket>) {}
 
 /// State of the Wi-Fi low-latency mode.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -338,6 +338,48 @@ mod windows_impl {
     /// Raw handle value; `HANDLE` is not `Send`, the value is.
     struct RawHandle(isize);
 
+    /// Work for the tuning thread.
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// Run `job` on the tuning thread, in submission order.
+    ///
+    /// The WLAN and qWAVE calls are synchronous RPCs to Windows services. The
+    /// first one after boot can start the service and hold the caller for
+    /// seconds (seen live: a 3.2 s freeze on a fresh Windows install right
+    /// when the first link came up, and the other PC's handshake timed out
+    /// meanwhile). They never run on the service thread, which also serves
+    /// the listener and the input.
+    fn off_thread(job: impl FnOnce() + Send + 'static) {
+        static WORKER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+        let mut worker = WORKER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let job: Job = Box::new(job);
+        let job = match worker.as_ref() {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return,
+                // the thread is gone (it panicked): start a new one
+                Err(std::sync::mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new()
+            .name("lan-mouse-net-tuning".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                let _ = tx.send(job);
+                *worker = Some(tx);
+            }
+            Err(e) => log::warn!("could not start the network tuning thread: {e}"),
+        }
+    }
+
     /// Process-wide setup, called once when the service starts.
     ///
     /// Windows wakes sleeping threads on a ~15.6 ms tick by default, so the
@@ -350,6 +392,11 @@ mod windows_impl {
         if DONE.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Start the qWAVE service now, not at the first connection.
+        off_thread(|| {
+            let mut qos = QOS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = qos_handle(&mut qos);
+        });
         // TIMERR_NOERROR is 0.
         let result = unsafe { timeBeginPeriod(1) };
         if result != 0 {
@@ -400,6 +447,10 @@ mod windows_impl {
     /// Both settings belong to the WLAN client handle: closing it (or the
     /// process exiting, even by a crash) restores the adapter defaults.
     pub(crate) fn set_link_active(active: bool) {
+        off_thread(move || apply_link_active(active));
+    }
+
+    fn apply_link_active(active: bool) {
         let mut wlan = WLAN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if !active {
             wlan.failed_at = None;
@@ -519,10 +570,29 @@ mod windows_impl {
         Ok((RawHandle(handle.0 as isize), tuned))
     }
 
-    /// The connected Wi-Fi interfaces right now: signal quality (0-100),
-    /// RSSI (dBm), link rates (kbit/s) and PHY type, for the connection log.
-    /// Uses its own WLAN handle, so the low-latency settings are untouched.
+    /// The connected Wi-Fi interfaces: signal quality (0-100), RSSI (dBm),
+    /// link rates (kbit/s) and PHY type, for the connection log.
+    ///
+    /// Returns the last reading and asks the tuning thread for a fresh one,
+    /// so the service thread never waits for the WLAN service. The log line
+    /// is written every few seconds, so the reading is at most one line old.
     pub(crate) fn wifi_snapshot() -> Vec<serde_json::Value> {
+        static LAST: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+        static REFRESHING: AtomicBool = AtomicBool::new(false);
+        if !REFRESHING.swap(true, Ordering::SeqCst) {
+            off_thread(|| {
+                let fresh = read_wifi_snapshot();
+                *LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = fresh;
+                REFRESHING.store(false, Ordering::SeqCst);
+            });
+        }
+        LAST.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Uses its own WLAN handle, so the low-latency settings are untouched.
+    fn read_wifi_snapshot() -> Vec<serde_json::Value> {
         let mut negotiated = 0u32;
         let mut handle = HANDLE::default();
         if unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut handle) } != 0 {
@@ -611,23 +681,36 @@ mod windows_impl {
     /// `setsockopt(IP_TOS)` is ignored by Windows; the QoS2 (qWAVE) flow is
     /// the supported way for an unprivileged process. The flow is removed by
     /// the system when the socket is closed.
-    pub(crate) fn prioritize_socket(socket: &UdpSocket) {
-        let mut qos = QOS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if qos.is_none() {
-            let version = QOS_VERSION {
-                MajorVersion: 1,
-                MinorVersion: 0,
-            };
-            let mut handle = HANDLE::default();
-            if !unsafe { QOSCreateHandle(&version, &mut handle) }.as_bool() {
-                let error = std::io::Error::last_os_error();
-                log::debug!("QoS subsystem not available: {error}");
-                update(|status| status.qos = Some(Err(error.to_string())));
-                return;
-            }
-            *qos = Some(RawHandle(handle.0 as isize));
+    pub(crate) fn prioritize_socket(socket: std::sync::Arc<UdpSocket>) {
+        off_thread(move || attach_qos_flow(&socket));
+    }
+
+    fn create_qos_handle() -> Option<RawHandle> {
+        let version = QOS_VERSION {
+            MajorVersion: 1,
+            MinorVersion: 0,
+        };
+        let mut handle = HANDLE::default();
+        if !unsafe { QOSCreateHandle(&version, &mut handle) }.as_bool() {
+            let error = std::io::Error::last_os_error();
+            log::debug!("QoS subsystem not available: {error}");
+            update(|status| status.qos = Some(Err(error.to_string())));
+            return None;
         }
-        let Some(handle) = qos.as_ref() else {
+        Some(RawHandle(handle.0 as isize))
+    }
+
+    /// The shared QoS handle, created on first use.
+    fn qos_handle(qos: &mut Option<RawHandle>) -> Option<&RawHandle> {
+        if qos.is_none() {
+            *qos = create_qos_handle();
+        }
+        qos.as_ref()
+    }
+
+    fn attach_qos_flow(socket: &UdpSocket) {
+        let mut qos = QOS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(handle) = qos_handle(&mut qos) else {
             return;
         };
         let mut flow_id = 0u32;

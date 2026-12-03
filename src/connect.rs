@@ -789,7 +789,7 @@ async fn connect_observed(
     configure_low_latency_udp(&conn);
     conn.connect(addr).await.map_err(|e| (addr, e.into()))?;
     // Needs the connected destination, so it comes after `connect`.
-    crate::net_tuning::prioritize_socket(&conn);
+    crate::net_tuning::prioritize_socket(conn.clone());
     let mut config = Config {
         certificates: vec![cert],
         server_name: "ignored".to_owned(),
