@@ -11,10 +11,12 @@ use std::{fs, path::PathBuf, process::Command};
 pub(crate) const UUID: &str = "lan-mouse-cursor@lan-mouse-custom";
 /// Bumped whenever the bundled extension source changes; the extension writes
 /// it into its loaded marker so the app can detect an outdated loaded version.
-const EXTENSION_VERSION: &str = "11";
+const EXTENSION_VERSION: &str = "12";
 
 const EXTENSION_JS: &str =
     include_str!("../../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/extension.js");
+const CURSOR_STATE_JS: &str =
+    include_str!("../../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/cursorState.js");
 const METADATA_JSON: &str =
     include_str!("../../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/metadata.json");
 
@@ -54,6 +56,7 @@ pub(crate) fn install() -> Result<CursorExtensionState, String> {
         .map_err(|error| format!("could not create {}: {error}", user_dir.display()))?;
     for (name, contents) in [
         ("extension.js", EXTENSION_JS),
+        ("cursorState.js", CURSOR_STATE_JS),
         ("metadata.json", METADATA_JSON),
     ] {
         let path = user_dir.join(name);

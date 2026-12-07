@@ -45,6 +45,9 @@ install -Dm644 \
     "linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/extension.js" \
     "$stage/usr/share/gnome-shell/extensions/lan-mouse-cursor@lan-mouse-custom/extension.js"
 install -Dm644 \
+    "linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/cursorState.js" \
+    "$stage/usr/share/gnome-shell/extensions/lan-mouse-cursor@lan-mouse-custom/cursorState.js"
+install -Dm644 \
     "linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/metadata.json" \
     "$stage/usr/share/gnome-shell/extensions/lan-mouse-cursor@lan-mouse-custom/metadata.json"
 

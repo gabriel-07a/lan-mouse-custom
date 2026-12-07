@@ -13,26 +13,10 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const HEARTBEAT_MS = 3_000;
-const EXTENSION_VERSION = '11';
+import { CursorState } from './cursorState.js';
+
+const EXTENSION_VERSION = '12';
 const POLL_MS = 50;
-// Ignore pointer movement right after a hand-off: the peer may still deliver
-// injected motion for a round trip while it releases its capture. The park
-// origin follows the pointer during this window and the window restarts
-// whenever the service rewrites the marker (it does when the peer confirms
-// the return), so only movement after the peer's last motion counts. Requiring
-// two consecutive polls beyond this distance also filters remote jitter.
-const PARK_SETTLE_MS = 250;
-const PARK_MOVE_PX = 12;
-const PARK_CONFIRM_POLLS = 2;
-// Content of the park marker when this machine's own capture just ended
-// (its user moved back from the peer). No peer injects motion here, so the
-// cursor is shown on the first poll that sees real movement: with the
-// settle/confirm delays above a fast hand appeared only mid-screen.
-const PARK_KIND_RETURN = 'return';
-// After an own return any real movement shows the cursor: the hand is still
-// moving back, and no peer injects motion that could be mistaken for it.
-const PARK_MOVE_PX_RETURN = 0;
 const MARKERS = ['cursor-hide', 'cursor-park'];
 
 // Which mouse buttons are down right now: the capture portal cannot tell, and
@@ -56,35 +40,53 @@ export default class LanMouseCursorExtension extends Extension {
         // disabled for the whole session.
         this._cursorTracker = null;
         this._trackerError = '';
-        this._inhibited = false;
-        // GNOME 50: the plain visibility inhibitor is undone by the next
-        // pointer event (the cursor renderer is re-attached and shown again).
-        // The Shell's own screen shield/magnifier also keep the seat's
-        // "unfocus inhibited" refcount up while hiding; without it the
-        // cursor sprite is detached on hide and re-shown on the first motion.
         this._seat = null;
-        this._seatUnfocusInhibited = false;
         this._seatError = '';
         this._lastStatus = '';
+        this._positionId = 0;
+        this._visibilityId = 0;
 
         const runtime = `${GLib.get_user_runtime_dir()}/lan-mouse`;
         this._runtimeDir = runtime;
         this._stateFile = Gio.File.new_for_path(`${runtime}/cursor-hide`);
-        // Written by the service when a remote peer hands control back. The
-        // cursor is usually parked at the edge at that point; hide it there,
-        // but restore it as soon as the local pointer moves.
+        // Written by the service when control comes back from a peer: the
+        // cursor parked at the edge stays hidden until the local pointer
+        // moves.
         this._parkFile = Gio.File.new_for_path(`${runtime}/cursor-park`);
-        this._parkOrigin = null;
-        // mtime and content of the marker the origin belongs to: a rewrite
-        // (a new park, or the peer confirming the return) starts over.
-        this._parkStamp = '';
-        this._parkSeenAt = 0;
-        this._parkAwayPolls = 0;
-        this._parkSettleMs = PARK_SETTLE_MS;
-        this._parkConfirmPolls = PARK_CONFIRM_POLLS;
-        this._parkMovePx = PARK_MOVE_PX;
-        this._positionId = 0;
-        this._visibilityId = 0;
+        this._state = new CursorState({
+            heartbeatAgeUs: () => {
+                try {
+                    return GLib.get_real_time() - this._modifiedUs(this._stateFile);
+                } catch (_error) {
+                    return null;
+                }
+            },
+            park: () => {
+                try {
+                    if (!this._parkFile.query_exists(null))
+                        return null;
+                    return {
+                        kind: this._readParkKind(),
+                        stamp: this._modifiedUs(this._parkFile),
+                    };
+                } catch (_error) {
+                    return null;
+                }
+            },
+            deletePark: () => {
+                try {
+                    this._parkFile.delete(null);
+                } catch (_error) {}
+            },
+            pointer: () => {
+                const [x, y] = global.get_pointer();
+                return [x, y];
+            },
+            nowMs: () => Date.now(),
+            tracker: () => (this._resolveTracker() ? this._cursorTracker : null),
+            seat: () => this._getSeat(),
+            status: (state, error) => this._writeStatus(state, error),
+        });
         this._loadedFile = Gio.File.new_for_path(
             `${runtime}/cursor-extension-loaded`
         );
@@ -105,7 +107,7 @@ export default class LanMouseCursorExtension extends Extension {
             this._monitor.set_rate_limit(0);
             this._monitor.connect('changed', (_monitor, file) => {
                 if (MARKERS.includes(file.get_basename()))
-                    this._sync();
+                    this._state.sync();
             });
         } catch (_error) {
             this._monitor = null;
@@ -125,11 +127,11 @@ export default class LanMouseCursorExtension extends Extension {
             GLib.PRIORITY_DEFAULT,
             POLL_MS,
             () => {
-                this._sync();
+                this._state.sync();
                 return GLib.SOURCE_CONTINUE;
             }
         );
-        this._sync();
+        this._state.sync();
     }
 
     disable() {
@@ -154,8 +156,8 @@ export default class LanMouseCursorExtension extends Extension {
         }
         this._visibilityId = 0;
         this._stateFile = null;
-        this._setInhibited(false);
-        this._uninhibitSeat();
+        this._state.release();
+        this._state = null;
         this._cursorTracker = null;
         this._seat = null;
         this._runtimeDir = null;
@@ -189,8 +191,8 @@ export default class LanMouseCursorExtension extends Extension {
                 this._positionId = this._cursorTracker.connect(
                     'position-invalidated',
                     () => {
-                        if (this._parkOrigin)
-                            this._sync();
+                        if (this._state?.parked)
+                            this._state.sync();
                     }
                 );
             } catch (_error) {
@@ -204,8 +206,8 @@ export default class LanMouseCursorExtension extends Extension {
                 this._visibilityId = this._cursorTracker.connect(
                     'visibility-changed',
                     () => {
-                        if (this._inhibited)
-                            this._sync();
+                        if (this._state?.hidden)
+                            this._state.sync();
                     }
                 );
             } catch (_error) {
@@ -215,14 +217,22 @@ export default class LanMouseCursorExtension extends Extension {
         return this._cursorTracker !== null;
     }
 
-    _writeStatus(state) {
+    _writeStatus(state, error = '') {
         if (!this._runtimeDir) {
             return;
         }
+        const held = this._state?.hidden ?? false;
+        // What Mutter does, next to what this extension holds: hidden while
+        // this extension holds nothing is someone else's inhibitor.
+        let mutterVisible = -1;
+        try {
+            if (this._cursorTracker)
+                mutterVisible = this._cursorTracker.get_pointer_visible() ? 1 : 0;
+        } catch (_error) {}
         const status = `tracker=${this._cursorTracker ? 1 : 0} inhibited=${
-            this._inhibited ? 1 : 0
-        } seat=${this._seatUnfocusInhibited ? 1 : 0} state=${state} error=${
-            this._trackerError || this._seatError
+            held ? 1 : 0
+        } mutter_visible=${mutterVisible} state=${state} error=${
+            error || this._trackerError || this._seatError
         }`;
         if (status === this._lastStatus) {
             return;
@@ -250,66 +260,6 @@ export default class LanMouseCursorExtension extends Extension {
         return this._seat;
     }
 
-    _uninhibitSeat() {
-        if (!this._seatUnfocusInhibited)
-            return;
-        const seat = this._getSeat();
-        if (seat) {
-            try {
-                seat.uninhibit_unfocus();
-            } catch (error) {
-                this._seatError = String(error);
-            }
-        }
-        this._seatUnfocusInhibited = false;
-    }
-
-    _setInhibited(inhibit) {
-        if (inhibit && !this._resolveTracker()) {
-            this._writeStatus('no-tracker');
-            return;
-        }
-        if (!this._cursorTracker) {
-            return;
-        }
-        try {
-            if (inhibit && !this._inhibited) {
-                // Keep the pointer focus-surface attached while the cursor is
-                // hidden. On GNOME 50 hiding detaches the cursor renderer; the
-                // next pointer event re-attaches it and shows the cursor again
-                // (the Shell's screen shield/magnifier hold the same seat
-                // refcount for exactly this reason).
-                const seat = this._getSeat();
-                if (seat) {
-                    seat.inhibit_unfocus();
-                    this._seatUnfocusInhibited = true;
-                }
-                this._cursorTracker.inhibit_cursor_visibility();
-                this._inhibited = true;
-                this._writeStatus('inhibited');
-            } else if (inhibit && this._cursorTracker.get_pointer_visible?.()) {
-                // Hidden as far as we know, yet Mutter draws the pointer
-                // again (a cursor renderer re-attached by a focus or sprite
-                // change). Take the inhibitor back so it is applied anew.
-                this._cursorTracker.uninhibit_cursor_visibility();
-                this._cursorTracker.inhibit_cursor_visibility();
-                this._writeStatus('reinhibited');
-            } else if (!inhibit && this._inhibited) {
-                this._cursorTracker.uninhibit_cursor_visibility();
-                this._inhibited = false;
-                this._uninhibitSeat();
-                this._writeStatus('visible');
-            }
-        } catch (error) {
-            this._trackerError = String(error);
-            this._cursorTracker = null;
-            this._inhibited = false;
-            this._uninhibitSeat();
-            console.error(`Lan Mouse cursor extension: ${error}`);
-            this._writeStatus('error');
-        }
-    }
-
     _readParkKind() {
         try {
             const [ok, bytes] = GLib.file_get_contents(this._parkFile.get_path());
@@ -329,73 +279,5 @@ export default class LanMouseCursorExtension extends Extension {
         );
         return info.get_attribute_uint64('time::modified') * 1_000_000 +
             info.get_attribute_uint32('time::modified-usec');
-    }
-
-    _sync() {
-        let hide = false;
-        try {
-            const age = GLib.get_real_time() - this._modifiedUs(this._stateFile);
-            hide = age < HEARTBEAT_MS * 1000;
-        } catch (_error) {
-            hide = false;
-        }
-
-        // A cursor left parked at the edge after returning control is hidden
-        // until the local pointer actually moves. This keeps the desktop
-        // usable: any physical mouse movement restores the pointer.
-        try {
-            if (this._parkFile.query_exists(null)) {
-                const [x, y] = global.get_pointer();
-                const kind = this._readParkKind();
-                const stamp = `${this._modifiedUs(this._parkFile)}:${kind}`;
-                if (!this._parkOrigin || stamp !== this._parkStamp) {
-                    // A new marker, or one rewritten since the origin was
-                    // taken (possibly removed and recreated between two
-                    // syncs): the cursor moved since, so the old origin would
-                    // read as local movement and show it.
-                    this._parkStamp = stamp;
-                    this._parkOrigin = [x, y];
-                    this._parkSeenAt = Date.now();
-                    this._parkAwayPolls = 0;
-                    const ownReturn = kind === PARK_KIND_RETURN;
-                    this._parkSettleMs = ownReturn ? 0 : PARK_SETTLE_MS;
-                    this._parkConfirmPolls = ownReturn ? 1 : PARK_CONFIRM_POLLS;
-                    this._parkMovePx = ownReturn ? PARK_MOVE_PX_RETURN : PARK_MOVE_PX;
-                    // Hide on the first observation: waiting for the next
-                    // poll adds a visible delay to the return hand-off.
-                    hide = true;
-                } else if (Date.now() - this._parkSeenAt < this._parkSettleMs) {
-                    // The peer's last motion still lands: follow it.
-                    this._parkOrigin = [x, y];
-                    hide = true;
-                } else {
-                    const dx = x - this._parkOrigin[0];
-                    const dy = y - this._parkOrigin[1];
-                    if (Math.hypot(dx, dy) > this._parkMovePx) {
-                        this._parkAwayPolls += 1;
-                        if (this._parkAwayPolls >= this._parkConfirmPolls) {
-                            try {
-                                this._parkFile.delete(null);
-                            } catch (_error) {}
-                            this._parkOrigin = null;
-                            this._parkAwayPolls = 0;
-                        } else {
-                            hide = true;
-                        }
-                    } else {
-                        this._parkAwayPolls = 0;
-                        hide = true;
-                    }
-                }
-            } else {
-                this._parkOrigin = null;
-                this._parkStamp = '';
-                this._parkAwayPolls = 0;
-            }
-        } catch (_error) {
-            this._parkOrigin = null;
-        }
-
-        this._setInhibited(hide);
     }
 }

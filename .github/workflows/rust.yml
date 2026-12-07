@@ -97,7 +97,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxtst-dev \
-            libwayland-dev libxkbcommon-dev
+            libwayland-dev libxkbcommon-dev gjs
 
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
@@ -174,6 +174,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.job == 'test'
         env:
           CARGO_TERM_COLOR: never
+          LAN_MOUSE_REQUIRE_GJS: "1"
         run: |
           set +e
           cargo test --workspace --all-features 2>&1 | tee test.log

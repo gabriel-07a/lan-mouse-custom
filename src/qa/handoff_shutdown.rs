@@ -332,8 +332,9 @@ fn shutdown_removes_markers_this_instance_never_wrote() {
 /// that window, otherwise the pointer flashes back on every poll interval.
 #[test]
 fn the_service_heartbeat_fits_inside_the_extension_freshness_window() {
-    let extension =
-        include_str!("../../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/extension.js");
+    let extension = include_str!(
+        "../../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/cursorState.js"
+    );
     let heartbeat_ms = parse_js_integer(extension, "HEARTBEAT_MS")
         .expect("extension must keep a HEARTBEAT_MS constant");
     let freshness = Duration::from_millis(heartbeat_ms);
@@ -384,7 +385,7 @@ fn parse_js_integer(source: &str, name: &str) -> Option<u64> {
     let prefix = format!("const {name}");
     let line = source
         .lines()
-        .map(str::trim)
+        .map(|line| line.trim().trim_start_matches("export "))
         .find(|line| line.starts_with(&prefix))?;
     let value = line.split_once('=')?.1.trim().trim_end_matches(';');
     value.replace('_', "").parse().ok()

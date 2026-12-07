@@ -711,3 +711,90 @@ async fn a_heartbeat_two_seconds_old_still_hides_the_cursor() {
         })
         .await;
 }
+
+/// "The Ubuntu cursor vanished, and handing off from Windows to Ubuntu it
+/// vanishes too": Windows drives this screen, hands back (the service parks
+/// the cursor), and enters again (the service removes the park marker before
+/// the first motion). While the peer drives, the user looks at this cursor:
+/// it must be drawn, every time.
+#[tokio::test(flavor = "current_thread")]
+async fn the_cursor_shows_whenever_the_peer_enters_again_after_a_return() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, session, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+            remove_markers();
+            std::fs::create_dir_all(cursor_dir()).unwrap();
+            let park = cursor_dir().join("cursor-park");
+            for round in 0..6 {
+                // the peer enters through the right edge: the service removes
+                // the park marker of the previous return, then motion follows
+                let _ = std::fs::remove_file(&park);
+                emulation
+                    .begin_remote_control(PointerEdge::Right, Some(0.4), true)
+                    .await;
+                for _ in 0..60 {
+                    motion(&mut emulation, -6.0, 1.0).await;
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                }
+                wait_drawn(
+                    true,
+                    &format!("round {round}: the peer drives this screen"),
+                    Duration::from_millis(500),
+                )
+                .await;
+                // still drawn a while later, while the peer keeps moving
+                for _ in 0..50 {
+                    motion(&mut emulation, 3.0, -1.0).await;
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                }
+                assert_eq!(
+                    cursor_drawn(),
+                    Some(true),
+                    "round {round}: the cursor vanished while the peer drives (extension {:?})",
+                    std::fs::read_to_string(cursor_dir().join("cursor-extension-status"))
+                );
+                // the return: parked at the edge, hidden
+                for _ in 0..80 {
+                    motion(&mut emulation, 8.0, 0.0).await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                std::fs::write(&park, b"1").unwrap();
+                emulation.end_remote_control().await;
+                std::fs::write(&park, b"1").unwrap(); // the peer's confirmation
+                wait_drawn(
+                    false,
+                    &format!("round {round}: parked"),
+                    Duration::from_secs(1),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if round % 2 == 1 {
+                    // the local user takes this mouse instead: the cursor
+                    // comes back on this screen
+                    for _ in 0..10 {
+                        motion(&mut emulation, -3.0, 0.0).await;
+                        tokio::time::sleep(Duration::from_millis(4)).await;
+                    }
+                    wait_drawn(
+                        true,
+                        &format!("round {round}: the local mouse moved"),
+                        Duration::from_millis(500),
+                    )
+                    .await;
+                }
+            }
+            remove_markers();
+            emulation.terminate().await;
+            stop(&bus, &session).await;
+        })
+        .await;
+}

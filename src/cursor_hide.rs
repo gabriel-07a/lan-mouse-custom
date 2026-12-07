@@ -387,8 +387,9 @@ mod tests {
     /// the fast reveal after an own return only works if both sides agree.
     #[test]
     fn the_extension_understands_both_park_kinds() {
-        let extension =
-            include_str!("../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/extension.js");
+        let extension = include_str!(
+            "../linux/gnome-extension/lan-mouse-cursor@lan-mouse-custom/cursorState.js"
+        );
         let own_return = std::str::from_utf8(PARK_RETURN).expect("ascii");
         assert!(
             extension.contains(&format!("const PARK_KIND_RETURN = '{own_return}';")),
