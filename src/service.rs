@@ -189,6 +189,9 @@ pub struct Service {
     conn_state_rx: Receiver<ClientHandle>,
     /// current port
     port: u16,
+    /// Why the DTLS port is not bound (the listener keeps retrying it); shown
+    /// to every frontend until the port is bound.
+    port_error: Option<String>,
     /// UDP discovery/announcement port
     discovery_port: u16,
     /// the public key fingerprint for (D)TLS
@@ -319,6 +322,7 @@ impl Service {
             accept_incoming.clone(),
         )
         .await?;
+        let port_error = listener.bind_error();
         let mut conn = LanMouseConnection::new(
             cert.clone(),
             client_manager.clone(),
@@ -458,6 +462,7 @@ impl Service {
             conn_state_rx,
             frontend_event_pending: Default::default(),
             port,
+            port_error,
             discovery_port,
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
@@ -1382,6 +1387,7 @@ impl Service {
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
                     self.port = port;
+                    self.port_error = None;
                     // Persist the runtime port change: peers dial the port
                     // they were configured with, so after a restart the
                     // service must come back on the same port (P2-09).
@@ -1847,7 +1853,10 @@ impl Service {
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
-        self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
+        self.notify_frontend(FrontendEvent::PortChanged(
+            self.port,
+            self.port_error.clone(),
+        ));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
         ));

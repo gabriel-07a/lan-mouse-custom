@@ -293,7 +293,18 @@ pub(crate) struct LanMouseListener {
     sessions: SessionMap,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+    /// Why the configured port could not be bound at startup; the listener
+    /// keeps retrying it and reports `Ok(port)` on `port_changed` once bound.
+    bind_error: Option<String>,
 }
+
+/// How often a DTLS port that could not be bound is tried again.
+///
+/// The port may be held briefly by a service that is still exiting, or sit
+/// in a range Windows reserved at boot until that reservation moves. The
+/// service stays up meanwhile (its window, the settings, discovery) instead
+/// of exiting, which left the GUI on "Connecting…" forever.
+pub(crate) const LISTEN_RETRY: Duration = Duration::from_secs(5);
 
 type VerifyPeerCertificateFn = Arc<
     dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<(), webrtc_dtls::Error>)
@@ -337,7 +348,17 @@ impl LanMouseListener {
         };
 
         let intents: ConnectIntents = Default::default();
-        let mut listener = bind_listener(port, &intents).await?;
+        let (mut listener, bind_error) = match bind_listener(port, &intents).await {
+            Ok(listener) => (Some(listener), None),
+            Err(e) => {
+                log::warn!(
+                    "cannot listen on UDP port {port}: {e}; retrying every {LISTEN_RETRY:?}"
+                );
+                (None, Some(format!("UDP port {port} is unavailable: {e}")))
+            }
+        };
+        // The port the listener should be on; retried while unbound.
+        let mut wanted_port = port;
         let (wired_tx, mut wired_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut wired = WiredListeners::new(port, wired_tx, intents.clone());
 
@@ -367,12 +388,27 @@ impl LanMouseListener {
                 let mut rate_limited = 0u64;
                 let mut wired_tick = tokio::time::interval(WIRED_LISTEN_REFRESH);
                 wired_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut retry_tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + LISTEN_RETRY,
+                    LISTEN_RETRY,
+                );
+                retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tokio::select! {
                         _ = wired_tick.tick() => {
                             wired.refresh(&crate::wired::wired_links()).await;
                         }
-                        c = next_accept(&listener, &mut wired_rx) => match c {
+                        _ = retry_tick.tick(), if listener.is_none() => {
+                            match bind_listener(wanted_port, &intents).await {
+                                Ok(bound) => {
+                                    log::info!("listening on UDP port {wanted_port} again");
+                                    listener = Some(bound);
+                                    let _ = port_changed_tx.send(Ok(wanted_port));
+                                }
+                                Err(e) => log::debug!("UDP port {wanted_port} still unavailable: {e}"),
+                            }
+                        }
+                        c = next_accept(listener.as_ref(), &mut wired_rx) => match c {
                             Ok((conn, addr)) => {
                                 let addr = normalize_addr(addr);
                                 // An explicit "allow again" after a local
@@ -650,8 +686,10 @@ impl LanMouseListener {
                             let port = port.expect("channel closed");
                             match bind_listener(port, &intents).await {
                                 Ok(new_listener) => {
-                                    let _ = listener.close().await;
-                                    listener = new_listener;
+                                    if let Some(old) = listener.replace(new_listener) {
+                                        let _ = old.close().await;
+                                    }
+                                    wanted_port = port;
                                     wired.set_port(port);
                                     port_changed_tx.send(Ok(port)).expect("channel closed");
                                 }
@@ -674,7 +712,13 @@ impl LanMouseListener {
             listen_task,
             port_changed,
             request_port_change,
+            bind_error,
         })
+    }
+
+    /// Why the configured port could not be bound at startup (still retried).
+    pub(crate) fn bind_error(&self) -> Option<String> {
+        self.bind_error.clone()
     }
 
     pub(crate) fn request_port_change(&mut self, port: u16) {
@@ -999,11 +1043,18 @@ type Accepted = (Arc<dyn Conn + Send + Sync>, SocketAddr);
 
 /// Accept from the IPv4 listener or from any cable listener.
 async fn next_accept(
-    primary: &impl Listener,
+    primary: Option<&impl Listener>,
     wired: &mut tokio::sync::mpsc::UnboundedReceiver<Accepted>,
 ) -> Result<Accepted, Error> {
+    // While the main port is unbound only the cable listeners accept.
+    let primary = async {
+        match primary {
+            Some(listener) => listener.accept().await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        accepted = primary.accept() => accepted,
+        accepted = primary => accepted,
         Some(accepted) = wired.recv() => Ok(accepted),
     }
 }

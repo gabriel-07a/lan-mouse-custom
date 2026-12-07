@@ -19,6 +19,8 @@ use lan_mouse_cli::CliError;
 use lan_mouse_ipc::{IpcError, IpcListenerCreationError};
 #[cfg(feature = "gpui")]
 use std::process::Child;
+#[cfg(feature = "gpui")]
+use std::sync::{Arc, Mutex, mpsc};
 use std::{future::Future, io, process};
 use thiserror::Error;
 use tokio::task::LocalSet;
@@ -59,10 +61,37 @@ fn main() {
     let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
     env_logger::init_from_env(env);
 
+    // The daemon runs without a console (and on Windows without any log the
+    // user can find): its window learns why it died only from the file the
+    // daemon leaves behind (see `lan_mouse_ipc::service_files`).
+    let daemon = is_daemon_invocation(std::env::args().skip(1));
+    if daemon {
+        record_panics_as_start_failure();
+    }
+
     if let Err(e) = run() {
         log::error!("{e}");
+        if daemon {
+            lan_mouse_ipc::service_files::record_start_failure(&e.to_string());
+        }
         process::exit(1);
     }
+}
+
+/// `lan-mouse [options] daemon`: the service process.
+fn is_daemon_invocation(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|arg| arg == "daemon")
+}
+
+/// A panic ends the daemon; keep its message for the window to show.
+fn record_panics_as_start_failure() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        lan_mouse_ipc::service_files::record_start_failure(&format!(
+            "the Lan Mouse service crashed: {info}"
+        ));
+        default(info);
+    }));
 }
 
 fn run() -> Result<(), LanMouseError> {
@@ -88,13 +117,36 @@ fn run() -> Result<(), LanMouseError> {
             //  run a frontend
             #[cfg(feature = "gpui")]
             {
-                let mut service = if lan_mouse_ipc::is_service_running() {
+                let service = if lan_mouse_ipc::is_service_running() {
                     log::info!("daemon already running, connecting to existing instance");
                     None
                 } else {
                     Some(start_service()?)
                 };
+                // While the window is open there is always a service: one that
+                // fails (a port reserved after a reboot, a crash) or that was
+                // still shutting down when Lan Mouse was reopened is replaced
+                // instead of leaving the window on "Connecting…". On Quit the
+                // supervisor stops first and the daemon in the slot is stopped
+                // below, so a quit stays a quit.
+                let service = Arc::new(Mutex::new(service));
+                let (stop_supervisor, stop_rx) = mpsc::channel::<()>();
+                let supervisor = {
+                    let service = service.clone();
+                    std::thread::spawn(move || {
+                        lan_mouse::supervisor::supervise(
+                            &service,
+                            &stop_rx,
+                            start_service,
+                            lan_mouse_ipc::is_service_running,
+                            lan_mouse::supervisor::Policy::default(),
+                        )
+                    })
+                };
                 let res = run_gpui_frontend();
+                drop(stop_supervisor);
+                let _ = supervisor.join();
+                let mut service = service.lock().unwrap_or_else(|e| e.into_inner());
                 match &res {
                     Ok(FrontendExit::KeepService) => {
                         // The window was closed, not the application: leave the
@@ -344,6 +396,8 @@ async fn run_service(config: Config) -> Result<(), ServiceError> {
     let release_bind = config.release_bind();
     let config_path = config.config_path().to_owned();
     let mut service = Service::new(config).await?;
+    // Up and listening: an earlier failed start is no longer the story.
+    lan_mouse_ipc::service_files::clear_start_failure();
     log::info!("using config: {config_path:?}");
     log::info!("Press {release_bind:?} to release the mouse");
     service.run().await?;
@@ -420,6 +474,27 @@ fn stop_child(service: &mut Child) {
     }
     if let Err(e) = service.wait() {
         log::warn!("could not reap daemon: {e}");
+    }
+}
+
+#[cfg(test)]
+mod daemon_args_tests {
+    use super::is_daemon_invocation;
+
+    fn args(list: &[&str]) -> impl Iterator<Item = String> {
+        list.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn only_the_daemon_records_its_start_failure() {
+        assert!(is_daemon_invocation(args(&["daemon"])));
+        assert!(is_daemon_invocation(args(&["--port", "4242", "daemon"])));
+        assert!(!is_daemon_invocation(args(&[])), "the launcher");
+        assert!(!is_daemon_invocation(args(&["cli", "list"])));
+        assert!(!is_daemon_invocation(args(&["doctor", "--probe"])));
     }
 }
 

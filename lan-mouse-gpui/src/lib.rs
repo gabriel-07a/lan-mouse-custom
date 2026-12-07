@@ -925,6 +925,33 @@ impl ServiceWriter {
 /// Pause between two attempts to reach the service after losing it.
 const BRIDGE_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// What the bridge reports when it cannot reach the service: the reason the
+/// service recorded when it failed to start, else the connection error.
+fn connect_failure_message(
+    start_failure: Option<String>,
+    error: &lan_mouse_ipc::ConnectionError,
+) -> BridgeMessage {
+    match start_failure {
+        Some(reason) => BridgeMessage::StartFailed(reason),
+        None => BridgeMessage::Error(error.to_string()),
+    }
+}
+
+/// The status line for a service that could not start: the reason, and that
+/// Lan Mouse keeps trying (the launcher restarts a failed service).
+fn start_failure_status(language: Language, reason: &str) -> String {
+    match language {
+        Language::PortugueseBrazil => format!(
+            "O serviço do Lan Mouse não iniciou ({reason}). Tentando de novo sozinho; \
+             se continuar, feche e abra o Lan Mouse."
+        ),
+        Language::English => format!(
+            "The Lan Mouse service could not start ({reason}). Retrying on its own; \
+             if this persists, quit and reopen Lan Mouse."
+        ),
+    }
+}
+
 /// Forget everything that claims a live link: while the service is gone,
 /// nothing on screen may still say "Connected". Fresh state comes with the
 /// snapshot sent after reconnecting.
@@ -940,12 +967,18 @@ enum BridgeMessage {
     Writer(ServiceWriter),
     Event(Box<FrontendEvent>),
     Error(String),
+    /// The service could not start (or died with an error); the reason it
+    /// recorded (see `lan_mouse_ipc::service_files`).
+    StartFailed(String),
     /// The service closed the IPC stream (crash or shutdown).
     Closed,
 }
 
 struct Dashboard {
     writer: Option<ServiceWriter>,
+    /// The service failed to start or the connection to it was lost; the
+    /// sidebar shows it offline (red) instead of "Connecting…".
+    service_down: bool,
     language: Language,
     clients: HashMap<ClientHandle, (ClientConfig, ClientState)>,
     pending: Vec<PendingView>,
@@ -1085,6 +1118,15 @@ impl Dashboard {
     fn spawn_bridge(tx: async_channel::Sender<BridgeMessage>) {
         std::thread::spawn(move || {
             loop {
+                // Say why right away: `connect` waits up to 30 s, and a
+                // service that died at startup never comes up by itself.
+                if let Some(reason) = lan_mouse_ipc::service_files::start_failure()
+                    && tx
+                        .send_blocking(BridgeMessage::StartFailed(reason))
+                        .is_err()
+                {
+                    return;
+                }
                 match lan_mouse_ipc::connect() {
                     Ok((mut reader, writer)) => {
                         let writer = ServiceWriter::spawn(writer);
@@ -1115,10 +1157,11 @@ impl Dashboard {
                         }
                     }
                     Err(error) => {
-                        if tx
-                            .send_blocking(BridgeMessage::Error(error.to_string()))
-                            .is_err()
-                        {
+                        let message = connect_failure_message(
+                            lan_mouse_ipc::service_files::start_failure(),
+                            &error,
+                        );
+                        if tx.send_blocking(message).is_err() {
                             return;
                         }
                     }
@@ -1203,6 +1246,7 @@ impl Dashboard {
 
         Self {
             writer: None,
+            service_down: false,
             language: Language::load(),
             clients: HashMap::new(),
             pending: Vec::new(),
@@ -1468,6 +1512,7 @@ impl Dashboard {
                 let _ = writer.request(FrontendRequest::ListHistory { limit: 20 });
                 let _ = writer.request(FrontendRequest::Sync);
                 self.writer = Some(writer);
+                self.service_down = false;
                 self.status = self.tr("Connected to service").to_string();
                 log::info!("GPUI frontend connected to the Lan Mouse service");
             }
@@ -1475,7 +1520,12 @@ impl Dashboard {
             BridgeMessage::Error(error) => {
                 self.status = format!("{}: {error}", self.tr("Service unavailable, retrying"));
             }
+            BridgeMessage::StartFailed(reason) => {
+                self.service_down = true;
+                self.status = start_failure_status(self.language, &reason);
+            }
             BridgeMessage::Closed => {
+                self.service_down = true;
                 // Keep the cards but never pretend they are live: the service
                 // is gone until the bridge reconnects and a new snapshot
                 // arrives.
@@ -1606,7 +1656,9 @@ impl Dashboard {
 
     fn send(&mut self, request: FrontendRequest) {
         let Some(writer) = self.writer.as_mut() else {
-            self.status = "Not connected to the Lan Mouse service yet".to_string();
+            self.status = self
+                .tr("Not connected to the Lan Mouse service yet")
+                .to_string();
             return;
         };
         if let Err(error) = writer.request(request) {
@@ -2106,7 +2158,10 @@ impl Dashboard {
             (AMBER, self.tr("Demo mode"))
         } else if self.writer.is_some() {
             (GREEN, self.tr("Service running"))
-        } else if self.status.starts_with("Lost") || self.status.starts_with("Service error") {
+        } else if self.service_down
+            || self.status.starts_with("Lost")
+            || self.status.starts_with("Service error")
+        {
             (RED, self.tr("Service offline"))
         } else {
             (AMBER, self.tr("Connecting…"))
@@ -5307,6 +5362,26 @@ pub fn run(local_commit: [u8; 8]) -> Result<FrontendExit, GpuiError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_service_that_could_not_start_says_why() {
+        let timeout = lan_mouse_ipc::ConnectionError::Timeout;
+        let reason = "failed to bind lan-mouse socket: access denied (os error 10013)";
+        let BridgeMessage::StartFailed(shown) =
+            connect_failure_message(Some(reason.to_string()), &timeout)
+        else {
+            panic!("a recorded start failure must replace the bare timeout");
+        };
+        assert_eq!(shown, reason);
+        let BridgeMessage::Error(plain) = connect_failure_message(None, &timeout) else {
+            panic!("without a recorded failure the connection error is shown");
+        };
+        assert_eq!(plain, "connection timed out");
+        for language in [Language::PortugueseBrazil, Language::English] {
+            let line = start_failure_status(language, reason);
+            assert!(line.contains(reason), "{line}");
+        }
+    }
 
     #[test]
     fn pairing_codes_are_shown_in_two_groups_of_three() {

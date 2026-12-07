@@ -123,6 +123,32 @@ jobs:
           cargo build
           ./target/debug/lan-mouse.exe doctor --probe --json
 
+      - name: Smoke test - the service comes up on reserved ports (Windows)
+        if: runner.os == 'Windows' && matrix.job == 'build'
+        shell: msys2 {0}
+        run: |
+          set -e
+          # Windows reserves random port ranges at boot (Hyper-V, WSL, Docker).
+          # A reserved IPC port 5252 or DTLS port 4242 used to kill the service
+          # silently and leave the window on "Connecting..." forever. Reserve
+          # both, as such a boot would, and require the service to answer.
+          netsh int ipv4 add excludedportrange protocol=tcp startport=5252 numberofports=1
+          netsh int ipv4 add excludedportrange protocol=udp startport=4242 numberofports=1
+          ./target/debug/lan-mouse.exe daemon > daemon.log 2>&1 &
+          ok=
+          for i in $(seq 1 60); do
+            if ./target/debug/lan-mouse.exe cli list; then ok=1; break; fi
+            sleep 1
+          done
+          cat daemon.log
+          test -n "$ok" || { echo "the service never answered with 5252/4242 reserved"; exit 1; }
+          port_file="$(cygpath "$LOCALAPPDATA")/lan-mouse/ipc-port"
+          test -s "$port_file" || { echo "no fallback IPC port recorded in $port_file"; exit 1; }
+          echo "fallback IPC port: $(cat "$port_file")"
+          ./target/debug/lan-mouse.exe cli shutdown || true
+          netsh int ipv4 delete excludedportrange protocol=tcp startport=5252 numberofports=1 || true
+          netsh int ipv4 delete excludedportrange protocol=udp startport=4242 numberofports=1 || true
+
       - name: cargo check (Linux)
         if: runner.os == 'Linux' && matrix.job == 'check'
         run: cargo check --workspace --all-targets --all-features

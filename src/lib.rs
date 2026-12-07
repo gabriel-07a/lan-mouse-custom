@@ -36,6 +36,7 @@ mod reset;
 pub mod service;
 mod service_core;
 mod sleep_watch;
+pub mod supervisor;
 mod switch_hotkey;
 
 /// This app's semantic version, exchanged in the peer Hello handshake.

@@ -128,6 +128,27 @@ fingerprint is known locally, pinned by a handshake, or accepted by the user.
 The frontend never speaks this protocol directly: it talks to the local service
 over IPC (Unix socket on Linux, loopback TCP on Windows).
 
+### When the service cannot start
+
+- **Windows IPC port.** The service listens on `127.0.0.1:5252`. Windows
+  reserves random port ranges at boot (Hyper-V, WSL, Docker; see
+  `netsh int ipv4 show excludedportrange protocol=tcp`); when 5252 falls in one
+  the service listens on a free loopback port instead and writes it to
+  `%LOCALAPPDATA%\lan-mouse\ipc-port`. Frontends try 5252, then that port.
+- **DTLS port taken.** If UDP 4242 (or the configured port) cannot be bound,
+  the service still starts, reports the reason to the window and binds the
+  port as soon as it is free (checked every 5 s).
+- **Any other start failure** (config, certificate, crash) is written by the
+  daemon to `service-start-error.txt` (next to the IPC socket on Unix,
+  `%LOCALAPPDATA%\lan-mouse` on Windows) and shown by the window instead of
+  an endless "Connecting…". The file is removed once a service is up.
+- **Always a service while the window is open.** The launcher (`lan-mouse`
+  without arguments) starts the daemon and the window, and keeps checking:
+  when the daemon it started exits, or no service answers on two checks in a
+  row (e.g. Lan Mouse was reopened while the old service was still shutting
+  down), it starts one, waiting 1 s, 2 s, … up to 30 s between attempts that
+  do not last. On Quit the launcher stops the daemon it started.
+
 ## Problems
 The general Idea is to have a bidirectional connection by default, meaning
 any connected device can not only receive events but also send events back.

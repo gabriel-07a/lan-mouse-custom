@@ -89,7 +89,11 @@ impl ListenerSetup {
     }
 
     pub(crate) async fn start(self, cert: Certificate) -> TestListener {
-        let port = free_port();
+        self.start_on(free_port(), cert).await
+    }
+
+    /// Start on a chosen port, which may be unavailable.
+    pub(crate) async fn start_on(self, port: u16, cert: Certificate) -> TestListener {
         let devices = Arc::new(RwLock::new(self.devices));
         let accept_incoming = Arc::new(RwLock::new(!self.kiosk));
         let authorized = Arc::new(RwLock::new(self.authorized));

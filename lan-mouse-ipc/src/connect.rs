@@ -84,7 +84,7 @@ pub fn try_connect() -> Result<(FrontendEventReader, FrontendRequestWriter), Con
         UnixStream::connect(&socket_path)?
     };
     #[cfg(windows)]
-    let rx = TcpStream::connect("127.0.0.1:5252")?;
+    let rx = connect_loopback()?;
     make_connection(rx)
 }
 
@@ -174,10 +174,22 @@ fn wait_for_service() -> Result<UnixStream, ConnectionError> {
 
 #[cfg(windows)]
 fn wait_for_service() -> Result<TcpStream, ConnectionError> {
-    retry_until(
-        || TcpStream::connect("127.0.0.1:5252"),
-        SERVICE_CONNECT_TIMEOUT,
-    )
+    retry_until(connect_loopback, SERVICE_CONNECT_TIMEOUT)
+}
+
+/// Connect to the Windows service: the fixed port, then the fallback port it
+/// recorded when the fixed one was reserved (see [`crate::service_files`]).
+#[cfg(windows)]
+pub(crate) fn connect_loopback() -> io::Result<TcpStream> {
+    let dir = crate::service_files::service_files_dir();
+    let mut last = io::Error::from(io::ErrorKind::ConnectionRefused);
+    for addr in crate::service_files::ipc_candidates_in(dir.as_deref()) {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 fn exponential_back_off(duration: &mut Duration) -> Duration {

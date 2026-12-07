@@ -266,13 +266,30 @@ impl AsyncFrontendListener {
 
         #[cfg(windows)]
         {
-            let listener = match TcpListener::bind("127.0.0.1:5252").await {
-                Ok(ls) => ls,
-                // some other lan-mouse instance has bound the socket in the meantime
-                Err(e) if e.kind() == ErrorKind::AddrInUse => {
-                    return Err(IpcListenerCreationError::AlreadyRunning);
+            use crate::service_files::{IpcBind, bind_ipc_with_fallback, service_files_dir};
+            // The fixed port may sit in a range Windows reserved at boot;
+            // the service then listens on a free loopback port instead of
+            // exiting (which left the GUI on "Connecting…" forever).
+            let dir = service_files_dir();
+            let bound = bind_ipc_with_fallback(
+                dir.as_deref(),
+                std::net::TcpListener::bind,
+                |l| l.local_addr().map(|a| a.port()),
+                |addr| {
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+                },
+            )
+            .map_err(IpcListenerCreationError::Bind)?;
+            let listener = match bound {
+                IpcBind::Bound { listener, port } => {
+                    log::debug!("frontend IPC listening on 127.0.0.1:{port}");
+                    listener
+                        .set_nonblocking(true)
+                        .map_err(IpcListenerCreationError::Bind)?;
+                    TcpListener::from_std(listener).map_err(IpcListenerCreationError::Bind)?
                 }
-                Err(e) => return Err(IpcListenerCreationError::Bind(e)),
+                // some other lan-mouse instance has bound the socket in the meantime
+                IpcBind::AlreadyRunning => return Err(IpcListenerCreationError::AlreadyRunning),
             };
 
             Ok(Self {

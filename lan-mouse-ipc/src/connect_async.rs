@@ -175,8 +175,13 @@ async fn wait_for_service_at(socket_path: &std::path::Path) -> Result<UnixStream
 async fn wait_for_service() -> Result<TcpStream, ConnectionError> {
     let mut duration = Duration::from_millis(10);
     loop {
-        if let Ok(stream) = TcpStream::connect("127.0.0.1:5252").await {
-            break Ok(stream);
+        // Re-read every attempt: the service records a fallback port only
+        // once it is up (see `crate::service_files`).
+        let dir = crate::service_files::service_files_dir();
+        for addr in crate::service_files::ipc_candidates_in(dir.as_deref()) {
+            if let Ok(stream) = TcpStream::connect(addr).await {
+                return Ok(stream);
+            }
         }
         tokio::time::sleep(exponential_back_off(&mut duration)).await;
     }

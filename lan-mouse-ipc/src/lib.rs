@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 mod connect;
 mod connect_async;
 mod listen;
+pub mod service_files;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, try_connect};
 #[cfg(unix)]
@@ -1233,7 +1234,7 @@ pub fn is_service_running() -> bool {
 /// Check if a lan-mouse service is already running by probing the IPC socket.
 #[cfg(windows)]
 pub fn is_service_running() -> bool {
-    std::net::TcpStream::connect("127.0.0.1:5252").is_ok()
+    connect::connect_loopback().is_ok()
 }
 
 #[cfg(test)]

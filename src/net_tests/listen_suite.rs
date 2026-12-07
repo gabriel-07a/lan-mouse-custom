@@ -70,6 +70,41 @@ fn an_authorized_device_connects_and_is_heard() {
     });
 }
 
+/// The port is taken when the service starts (Windows reserved it after a
+/// reboot, an old instance still exiting): the listener must not fail - that
+/// killed the whole service and left the GUI on "Connecting…" forever. It
+/// reports why, keeps trying, and takes the port as soon as it is free.
+#[test]
+fn a_port_taken_at_startup_is_retried_until_free() {
+    run(async {
+        let port = free_port();
+        let blocker = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).expect("block");
+        let peer = cert("busy-peer");
+        let mut l = ListenerSetup::default()
+            .authorize(&peer)
+            .start_on(port, cert("busy-listener"))
+            .await;
+        let reason = l.listener.bind_error().expect("the failure is reported");
+        assert!(reason.contains(&port.to_string()), "{reason}");
+
+        drop(blocker);
+        let bound = tokio::time::timeout(
+            super::LISTEN_RETRY + Duration::from_secs(5),
+            l.listener.port_changed(),
+        )
+        .await
+        .expect("the freed port is taken within one retry period");
+        assert_eq!(bound.expect("bound"), port);
+
+        let conn = dial(port, peer.clone(), HANDSHAKE)
+            .await
+            .expect("peers get in once the port is bound");
+        send(&conn, ProtoEvent::Ping).await;
+        l.expect("ping", HANDSHAKE, ping_received).await;
+        l.listener.terminate().await;
+    });
+}
+
 /// An unknown device whose user asked to connect is refused and reported
 /// once as a request to approve.
 #[test]
