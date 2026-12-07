@@ -271,6 +271,13 @@ pub trait Clipboard {
     ///
     /// Writes performed through [`Clipboard::write`] must not wake this up;
     /// otherwise the sync layer would echo remote content straight back.
+    ///
+    /// Must be cancel-safe: the service waits for it in a `select!` next to a
+    /// 15 ms ticker and drops the future whenever another branch wins. A
+    /// change that was already taken from the OS when the future is dropped
+    /// must be returned by the next call, never lost. (Packing copied files
+    /// takes longer than a tick: losing it there made file copies need two or
+    /// three Ctrl+C.)
     async fn changed(&mut self) -> Result<Option<ClipboardSnapshot>, Error>;
 }
 
@@ -424,6 +431,15 @@ pub struct FileBundling<B> {
     inner: B,
     limits: std::rc::Rc<std::cell::Cell<Limits>>,
     root: std::path::PathBuf,
+    /// A local change whose files are being packed. Kept here, not in the
+    /// `changed()` future, so a cancelled wait resumes it (cancel safety).
+    packing: Option<Packing>,
+}
+
+/// Packing of a copy's files, running off the async thread.
+struct Packing {
+    snapshot: ClipboardSnapshot,
+    task: tokio::task::JoinHandle<Result<ClipboardSnapshot, Error>>,
 }
 
 impl<B> FileBundling<B> {
@@ -440,6 +456,7 @@ impl<B> FileBundling<B> {
             inner,
             limits,
             root,
+            packing: None,
         }
     }
 
@@ -447,9 +464,24 @@ impl<B> FileBundling<B> {
         if snapshot.get(Format::Files).is_none() {
             return snapshot;
         }
+        let task = self.start_packing(&snapshot);
+        Self::packed(snapshot, task.await)
+    }
+
+    fn start_packing(
+        &self,
+        snapshot: &ClipboardSnapshot,
+    ) -> tokio::task::JoinHandle<Result<ClipboardSnapshot, Error>> {
         let max = self.limits.get().max_files;
         let copy = snapshot.clone();
-        match tokio::task::spawn_blocking(move || files::bundle_snapshot(&copy, max)).await {
+        tokio::task::spawn_blocking(move || files::bundle_snapshot(&copy, max))
+    }
+
+    fn packed(
+        snapshot: ClipboardSnapshot,
+        result: Result<Result<ClipboardSnapshot, Error>, tokio::task::JoinError>,
+    ) -> ClipboardSnapshot {
+        match result {
             Ok(Ok(bundled)) => {
                 log::info!(
                     "clipboard: copied files packed ({} bytes)",
@@ -497,10 +529,22 @@ impl<B: Clipboard> Clipboard for FileBundling<B> {
     }
 
     async fn changed(&mut self) -> Result<Option<ClipboardSnapshot>, Error> {
-        match self.inner.changed().await? {
-            Some(snapshot) => Ok(Some(self.bundled(snapshot).await)),
-            None => Ok(None),
+        if self.packing.is_none() {
+            let Some(snapshot) = self.inner.changed().await? else {
+                return Ok(None);
+            };
+            if snapshot.get(Format::Files).is_none() {
+                return Ok(Some(snapshot));
+            }
+            let task = self.start_packing(&snapshot);
+            self.packing = Some(Packing { snapshot, task });
         }
+        // Awaiting the handle by reference: a cancelled wait leaves the task
+        // running and the copy in `self.packing` for the next call.
+        let packing = self.packing.as_mut().expect("set above");
+        let result = (&mut packing.task).await;
+        let packing = self.packing.take().expect("still set");
+        Ok(Some(Self::packed(packing.snapshot, result)))
     }
 }
 
@@ -787,6 +831,44 @@ mod file_bundling_tests {
         assert_eq!(read.formats().collect::<Vec<_>>(), vec![Format::Files]);
         let entries = files::decode(read.get(Format::Files).unwrap()).unwrap();
         assert_eq!(entries[0].data.as_deref(), Some(b"conteudo".as_slice()));
+    }
+
+    /// The service waits for local changes in a `select!` next to a 15 ms
+    /// ticker and drops the wait whenever the ticker wins. Packing copied
+    /// files outlasts a tick: the copy must survive any number of dropped
+    /// waits. (It was lost before, so a file copy needed two or three
+    /// Ctrl+C on Ubuntu and on Windows.)
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_copy_survives_the_wait_being_dropped_while_it_is_packed() {
+        let src = temp("cancel");
+        std::fs::write(src.join("big.bin"), vec![3u8; 8 << 20]).unwrap();
+        let local = SharedClipboard::new();
+        let mut backend = FileBundling::with_root(local.clone(), limits(64 << 20), temp("root"));
+        local.set_local(ClipboardSnapshot::from_items([(
+            Format::Files,
+            files::local_item(&[src.join("big.bin")]),
+        )]));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut dropped_waits = 0;
+        let copy = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the file copy was lost after {dropped_waits} dropped waits"
+            );
+            tokio::select! {
+                biased;
+                change = backend.changed() => break change.unwrap().expect("a change"),
+                // the service's ticker
+                _ = tokio::time::sleep(Duration::from_micros(500)) => dropped_waits += 1,
+            }
+        };
+        assert!(
+            dropped_waits > 0,
+            "packing must outlast a tick for this test to mean anything"
+        );
+        let entries = files::decode(copy.get(Format::Files).expect("the files")).unwrap();
+        assert_eq!(entries[0].data.as_ref().map(Vec::len), Some(8 << 20));
     }
 
     /// Over the limit the files stay home, but what else was copied (the

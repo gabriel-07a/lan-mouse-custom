@@ -69,6 +69,10 @@ pub struct WindowsClipboard {
     /// Clipboard sequence number produced by our own write, used to ignore the
     /// matching `WM_CLIPBOARDUPDATE`.
     own_sequence: u32,
+    /// A change notification taken from the channel but not read yet. Kept
+    /// here so a cancelled `changed()` reads it on the next call instead of
+    /// losing the copy (the read can wait for a busy clipboard).
+    change_pending: bool,
 }
 
 struct Formats {
@@ -113,6 +117,7 @@ impl WindowsClipboard {
             changes: rx,
             formats,
             own_sequence: 0,
+            change_pending: false,
         })
     }
 
@@ -282,30 +287,37 @@ impl Clipboard for WindowsClipboard {
 
     async fn changed(&mut self) -> Result<Option<ClipboardSnapshot>, Error> {
         loop {
-            match self.changes.recv().await {
-                Some(()) => {
-                    let sequence = unsafe { GetClipboardSequenceNumber() };
-                    if sequence == self.own_sequence {
-                        continue;
+            if !self.change_pending {
+                match self.changes.recv().await {
+                    Some(()) => self.change_pending = true,
+                    None => return Ok(None),
+                }
+            }
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            if sequence == self.own_sequence {
+                self.change_pending = false;
+                continue;
+            }
+            // A transient read failure must not consume the change: retry a
+            // few times before reporting an error. Cancelled anywhere in here,
+            // the change stays pending and the next call reads it again.
+            let mut last_error = None;
+            for attempt in 0..=READ_RETRY_ATTEMPTS {
+                match self.read().await {
+                    Ok(snapshot) => {
+                        self.change_pending = false;
+                        return Ok(Some(snapshot));
                     }
-                    // A transient read failure must not consume the change:
-                    // retry a few times before reporting an error.
-                    let mut last_error = None;
-                    for attempt in 0..=READ_RETRY_ATTEMPTS {
-                        match self.read().await {
-                            Ok(snapshot) => return Ok(Some(snapshot)),
-                            Err(error) => {
-                                last_error = Some(error);
-                                if attempt < READ_RETRY_ATTEMPTS {
-                                    tokio::time::sleep(READ_RETRY_DELAY).await;
-                                }
-                            }
+                    Err(error) => {
+                        last_error = Some(error);
+                        if attempt < READ_RETRY_ATTEMPTS {
+                            tokio::time::sleep(READ_RETRY_DELAY).await;
                         }
                     }
-                    return Err(last_error.expect("at least one read attempt"));
                 }
-                None => return Ok(None),
             }
+            self.change_pending = false;
+            return Err(last_error.expect("at least one read attempt"));
         }
     }
 }
