@@ -123,17 +123,26 @@ jobs:
           cargo build
           ./target/debug/lan-mouse.exe doctor --probe --json
 
-      - name: Smoke test - the service comes up on reserved ports (Windows)
+      - name: Smoke test - the service comes up with its ports unavailable (Windows)
         if: runner.os == 'Windows' && matrix.job == 'build'
         shell: msys2 {0}
         run: |
           set -e
-          # Windows reserves random port ranges at boot (Hyper-V, WSL, Docker).
-          # A reserved IPC port 5252 or DTLS port 4242 used to kill the service
-          # silently and leave the window on "Connecting..." forever. Reserve
-          # both, as such a boot would, and require the service to answer.
+          # After a reboot Windows may reserve the IPC port 5252 (Hyper-V, WSL,
+          # Docker), and another program may hold the DTLS port 4242. Either
+          # used to kill the service silently and leave the window on
+          # "Connecting..." forever. The service must answer anyway.
           netsh int ipv4 add excludedportrange protocol=tcp startport=5252 numberofports=1
-          netsh int ipv4 add excludedportrange protocol=udp startport=4242 numberofports=1
+          # Whether the reservation really denies a bind depends on the
+          # Windows build and on elevation; only then is a fallback expected.
+          if powershell -NoProfile -Command '$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,5252); try { $l.Start(); $l.Stop(); exit 1 } catch { exit 0 }'; then
+            reserved=1; echo "5252 is reserved: the fallback port must be used"
+          else
+            reserved=; echo "::notice::netsh reservation does not deny binds here; fallback not exercised"
+          fi
+          # Another program holds UDP 4242 for the whole test.
+          powershell -NoProfile -Command '$u=[Net.Sockets.UdpClient]::new(4242); Start-Sleep 120' &
+          sleep 3
           ./target/debug/lan-mouse.exe daemon > daemon.log 2>&1 &
           ok=
           for i in $(seq 1 60); do
@@ -141,13 +150,16 @@ jobs:
             sleep 1
           done
           cat daemon.log
-          test -n "$ok" || { echo "the service never answered with 5252/4242 reserved"; exit 1; }
-          port_file="$(cygpath "$LOCALAPPDATA")/lan-mouse/ipc-port"
-          test -s "$port_file" || { echo "no fallback IPC port recorded in $port_file"; exit 1; }
-          echo "fallback IPC port: $(cat "$port_file")"
+          test -n "$ok" || { echo "the service never answered"; exit 1; }
+          grep -q "cannot listen on UDP port 4242" daemon.log \
+            || { echo "expected the service to report the busy UDP port 4242"; exit 1; }
+          if [ -n "$reserved" ]; then
+            port_file="$(cygpath "$LOCALAPPDATA")/lan-mouse/ipc-port"
+            test -s "$port_file" || { echo "no fallback IPC port recorded in $port_file"; exit 1; }
+            echo "fallback IPC port: $(cat "$port_file")"
+          fi
           ./target/debug/lan-mouse.exe cli shutdown || true
           netsh int ipv4 delete excludedportrange protocol=tcp startport=5252 numberofports=1 || true
-          netsh int ipv4 delete excludedportrange protocol=udp startport=4242 numberofports=1 || true
 
       - name: cargo check (Linux)
         if: runner.os == 'Linux' && matrix.job == 'check'
