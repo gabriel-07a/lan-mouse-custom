@@ -123,6 +123,12 @@ FunctionEnd
 ; would drop their input mid-gesture).
 ;
 ; Stop order:
+;   0. the GUI goes first, always: it is the window that usually launched this
+;      installer (in-app update), and it brings a vanished service back, so
+;      stopping the daemon while the GUI lives either fails or is undone. It
+;      used to be killed only when the graceful daemon shutdown failed, so a
+;      clean shutdown left lan-mouse-gpui.exe running and locked, and copying
+;      the new one stopped at "Error opening file for writing";
 ;   1. ask the running service to shut down gracefully via the local IPC
 ;      (lan-mouse cli shutdown): the daemon then releases pressed keys / the
 ;      pointer, flushes state and removes its IPC socket. This works when the
@@ -130,13 +136,26 @@ FunctionEnd
 ;      unknown request and never answers, so the CLI exits non-zero after its
 ;      5 s IPC timeout - that is the expected fallback path;
 ;   2. wait up to ~3 s for the process to disappear;
-;   3. only then force-kill with taskkill (/F /T), filtered to the installing
-;      user, and remove the GPUI frontend process too.
+;   3. only then force-kill it with taskkill (/F /T), filtered to the
+;      installing user.
 ; Every step is logged to %TEMP%\lan-mouse-install.log by the caller-supplied
 ; logging function (LogInstallLine for the installer, un.LogInstallLine for the
-; uninstaller).
+; uninstaller). The macro is inserted once per function/section (its labels
+; are local to it).
 !macro StopLanMouse logfn
   ReadEnvStr $R1 "USERNAME"
+
+  ; 0. the GUI (no graceful path: it holds no input state of its own).
+  StrCmp $R1 "" stop_lan_mouse_gui_plain
+  nsExec::ExecToStack 'taskkill /F /T /IM "${FRONTENDEXENAME}" /FI "USERNAME eq $R1"'
+  Goto stop_lan_mouse_gui_result
+  stop_lan_mouse_gui_plain:
+  nsExec::ExecToStack 'taskkill /F /T /IM "${FRONTENDEXENAME}"'
+  stop_lan_mouse_gui_result:
+  Pop $0
+  Pop $1
+  StrCpy $0 "taskkill ${FRONTENDEXENAME}: exit=$0 $1"
+  Call ${logfn}
 
   ; 1. graceful shutdown over the local IPC (Windows loopback TCP).
   nsExec::ExecToStack '"$INSTDIR\${EXENAME}" cli shutdown'
@@ -174,31 +193,46 @@ FunctionEnd
   Call ${logfn}
   StrCmp $R1 "" stop_lan_mouse_plain
   nsExec::ExecToStack 'taskkill /F /T /IM "${EXENAME}" /FI "USERNAME eq $R1"'
-  Pop $0
-  Pop $1
-  StrCpy $0 "taskkill ${EXENAME} (filtered): exit=$0 $1"
-  Call ${logfn}
-  nsExec::ExecToStack 'taskkill /F /T /IM "${FRONTENDEXENAME}" /FI "USERNAME eq $R1"'
-  Pop $0
-  Pop $1
-  StrCpy $0 "taskkill ${FRONTENDEXENAME} (filtered): exit=$0 $1"
-  Call ${logfn}
-  Goto stop_lan_mouse_done
-
+  Goto stop_lan_mouse_kill_result
   stop_lan_mouse_plain:
   nsExec::ExecToStack 'taskkill /F /T /IM "${EXENAME}"'
+  stop_lan_mouse_kill_result:
   Pop $0
   Pop $1
   StrCpy $0 "taskkill ${EXENAME}: exit=$0 $1"
   Call ${logfn}
-  nsExec::ExecToStack 'taskkill /F /T /IM "${FRONTENDEXENAME}"'
-  Pop $0
-  Pop $1
-  StrCpy $0 "taskkill ${FRONTENDEXENAME}: exit=$0 $1"
-  Call ${logfn}
 
   stop_lan_mouse_done:
   Sleep 500
+!macroend
+
+; A program file that is still open (a Lan Mouse of another Windows user, a
+; process the taskkill filter could not see, a slow exit) cannot be
+; overwritten, and File then stops the install with "Error opening file for
+; writing". Windows does let an open file be renamed, so every .exe/.dll that
+; survived the directory wipe is moved aside and deleted at the next reboot;
+; the running copy keeps working until it exits and the new one lands at the
+; real name.
+!macro MoveAsideLockedFiles ext
+  FindFirst $R6 $R7 "$INSTDIR\*.${ext}"
+  move_aside_${ext}_loop:
+  StrCmp $R7 "" move_aside_${ext}_done
+  StrCpy $R8 "$INSTDIR\$R7.old-$BackupStamp"
+  ClearErrors
+  Rename "$INSTDIR\$R7" "$R8"
+  IfErrors move_aside_${ext}_failed
+  Delete /REBOOTOK "$R8"
+  StrCpy $0 "moved the open file $R7 aside"
+  Call LogInstallLine
+  Goto move_aside_${ext}_next
+  move_aside_${ext}_failed:
+  StrCpy $0 "could not move the open file $R7 aside"
+  Call LogInstallLine
+  move_aside_${ext}_next:
+  FindNext $R6 $R7
+  Goto move_aside_${ext}_loop
+  move_aside_${ext}_done:
+  FindClose $R6
 !macroend
 
 ; Timestamp used for the backup directory name (yyyyMMdd-HHmmss).
@@ -322,9 +356,16 @@ Section "Lan Mouse" SEC_MAIN
   ; Upgrading in place: wipe the previous install directory (only when the
   ; registry confirms it is ours) so files from an older build cannot mix
   ; with the new ones. A custom/foreign directory is left alone.
+  ; The wizard may have stood open for minutes since .onInit: Lan Mouse can
+  ; have been opened again (or started by the logon task) in the meantime.
+  !insertmacro StopLanMouse LogInstallLine
+
   ReadRegStr $0 HKLM "Software\${APPID}" "InstallDir"
   StrCmp $0 "$INSTDIR" 0 skip_clean_installdir
   RMDir /r "$INSTDIR"
+  !insertmacro ComputeBackupStamp
+  !insertmacro MoveAsideLockedFiles "exe"
+  !insertmacro MoveAsideLockedFiles "dll"
   skip_clean_installdir:
 
   ; Autostart from a previous install goes first, whatever this one picks:

@@ -226,6 +226,42 @@ jobs:
           if ($json.capture_probe.backend -ne "windows") { throw "Unexpected capture probe: $($json.capture_probe | ConvertTo-Json -Compress)" }
           if ($json.emulation_probe.backend -ne "windows") { throw "Unexpected emulation probe: $($json.emulation_probe | ConvertTo-Json -Compress)" }
 
+      - name: Smoke test - update over a running install (silent)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Regression guard: the in-app update opens the installer from the
+          # running GUI, and copying the new lan-mouse-gpui.exe failed with
+          # "Error opening file for writing" because the installer only closed
+          # the GUI when the daemon refused a graceful shutdown.
+          $dir = "C:\Program Files\Lan Mouse"
+          $gui = Start-Process -FilePath (Join-Path $dir "lan-mouse-gpui.exe") -PassThru
+          Start-Sleep -Seconds 5
+          Write-Host "GUI running before the update: $(-not $gui.HasExited)"
+          # A program running from the install directory that the installer
+          # must not kill (stands in for another user's Lan Mouse): a running
+          # exe cannot be deleted or overwritten, only renamed.
+          Copy-Item "$env:SystemRoot\System32\PING.EXE" (Join-Path $dir "held.exe")
+          $holder = Start-Process -FilePath (Join-Path $dir "held.exe") -ArgumentList "-n", "600", "127.0.0.1" -WindowStyle Hidden -PassThru
+          try {
+            $installer = Join-Path $env:GITHUB_WORKSPACE "lan-mouse-custom-setup-x86_64.exe"
+            $p = Start-Process -FilePath $installer -ArgumentList "/S", "/KEEPUSERDATA" -Wait -PassThru
+            Write-Host "update exit code: $($p.ExitCode)"
+            Get-Content (Join-Path $env:TEMP "lan-mouse-install.log") -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            if ($p.ExitCode -ne 0) { throw "Updating over a running install failed with exit code $($p.ExitCode)" }
+            if ($holder.HasExited) { throw "the installer killed a process it must leave alone" }
+            if (Test-Path (Join-Path $dir "held.exe")) { throw "the open file was not moved aside" }
+            if (-not (Get-ChildItem -Path $dir -Filter "held.exe.old-*")) { throw "the open file was not renamed to held.exe.old-*" }
+          } finally {
+            Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue
+          }
+          $gui.Refresh()
+          if (-not $gui.HasExited) { throw "the installer left the GUI running" }
+          foreach ($name in @("lan-mouse.exe", "lan-mouse-gpui.exe")) {
+            $path = Join-Path $dir $name
+            if (-not (Test-Path $path)) { throw "$name missing after the update" }
+          }
+
       - name: Smoke test - uninstall (silent)
         shell: pwsh
         run: |
