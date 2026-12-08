@@ -41,7 +41,7 @@
 !include "Sections.nsh"
 
 !ifndef APPVERSION
-  !define APPVERSION "0.2.23"
+  !define APPVERSION "0.2.24"
 !endif
 
 !define APPNAME "Lan Mouse"
