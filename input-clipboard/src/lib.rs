@@ -849,24 +849,25 @@ mod file_bundling_tests {
             files::local_item(&[src.join("big.bin")]),
         )]));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let mut dropped_waits = 0;
-        let copy = loop {
+        // Drop the wait after a single poll, as the ticker would: that poll
+        // takes the change and starts packing, which cannot finish within it.
+        // Dropping by poll count, not by a short sleep, keeps the test
+        // deterministic where timers are coarse (Windows sleeps >= ~1 ms).
+        for _ in 0..3 {
+            let mut wait = Box::pin(backend.changed());
             assert!(
-                tokio::time::Instant::now() < deadline,
-                "the file copy was lost after {dropped_waits} dropped waits"
+                futures::poll!(wait.as_mut()).is_pending(),
+                "packing 8 MiB must outlast one poll for this test to mean anything"
             );
-            tokio::select! {
-                biased;
-                change = backend.changed() => break change.unwrap().expect("a change"),
-                // the service's ticker
-                _ = tokio::time::sleep(Duration::from_micros(500)) => dropped_waits += 1,
-            }
-        };
-        assert!(
-            dropped_waits > 0,
-            "packing must outlast a tick for this test to mean anything"
-        );
+            drop(wait);
+            assert!(backend.packing.is_some(), "the dropped wait lost the copy");
+        }
+
+        let copy = tokio::time::timeout(Duration::from_secs(20), backend.changed())
+            .await
+            .expect("the file copy was lost after dropped waits")
+            .unwrap()
+            .expect("a change");
         let entries = files::decode(copy.get(Format::Files).expect("the files")).unwrap();
         assert_eq!(entries[0].data.as_ref().map(Vec::len), Some(8 << 20));
     }

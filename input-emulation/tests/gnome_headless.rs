@@ -388,9 +388,21 @@ async fn the_cursor_reappears_with_the_first_movement_after_a_return() {
                 show_delays[show_delays.len() / 2],
                 show_delays.last().unwrap()
             );
+            // The extension's fallback poll runs every 50 ms: a show that
+            // waited for it would have a median near 25 ms, so the median is
+            // what tells "with the first movement" from "on the next tick".
+            // Locally every round is under ~10 ms; a shared CI runner
+            // sometimes stalls the whole session for one round (hides too,
+            // seen at 145 ms), which must not fail the test - only a lag a
+            // hand would feel does.
+            let median = show_delays[show_delays.len() / 2];
+            assert!(
+                median <= Duration::from_millis(15),
+                "the cursor took a median {median:?} to reappear after the mouse moved"
+            );
             let worst = *show_delays.last().unwrap();
             assert!(
-                worst <= Duration::from_millis(15),
+                worst <= Duration::from_millis(100),
                 "the cursor took up to {worst:?} to reappear after the mouse moved"
             );
             stop(&bus, &session).await;
