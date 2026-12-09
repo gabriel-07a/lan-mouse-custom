@@ -59,6 +59,9 @@ allow = [
     "CC0-1.0",
     "MPL-2.0",
     "Unlicense",
+    # webpki-roots (via ureq, the GUI's in-app updates): Mozilla's root CA
+    # list as data; a permissive data license with no copyleft terms.
+    "CDLA-Permissive-2.0",
 ]
 
 [licenses.private]
