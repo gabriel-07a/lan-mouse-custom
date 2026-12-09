@@ -286,7 +286,16 @@ where
         .build()?;
 
     // run async event loop
-    Ok(runtime.block_on(LocalSet::new().run_until(f))?)
+    let local = LocalSet::new();
+    let result = runtime.block_on(local.run_until(f));
+    // Local tasks still pending (the logind sleep watcher) are dropped with
+    // the set: inside the runtime, because a drop may spawn (a zbus signal
+    // stream spawns its D-Bus unsubscribe) and spawning outside one panics.
+    {
+        let _context = runtime.enter();
+        drop(local);
+    }
+    Ok(result?)
 }
 
 #[cfg(feature = "gpui")]
@@ -627,5 +636,51 @@ mod shutdown_tests {
             start.elapsed()
         );
         assert!(matches!(child.try_wait(), Ok(Some(_))));
+    }
+}
+
+#[cfg(test)]
+mod run_async_tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use super::run_async;
+
+    /// 0: not dropped yet, 1: dropped inside the runtime, 2: outside it.
+    static DROPPED: AtomicU8 = AtomicU8::new(0);
+
+    /// What a zbus `SignalStream` does when dropped: spawn its unsubscribe,
+    /// which panics outside a runtime. (tokio catches a panic while it drops
+    /// a task, so the test checks the condition rather than the panic.)
+    struct SpawnsOnDrop;
+
+    impl Drop for SpawnsOnDrop {
+        fn drop(&mut self) {
+            let inside = tokio::runtime::Handle::try_current().is_ok();
+            DROPPED.store(if inside { 1 } else { 2 }, Ordering::SeqCst);
+            if inside {
+                tokio::spawn(async {});
+            }
+        }
+    }
+
+    /// A local task still pending when the service returns (the logind
+    /// sleep watcher) is dropped inside the runtime, so a drop that spawns
+    /// does not panic. Every daemon stop on Linux panicked this way.
+    #[test]
+    fn a_pending_local_task_is_dropped_inside_the_runtime_at_exit() {
+        let result = run_async(async {
+            tokio::task::spawn_local(async {
+                let _held = SpawnsOnDrop;
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            Ok::<(), std::io::Error>(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            DROPPED.load(Ordering::SeqCst),
+            1,
+            "the pending task must be dropped inside the runtime"
+        );
     }
 }
