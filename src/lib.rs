@@ -20,6 +20,7 @@ mod edge_map;
 mod emergency_release;
 mod emulation;
 pub mod emulation_test;
+mod handoff;
 mod handoff_stats;
 mod handoff_trace;
 mod latency;

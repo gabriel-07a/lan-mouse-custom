@@ -499,14 +499,18 @@ fn a_discrete_flush_does_not_end_the_handoff_burst_window() {
 /// run.
 #[test]
 fn the_handoff_uses_a_bounded_residual_filter_not_a_timed_settle() {
-    let capture = include_str!("../../src/capture.rs");
+    let capture = concat!(
+        include_str!("../../src/capture.rs"),
+        include_str!("../../src/handoff/outgoing.rs")
+    );
     assert!(
         !capture.contains("ENTER_MOTION_SETTLE"),
         "a timed motion settle after Begin must not be reintroduced: it drops the first \
          forward motion (the reported cursor stick at the shared edge)"
     );
     assert!(
-        capture.contains("residual_reverse_px = Some(HANDOFF_RESIDUAL_MAX_PX)"),
+        capture.contains("self.guard.arm(handoff_began")
+            && capture.contains("remaining_px: HANDOFF_RESIDUAL_MAX_PX"),
         "a new outgoing capture must arm the reverse-residual filter"
     );
     let px = parse_rust_f64_const(capture, "HANDOFF_RESIDUAL_MAX_PX")
@@ -524,7 +528,7 @@ fn parse_rust_f64_const(source: &str, name: &str) -> Option<f64> {
     let line = source
         .lines()
         .map(str::trim)
-        .find(|line| line.starts_with(&prefix))?;
+        .find(|line| line.trim_start_matches("pub(crate) ").starts_with(&prefix))?;
     let value = line.split_once('=')?.1.trim().trim_end_matches(';');
     value.replace('_', "").parse().ok()
 }

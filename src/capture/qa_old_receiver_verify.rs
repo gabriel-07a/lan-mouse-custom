@@ -169,12 +169,11 @@ mod replay {
     /// expired (the 250 ms bounded escape).
     fn replay_expire_reverse_guard(task: &mut CaptureTask) {
         assert!(
-            task.handoff_inward_px.is_some(),
+            task.guard.armed().map(|a| a.inward_px).is_some(),
             "precondition: the position-aware guard must be armed after Begin"
         );
-        let past = Some(Instant::now() - Duration::from_millis(1));
-        task.reverse_guard_until = past;
-        task.handoff_leading_until = past;
+        task.guard
+            .hold_until(Instant::now() - Duration::from_millis(1));
     }
 
     /// The pointer motions the source actually forwarded, in send order.
@@ -750,14 +749,17 @@ fn a_first_forward_delta_moves_every_old_receiver_edge_inward_without_returning(
 /// unbounded suppression would make the report pass but the cursor stick.
 #[test]
 fn the_handoff_guard_is_bounded_and_reverse_only() {
-    let source = include_str!("../../src/capture.rs");
+    let source = concat!(
+        include_str!("../../src/capture.rs"),
+        include_str!("../../src/handoff/outgoing.rs")
+    );
     assert!(
         !source.contains("ENTER_MOTION_SETTLE"),
         "a timed all-motion settle must not return: it is the reported stutter"
     );
 
     assert!(
-        source.contains("reverse_guard_until"),
+        source.contains("window_until"),
         "the reverse guard must stay deadline-based (fixed window from Begin)"
     );
 

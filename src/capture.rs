@@ -15,6 +15,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
+use crate::handoff::outgoing::{EnterState, EnterTick, ResidualGuard, Verdict};
 use crate::handoff_trace;
 use crate::{
     coalesce::MotionCoalescer,
@@ -531,121 +532,6 @@ const ENTER_PAIR_THROTTLE: Duration = Duration::from_millis(5);
 const DISCRETE_SEND_BUDGET: Duration = Duration::from_millis(15);
 /// Give up on a peer that never acknowledges `Enter` and release the grab.
 const ENTER_TIMEOUT: Duration = Duration::from_secs(2);
-/// Nominal reverse-distance bound reported by the hand-off trace, in logical px.
-///
-/// Crossing a barrier is not instantaneous: the capture backend delivers the
-/// compositor's pointer warp (back into the source screen) and the touchpad's
-/// backswing before the motion that continues the crossing. On the receiver
-/// those deltas point out of its entry edge, so forwarding them makes it hand
-/// control straight back (enter/leave ping-pong). The observed activation warps
-/// are not small: single deltas of ~63 px and backswing bursts totaling
-/// ~35-50 px exist, and forwarding any of them used to look like a deliberate
-/// hand-back. Suppression is therefore decided by the fixed
-/// [`HANDOFF_REVERSE_GUARD`] window alone; this constant only seeds the
-/// `remaining_px` field carried by `capture.reverse_motion_dropped` (it
-/// saturates at 0 and no longer ends the guard).
-const HANDOFF_RESIDUAL_MAX_PX: f64 = 32.0;
-/// How long after `Begin` the hand-off suppresses reverse pointer motion.
-///
-/// The receiver is most sensitive to an outward push right after it entered: a
-/// release 0.2.18 receiver parks the cursor on the entry edge and hands control
-/// back as soon as the tracked pointer is pushed ~3 px past it. The touchpad's
-/// backswing can arrive *after* the first forward delta, so a guard that stopped
-/// at the first forward delta still leaked those residuals and kept the
-/// enter/leave churn going. The window is fixed from `Begin` (it is not extended
-/// by dropped deltas) so a held reverse gesture can never keep the filter alive,
-/// and it drops *only* reverse deltas: forward motion is always forwarded
-/// immediately, with no timed settle on all motion (which felt like the cursor
-/// sticking at the edge). A genuine hand-back is delayed by at most this window,
-/// never lost.
-///
-/// This constant stays the fixed-window part of the guard and its telemetry
-/// deadline; the position-aware extension below is what decides when the guard
-/// ends early (pointer clearly inward) or must keep running (late residual that
-/// arrives after the fixed window while the pointer is still at the edge).
-const HANDOFF_REVERSE_GUARD: Duration = Duration::from_millis(60);
-/// Logical-px band next to the entry edge where reverse motion is still
-/// activation residual, not a deliberate hand-back.
-///
-/// The source integrates only the deltas it actually forwarded, so this is the
-/// best estimate of how far the receiver cursor has moved inside its screen.
-/// While the tracked displacement is below this band the receiver cursor is
-/// still parked next to its entry edge, where the residual (compositor warp /
-/// touchpad backswing) is indistinguishable from a return push and immediately
-/// hands control back - so reverse deltas stay suppressed. Once the pointer has
-/// moved clearly inward the band is cleared for the rest of the hand-off and
-/// reverse motion is user intent again.
-///
-/// The band is wider than the largest observed *leading forward* delta
-/// (12.39 px) so the post-forward backswing is still suppressed, and small
-/// enough that a user working on the remote screen clears it immediately.
-const HANDOFF_ENTRY_BAND_PX: f64 = 16.0;
-/// Upper bound of the position-aware guard, measured from `Begin`.
-///
-/// The bound is a safety escape, not the decision: it keeps a user who wants to
-/// hand control back immediately from being blocked by a held near-edge reverse
-/// gesture. Trace evidence (2026-11-26, the user's desk and the QA corpus in
-/// `src/qa/handoff_old_receiver.rs`): every activation residual arrived within
-/// 7 ms of `Begin` (single warps of 9-83 px at 0.2 ms; bursts up to 34.9 px by
-/// 7 ms). What the old 250 ms bound dropped after that were deliberate returns
-/// (13-38 deltas, 91-473 px swallowed over 100-250 ms: the cursor "stuck" at
-/// the border). 80 ms (60 ms for the fixed window) covers every residual of
-/// the corpus, including the synthetic old-receiver sequence with reverse
-/// deltas at 40-50 ms, while a deliberate return waits at most 80 ms.
-const HANDOFF_POSITION_GUARD: Duration = Duration::from_millis(80);
-/// Most reverse deltas dropped as the activation burst before the first
-/// forward delta (the burst is at most two deltas in every trace and in the
-/// desk simulator's GNOME personality).
-const ACTIVATION_BURST_MAX_DELTAS: u8 = 3;
-
-/// The activation residual recognised by its shape instead of a clock, used
-/// when the receiver advertises `ENTRY_GUARDED` (it decides returns by
-/// position alone, with no settling time of its own).
-///
-/// Every observed residual has the same structure: a reverse burst produced
-/// by the activation itself, before any forward motion (compositor warp), and
-/// a single reverse backswing right after the first forward delta (touchpad /
-/// pointer recoil). Counting *events* makes the guard independent of the
-/// mouse report rate - at 125 Hz the backswing arrives 8 ms after the forward
-/// delta, at 1000 Hz after 1 ms - and nothing waits on time: a deliberate
-/// quick return loses at most that one backswing-sized delta.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ResidualShape {
-    /// A forward delta has been forwarded since `Begin`.
-    forwarded: bool,
-    /// Reverse deltas dropped as the activation burst.
-    burst_dropped: u8,
-    /// The post-forward backswing was dropped.
-    backswing_dropped: bool,
-}
-
-impl ResidualShape {
-    /// Whether the next reverse delta still fits the residual shape.
-    fn drops_reverse(&self) -> bool {
-        if self.forwarded {
-            !self.backswing_dropped
-        } else {
-            self.burst_dropped < ACTIVATION_BURST_MAX_DELTAS
-        }
-    }
-
-    fn on_dropped_reverse(&mut self) {
-        if self.forwarded {
-            self.backswing_dropped = true;
-        } else {
-            self.burst_dropped += 1;
-        }
-    }
-
-    fn on_forward(&mut self) {
-        self.forwarded = true;
-    }
-
-    /// The whole residual shape has passed: reverse motion is user intent.
-    fn settled(&self) -> bool {
-        !self.drops_reverse()
-    }
-}
 /// How long after a remote peer starts driving this machine an incoming
 /// (`EnterOnly`) capture begin is treated as settling jitter instead of a local
 /// take-back request.
@@ -710,86 +596,6 @@ macro_rules! debounce {
     };
 }
 
-/// Handoff state for the `Enter`/`Ack` exchange.
-///
-/// The capturing side picks a new serial for every capture session and
-/// retransmits `Enter` until the peer echoes the serial back in `Ack`.
-/// Kept as a small standalone type so the state machine can be tested
-/// without a live capture backend.
-#[derive(Debug, Default)]
-struct EnterState {
-    serial: u32,
-    awaiting_ack: Option<u32>,
-    deadline: Option<Instant>,
-    last_sent: Option<Instant>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EnterTick {
-    /// No `Enter` in flight, or the retry interval has not elapsed yet.
-    Idle,
-    /// An `Enter` is in flight and due for retransmission.
-    Retransmit,
-    /// The peer never acknowledged in time.
-    GiveUp,
-}
-
-impl EnterState {
-    /// Start a new capture session with a fresh serial.
-    fn begin(&mut self, now: Instant, timeout: Duration) {
-        self.serial = self.serial.wrapping_add(1);
-        self.awaiting_ack = Some(self.serial);
-        self.deadline = Some(now + timeout);
-        self.last_sent = Some(now);
-    }
-
-    fn serial(&self) -> u32 {
-        self.serial
-    }
-
-    fn awaiting_ack(&self) -> Option<u32> {
-        self.awaiting_ack
-    }
-
-    /// Mark the session as acknowledged if `serial` is the one in flight.
-    fn ack(&mut self, serial: u32) -> bool {
-        if self.awaiting_ack == Some(serial) {
-            self.awaiting_ack = None;
-            self.deadline = None;
-            self.last_sent = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn tick(&mut self, now: Instant, retry_interval: Duration) -> EnterTick {
-        if self.awaiting_ack.is_none() {
-            return EnterTick::Idle;
-        }
-        match self.deadline {
-            Some(deadline) if now >= deadline => EnterTick::GiveUp,
-            _ => {
-                let due = self
-                    .last_sent
-                    .is_none_or(|last| now.saturating_duration_since(last) >= retry_interval);
-                if due {
-                    self.last_sent = Some(now);
-                    EnterTick::Retransmit
-                } else {
-                    EnterTick::Idle
-                }
-            }
-        }
-    }
-
-    fn reset(&mut self) {
-        self.awaiting_ack = None;
-        self.deadline = None;
-        self.last_sent = None;
-    }
-}
-
 struct CaptureTask {
     /// see [`LastInjected`]
     last_injected: LastInjected,
@@ -806,44 +612,8 @@ struct CaptureTask {
     /// Normalised crossing coordinate along the entry edge for the current
     /// hand-off (`BeginAt`); reused by retries and repair `EnterAt` events.
     enter_along: Option<f32>,
-    /// Reverse-distance telemetry of the active hand-off guard, in logical px.
-    /// `None` means no hand-off residual filter is active.
-    ///
-    /// The edge activation usually includes the compositor's pointer warp and
-    /// the push's backswing, both pointing back into the source screen.
-    /// Forwarding them makes the receiver see an outward motion at its entry
-    /// edge and immediately hand control back (the capture enter/leave
-    /// ping-pong). The filter drops reverse deltas while the tracked pointer is
-    /// still inside the entry band (see [`Self::handoff_inward_px`]); observed
-    /// warps exceed the nominal [`HANDOFF_RESIDUAL_MAX_PX`] in a single delta, so
-    /// this value is trace telemetry only: it starts at the nominal bound and
-    /// saturates at 0. The guard stays armed across forward deltas: old
-    /// receivers still return on the backswing that follows the crossing
-    /// motion.
-    residual_reverse_px: Option<f64>,
-    /// Deadline for the fixed-window part of the reverse-only hand-off guard;
-    /// `None` while no guard is armed. Armed together with
-    /// [`Self::residual_reverse_px`] on `Begin`. Kept as telemetry (the trace
-    /// reports how much of the old fixed window is left); the actual decision
-    /// is the position-aware pair below.
-    reverse_guard_until: Option<Instant>,
-    /// Tracked inward displacement (logical px) of the receiver cursor from the
-    /// entry edge, integrated from the deltas the source actually forwarded.
-    /// `Some` while the hand-off leading-residual filter is active, `None` once
-    /// the pointer has clearly moved inward or the guard bounded out.
-    ///
-    /// Positive values are inside the remote screen; the receiver parks its
-    /// absolute pointer on the entry edge, so while this stays below
-    /// [`HANDOFF_ENTRY_BAND_PX`] a reverse delta is activation residual, not
-    /// the user asking for the capture back.
-    handoff_inward_px: Option<f64>,
-    /// Upper bound of the position-aware part of the guard. Armed on `Begin`,
-    /// cleared early once the pointer is clearly inward, or when the bound
-    /// expires so a held reverse gesture can never be blocked indefinitely.
-    handoff_leading_until: Option<Instant>,
-    /// Shape-based residual guard for a receiver with `ENTRY_GUARDED`; `None`
-    /// uses the timed windows an older receiver needs.
-    residual_shape: Option<ResidualShape>,
+    /// filters the activation residual of the current hand-off
+    guard: ResidualGuard,
     /// When the current hand-off began; used to log the first motion latency
     /// (debug only).
     handoff_begin_at: Option<Instant>,
@@ -938,11 +708,7 @@ impl CaptureTask {
             conn: parts.conn,
             enter: EnterState::default(),
             enter_along: None,
-            residual_reverse_px: None,
-            reverse_guard_until: None,
-            handoff_inward_px: None,
-            residual_shape: None,
-            handoff_leading_until: None,
+            guard: ResidualGuard::default(),
             handoff_begin_at: None,
             trace_window_until: None,
             trace_last_motion: None,
@@ -1939,22 +1705,13 @@ impl CaptureTask {
             {
                 self.drop_motion_until = Some(handoff_began + PUSHED_MOTION_DROP);
             }
-            self.residual_reverse_px = Some(HANDOFF_RESIDUAL_MAX_PX);
             // A receiver of this build decides returns by position alone, so
             // only the physical activation residual needs filtering here, by
             // its shape: no timed window at all.
             let guarded_receiver = self
                 .conn
                 .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
-            self.residual_shape = guarded_receiver.then(ResidualShape::default);
-            let (fixed_guard, position_guard) = if guarded_receiver {
-                (Duration::ZERO, Duration::ZERO)
-            } else {
-                (HANDOFF_REVERSE_GUARD, HANDOFF_POSITION_GUARD)
-            };
-            self.reverse_guard_until = Some(handoff_began + fixed_guard);
-            self.handoff_inward_px = Some(0.0);
-            self.handoff_leading_until = Some(handoff_began + position_guard);
+            self.guard.arm(handoff_began, guarded_receiver);
             self.handoff_begin_at = Some(handoff_began);
             self.flush_handoff_window();
             input_capture::take_input_queue_delay_ms();
@@ -2026,125 +1783,45 @@ impl CaptureTask {
             other => other,
         };
 
-        // Crossing an edge is not instantaneous: right after `Begin` the
-        // capture backend delivers the compositor's pointer warp and the
-        // touchpad's backswing, both pointing back into the source screen. On
-        // the receiver they are an outward push at its entry edge and hand
-        // control straight back (the enter/leave ping-pong).
-        //
-        // The decision is position-aware: the source integrates the deltas it
-        // actually forwarded into [`Self::handoff_inward_px`], the estimated
-        // inward displacement of the receiver cursor from the entry edge. While
-        // that estimate is below [`HANDOFF_ENTRY_BAND_PX`] the cursor is still
-        // parked next to the edge, where an outward push is indistinguishable
-        // from activation residual (observed warps reach 63 px in a single
-        // delta), so reverse deltas are dropped. Once the pointer has clearly
-        // moved inside, reverse motion is the user's deliberate hand-back and
-        // is forwarded immediately - even before any timer expired.
-        //
-        // The bounded filter ([`HANDOFF_POSITION_GUARD`]) keeps a held reverse
-        // gesture from being blocked: an intentional hand-back passes at worst
-        // 250 ms after `Begin`, never lost. The fixed
-        // [`HANDOFF_REVERSE_GUARD`] window stays armed next to it as the
-        // bounded telemetry deadline that the trace reports.
-        //
-        // Forward deltas are never delayed or dropped by the filter (a timed
-        // settle on all motion felt like the cursor sticking at the edge): they
-        // are the crossing motion that moves the receiver cursor inward.
-        //
-        // The window is the only decision in the superseded guard; it is kept
-        // here as that telemetry deadline only. Suppression telemetry
-        // (`remaining_px`) is still seeded with [`HANDOFF_RESIDUAL_MAX_PX`] and
-        // saturates at 0: dropped deltas never extend the filter.
-        if let Some(inward_px) = self.handoff_inward_px {
-            let now = Instant::now();
-            let fixed_window = self.reverse_guard_until.is_some_and(|until| now < until);
-            let position_guard = self.handoff_leading_until.is_some_and(|until| now < until);
-            let near_edge = inward_px < HANDOFF_ENTRY_BAND_PX;
-            let guarding = match self.residual_shape {
-                Some(shape) => !shape.settled(),
-                None => fixed_window || position_guard,
+        // The activation residual right after a crossing must not reach the
+        // peer (see [`ResidualGuard`]).
+        if self.guard.armed().is_some() {
+            let outward_px = match event {
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) => Some(
+                    self.get_pos(handle)
+                        .map(|pos| handoff_outward_px(pos, dx, dy))
+                        .unwrap_or(0.0),
+                ),
+                _ => None,
             };
-            if near_edge && guarding {
+            if let Verdict::Drop(dropped) = self.guard.on_event(Instant::now(), outward_px) {
                 if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
                     dx, dy, ..
                 })) = event
                 {
-                    let reverse_px = self
-                        .get_pos(handle)
-                        .map(|pos| handoff_outward_px(pos, dx, dy))
-                        .unwrap_or(0.0);
-                    if reverse_px > 0.0
-                        && self
-                            .residual_shape
-                            .is_none_or(|shape| shape.drops_reverse())
-                    {
-                        if let Some(shape) = self.residual_shape.as_mut() {
-                            shape.on_dropped_reverse();
-                        }
-                        // Reverse residual while the receiver cursor is still
-                        // next to its entry edge: suppress the whole delta,
-                        // however large. The remaining distance is trace
-                        // telemetry only and saturates at 0.
-                        let remaining_px = self.residual_reverse_px.unwrap_or(0.0);
-                        let left_px = (remaining_px - reverse_px).max(0.0);
-                        self.residual_reverse_px = Some(left_px);
-                        // The filter started when the tracked displacement was
-                        // armed (`Begin`); report progress for the trace.
-                        let begin = self.handoff_begin_at.unwrap_or(now);
-                        let guard_remaining_us = self
-                            .handoff_leading_until
-                            .map(|until| until.saturating_duration_since(now).as_micros())
-                            .unwrap_or_default();
-                        handoff_trace::event(
-                            "controller",
-                            "capture.reverse_motion_dropped",
-                            Some(self.enter.serial()),
-                            Some(&format!("client {handle}")),
-                            &[
-                                ("dx", dx.to_string()),
-                                ("dy", dy.to_string()),
-                                ("remaining_px", left_px.to_string()),
-                                (
-                                    "inward_px",
-                                    self.handoff_inward_px.unwrap_or(inward_px).to_string(),
-                                ),
-                                (
-                                    "elapsed_us",
-                                    now.saturating_duration_since(begin).as_micros().to_string(),
-                                ),
-                                ("guard_remaining_us", guard_remaining_us.to_string()),
-                                (
-                                    "window_remaining_us",
-                                    self.reverse_guard_until
-                                        .map(|until| {
-                                            until.saturating_duration_since(now).as_micros()
-                                        })
-                                        .unwrap_or_default()
-                                        .to_string(),
-                                ),
-                            ],
-                        );
-                        return Ok(());
-                    }
-                    // Forward motion is always forwarded immediately; integrate
-                    // it into the tracked inward displacement. Lateral motion
-                    // does not change the distance from the edge.
-                    if reverse_px < 0.0 {
-                        if let Some(shape) = self.residual_shape.as_mut() {
-                            shape.on_forward();
-                        }
-                    }
-                    self.handoff_inward_px = Some(inward_px + (-reverse_px).max(0.0));
+                    handoff_trace::event(
+                        "controller",
+                        "capture.reverse_motion_dropped",
+                        Some(self.enter.serial()),
+                        Some(&format!("client {handle}")),
+                        &[
+                            ("dx", dx.to_string()),
+                            ("dy", dy.to_string()),
+                            ("remaining_px", dropped.remaining_px.to_string()),
+                            ("inward_px", dropped.inward_px.to_string()),
+                            ("elapsed_us", dropped.elapsed.as_micros().to_string()),
+                            (
+                                "guard_remaining_us",
+                                dropped.guard_remaining.as_micros().to_string(),
+                            ),
+                            (
+                                "window_remaining_us",
+                                dropped.window_remaining.as_micros().to_string(),
+                            ),
+                        ],
+                    );
                 }
-            } else {
-                // Hand-off settled: the pointer is clearly inward (or the
-                // bounded filter expired). Reverse motion passes from now on.
-                self.handoff_inward_px = None;
-                self.handoff_leading_until = None;
-                self.residual_reverse_px = None;
-                self.reverse_guard_until = None;
-                self.residual_shape = None;
+                return Ok(());
             }
         }
 
@@ -2547,13 +2224,8 @@ impl CaptureTask {
         self.disconnected_since = None;
         self.state = State::WaitingForAck;
         self.enter.reset();
-        // The hand-off is over: drop the leading-residual filter state so a
-        // later session starts from a clean estimate.
-        self.residual_reverse_px = None;
-        self.reverse_guard_until = None;
-        self.handoff_inward_px = None;
-        self.handoff_leading_until = None;
-        self.residual_shape = None;
+        // The hand-off is over: a later session starts from a clean estimate.
+        self.guard.clear();
 
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
@@ -2724,78 +2396,6 @@ impl<T> Drop for DropGuard<T> {
 mod enter_state_tests {
     use super::*;
 
-    const TIMEOUT: Duration = Duration::from_millis(100);
-    const RETRY: Duration = Duration::from_millis(35);
-
-    #[test]
-    fn begin_increments_the_serial() {
-        let mut state = EnterState::default();
-        let now = Instant::now();
-        assert_eq!(state.serial(), 0);
-        assert_eq!(state.tick(now, RETRY), EnterTick::Idle);
-
-        state.begin(now, TIMEOUT);
-        assert_eq!(state.serial(), 1);
-        assert_eq!(state.awaiting_ack(), Some(1));
-        assert_eq!(state.tick(now, RETRY), EnterTick::Idle);
-        assert_eq!(state.tick(now + RETRY, RETRY), EnterTick::Retransmit);
-
-        state.begin(now, TIMEOUT);
-        assert_eq!(state.serial(), 2);
-        assert_eq!(state.awaiting_ack(), Some(2));
-    }
-
-    #[test]
-    fn serial_wraps_around() {
-        let mut state = EnterState {
-            serial: u32::MAX,
-            ..Default::default()
-        };
-        state.begin(Instant::now(), TIMEOUT);
-        assert_eq!(state.serial(), 0);
-    }
-
-    #[test]
-    fn ack_matches_only_the_in_flight_serial() {
-        let mut state = EnterState::default();
-        let now = Instant::now();
-        state.begin(now, TIMEOUT);
-
-        assert!(!state.ack(0), "stale serial must be ignored");
-        assert_eq!(state.awaiting_ack(), Some(1));
-        assert!(state.ack(1));
-        assert_eq!(state.awaiting_ack(), None);
-        assert_eq!(state.tick(now + RETRY, RETRY), EnterTick::Idle);
-    }
-
-    #[test]
-    fn tick_retransmits_after_interval_until_the_deadline_then_gives_up() {
-        let mut state = EnterState::default();
-        let now = Instant::now();
-        state.begin(now, TIMEOUT);
-
-        assert_eq!(
-            state.tick(now + Duration::from_millis(10), RETRY),
-            EnterTick::Idle
-        );
-        assert_eq!(
-            state.tick(now + RETRY, RETRY),
-            EnterTick::Retransmit,
-            "due once retry interval elapsed"
-        );
-        assert_eq!(
-            state.tick(now + RETRY + Duration::from_millis(10), RETRY),
-            EnterTick::Idle,
-            "not due again before another retry interval"
-        );
-        assert_eq!(
-            state.tick(now + TIMEOUT, RETRY),
-            EnterTick::GiveUp,
-            "deadline is inclusive"
-        );
-        assert_eq!(state.tick(now + TIMEOUT * 2, RETRY), EnterTick::GiveUp);
-    }
-
     #[test]
     fn adaptive_retry_interval_clamps_to_bounds() {
         assert_eq!(adaptive_enter_retry_interval(None), ENTER_RETRY_DEFAULT);
@@ -2805,29 +2405,6 @@ mod enter_state_tests {
             Duration::from_millis(40)
         );
         assert_eq!(adaptive_enter_retry_interval(Some(80)), ENTER_RETRY_MAX);
-    }
-
-    #[test]
-    fn reset_clears_the_pending_handoff() {
-        let mut state = EnterState::default();
-        let now = Instant::now();
-        state.begin(now, TIMEOUT);
-        state.reset();
-        assert_eq!(state.awaiting_ack(), None);
-        assert_eq!(state.tick(now + TIMEOUT * 2, RETRY), EnterTick::Idle);
-        assert!(!state.ack(1), "a reset handoff cannot be acknowledged");
-        assert_eq!(state.serial(), 1, "the serial is not reused");
-    }
-
-    #[test]
-    fn a_new_session_after_reset_uses_the_next_serial() {
-        let mut state = EnterState::default();
-        let now = Instant::now();
-        state.begin(now, TIMEOUT);
-        state.reset();
-        state.begin(now, TIMEOUT);
-        assert_eq!(state.serial(), 2);
-        assert_eq!(state.awaiting_ack(), Some(2));
     }
 
     #[test]
@@ -2926,6 +2503,7 @@ mod enter_state_tests {
 mod capture_handle_tests {
     use super::*;
     use crate::client::ClientManager;
+    use crate::handoff::outgoing::{ACTIVATION_BURST_MAX_DELTAS, HANDOFF_RESIDUAL_MAX_PX};
 
     fn certificate() -> webrtc_dtls::crypto::Certificate {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -3301,7 +2879,8 @@ mod capture_handle_tests {
             .expect("begin");
         // Keep the guard window wide so the assertion does not race test
         // scheduling; the real 200 ms value is pinned in a separate test.
-        task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, -2.0, 0.0).await;
 
@@ -3311,7 +2890,7 @@ mod capture_handle_tests {
             "the first forward motion must be forwarded without any settle window"
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX),
             "a forward delta must not disarm the reverse guard: an old receiver \
              returns on the backswing that arrives after the crossing motion"
@@ -3337,7 +2916,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
 
         // Back into the source screen: on the receiver these point out of its
         // entry edge and trigger an immediate LeaveAt.
@@ -3350,7 +2930,7 @@ mod capture_handle_tests {
             sent.borrow()
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 14.0),
             "the suppressed distance must be tracked"
         );
@@ -3363,7 +2943,7 @@ mod capture_handle_tests {
             "forward motion after the residual burst must be forwarded"
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 14.0),
             "forward motion neither consumes the reverse budget nor disarms the guard"
         );
@@ -3374,8 +2954,8 @@ mod capture_handle_tests {
     /// sleeping: the pointer never moved clearly inward.
     fn expire_handoff_filter(task: &mut CaptureTask) {
         let expired = Instant::now() - Duration::from_millis(1);
-        task.reverse_guard_until = Some(expired);
-        task.handoff_leading_until = Some(expired);
+        task.guard.hold_until(expired);
+        task.guard.hold_until(expired);
     }
 
     /// The touchpad backswing keeps producing reverse deltas *after* the
@@ -3397,9 +2977,7 @@ mod capture_handle_tests {
             .await
             .expect("begin");
         let pinned = Instant::now() + Duration::from_secs(60);
-        task.reverse_guard_until = Some(pinned);
-        let pinned_leading = Instant::now() + Duration::from_secs(60);
-        task.handoff_leading_until = Some(pinned_leading);
+        task.guard.hold_until(pinned);
 
         // The crossing motion is forwarded at once.
         send_pointer(&mut task, &mut capture, -3.0, 0.0).await;
@@ -3413,18 +2991,18 @@ mod capture_handle_tests {
             "reverse residuals after the first forward delta must stay suppressed"
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 10.0),
             "the post-forward residual distance must be tracked"
         );
         assert_eq!(
-            task.reverse_guard_until,
+            task.guard.armed().map(|a| a.window_until),
             Some(pinned),
             "dropped deltas must not extend the fixed hand-off window"
         );
         assert_eq!(
-            task.handoff_leading_until,
-            Some(pinned_leading),
+            task.guard.armed().map(|a| a.leading_until),
+            Some(pinned),
             "dropped deltas must not extend the position-aware bound either"
         );
 
@@ -3433,10 +3011,10 @@ mod capture_handle_tests {
         expire_handoff_filter(&mut task);
         send_pointer(&mut task, &mut capture, 5.0, 0.0).await;
         assert_eq!(sent_motions(&sent), vec![(-3.0, 0.0), (5.0, 0.0)]);
-        assert!(task.residual_reverse_px.is_none());
-        assert!(task.reverse_guard_until.is_none());
-        assert!(task.handoff_inward_px.is_none());
-        assert!(task.handoff_leading_until.is_none());
+        assert!(task.guard.armed().map(|a| a.remaining_px).is_none());
+        assert!(task.guard.armed().map(|a| a.window_until).is_none());
+        assert!(task.guard.armed().map(|a| a.inward_px).is_none());
+        assert!(task.guard.armed().map(|a| a.leading_until).is_none());
         capture.terminate().await.expect("terminate");
     }
 
@@ -3456,7 +3034,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, 4.0, 0.0).await;
         send_pointer(&mut task, &mut capture, -2.0, 0.0).await;
@@ -3469,7 +3048,7 @@ mod capture_handle_tests {
             "forward deltas must be forwarded immediately, reverse deltas dropped"
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 9.0)
         );
         capture.terminate().await.expect("terminate");
@@ -3493,7 +3072,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, 63.272, 0.0).await;
         assert!(
@@ -3501,7 +3081,7 @@ mod capture_handle_tests {
             "a single large activation warp must be suppressed inside the window"
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(0.0),
             "the trace distance saturates at 0 but the window keeps the guard armed"
         );
@@ -3719,7 +3299,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
 
         // Observed serial 2 shape: -17.96 residual + -16.94 warp (34.9 px),
         // expanded into per-event bursts around the old budget boundary.
@@ -3732,12 +3313,12 @@ mod capture_handle_tests {
             sent.borrow()
         );
         assert_eq!(
-            task.residual_reverse_px,
+            task.guard.armed().map(|a| a.remaining_px),
             Some(0.0),
             "a burst past the nominal bound saturates the trace distance"
         );
         assert!(
-            task.reverse_guard_until.is_some(),
+            task.guard.armed().map(|a| a.window_until).is_some(),
             "the guard is bounded by the window, not by accumulated distance"
         );
 
@@ -3751,9 +3332,9 @@ mod capture_handle_tests {
             vec![(20.0, 0.0)],
             "reverse motion after the bounded filter must be forwarded unchanged"
         );
-        assert!(task.residual_reverse_px.is_none());
-        assert!(task.reverse_guard_until.is_none());
-        assert!(task.handoff_inward_px.is_none());
+        assert!(task.guard.armed().map(|a| a.remaining_px).is_none());
+        assert!(task.guard.armed().map(|a| a.window_until).is_none());
+        assert!(task.guard.armed().map(|a| a.inward_px).is_none());
         capture.terminate().await.expect("terminate");
     }
 
@@ -3773,8 +3354,10 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
-        task.handoff_leading_until = Some(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
+        task.guard
+            .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, -3.0, 0.0).await;
         // A residual backswing right after the crossing is still guarded.
@@ -3789,7 +3372,7 @@ mod capture_handle_tests {
             vec![(-3.0, 0.0), (5.0, 0.0)],
             "a reverse delta after the bounded guard must be forwarded"
         );
-        assert!(task.residual_reverse_px.is_none());
+        assert!(task.guard.armed().map(|a| a.remaining_px).is_none());
         capture.terminate().await.expect("terminate");
     }
 
@@ -3819,13 +3402,19 @@ mod capture_handle_tests {
     async fn a_guarded_receiver_gets_the_shape_guard_without_any_window() {
         let (mut task, sent, mut capture) = guarded_receiver_task().await;
         let now = Instant::now();
-        for until in [task.reverse_guard_until, task.handoff_leading_until] {
+        for until in [
+            task.guard.armed().map(|a| a.window_until),
+            task.guard.armed().map(|a| a.leading_until),
+        ] {
             assert!(
                 until.is_none_or(|until| until <= now),
                 "no timed window may be armed for a guarded receiver"
             );
         }
-        assert_eq!(task.residual_shape, Some(ResidualShape::default()));
+        assert_eq!(
+            task.guard.armed().and_then(|a| a.shape),
+            Some(crate::handoff::outgoing::ResidualShape::default())
+        );
 
         // GNOME shape: activation burst, forward, post-forward backswing.
         send_pointer(&mut task, &mut capture, 2.0, 0.0).await;
@@ -3939,8 +3528,10 @@ mod capture_handle_tests {
             task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
                 .await
                 .expect("begin");
-            task.reverse_guard_until = Some(Instant::now() + Duration::from_secs(60));
-            task.handoff_leading_until = Some(Instant::now() + Duration::from_secs(60));
+            task.guard
+                .hold_until(Instant::now() + Duration::from_secs(60));
+            task.guard
+                .hold_until(Instant::now() + Duration::from_secs(60));
 
             let mut receiver = OldReceiverModel::default();
             let mut replayed = 0usize;
@@ -4023,7 +3614,8 @@ mod capture_handle_tests {
             // The fixed telemetry window expires (simulated), but the pointer
             // has not moved clearly inward; a late ~17 px activation warp
             // arrives.
-            task.reverse_guard_until = Some(Instant::now() - Duration::from_millis(1));
+            task.guard
+                .end_window(Instant::now() - Duration::from_millis(1));
             send_pointer(&mut task, &mut capture, -fwd_sign * 17.0, 0.0).await;
 
             assert_eq!(
@@ -4032,12 +3624,12 @@ mod capture_handle_tests {
                 "{pos:?}: a late reverse warp next to the edge must not be forwarded"
             );
             assert_eq!(
-                task.handoff_inward_px,
+                task.guard.armed().map(|a| a.inward_px),
                 Some(3.0),
                 "{pos:?}: the tracked inward displacement must be integrated from forwarded deltas"
             );
             assert!(
-                task.handoff_leading_until.is_some(),
+                task.guard.armed().map(|a| a.leading_until).is_some(),
                 "{pos:?}: the position-aware filter must still be armed"
             );
             capture.terminate().await.expect("terminate");
@@ -4070,7 +3662,7 @@ mod capture_handle_tests {
                 "{pos:?}: every forward delta must be forwarded immediately"
             );
             assert!(
-                task.handoff_inward_px.is_none(),
+                task.guard.armed().map(|a| a.inward_px).is_none(),
                 "{pos:?}: 60 px inward is clearly inside; the residual filter must disarm"
             );
 
@@ -4113,7 +3705,11 @@ mod capture_handle_tests {
             vec![(-12.390, 0.0)],
             "the crossing motion is forwarded; both reverse residuals are suppressed"
         );
-        let inward = task.handoff_inward_px.expect("filter still armed");
+        let inward = task
+            .guard
+            .armed()
+            .map(|a| a.inward_px)
+            .expect("filter still armed");
         assert!(
             (inward - 12.390).abs() < 1e-9,
             "the forwarded crossing motion must be integrated, got {inward}"
@@ -4285,38 +3881,6 @@ mod capture_handle_tests {
             "the new session's take-back must be reported"
         );
         capture.terminate().await.expect("terminate");
-    }
-
-    #[test]
-    fn the_reverse_guard_stays_short_and_small() {
-        // Runtime checks (not const-eval) keep clippy quiet.
-        assert_eq!(HANDOFF_REVERSE_GUARD.as_millis(), 60);
-        // The activation burst is at most two deltas in every trace.
-        assert!(
-            (2..=4).contains(&ACTIVATION_BURST_MAX_DELTAS),
-            "the activation burst bound must stay a few deltas"
-        );
-        let budget = HANDOFF_RESIDUAL_MAX_PX;
-        assert!(
-            budget.is_finite() && budget > 0.0 && budget <= 32.0,
-            "the reported reverse residual must stay small: {budget} px"
-        );
-        let band = HANDOFF_ENTRY_BAND_PX;
-        assert!(
-            band.is_finite() && (8.0..=24.0).contains(&band),
-            "the position-aware entry band must stay a few logical px: {band} px"
-        );
-        // Wider than the largest observed leading forward delta (12.39 px) so
-        // the post-forward backswing is still suppressed.
-        assert!(
-            band > 12.39,
-            "the band must cover the leading forward delta"
-        );
-        let position_guard = HANDOFF_POSITION_GUARD;
-        assert!(
-            position_guard > HANDOFF_REVERSE_GUARD && position_guard.as_millis() <= 300,
-            "the bounded position guard must stay short: {position_guard:?}"
-        );
     }
 
     /// Send one pointer motion for handle 7; the delta sign conventions are the

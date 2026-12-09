@@ -74,7 +74,10 @@ const HANDOFF_REVERSE_GUARD: Duration = Duration::from_millis(60);
 
 /// Source of the production guard, compiled into the test binary for the
 /// model/implementation parity check.
-const CAPTURE_SOURCE: &str = include_str!("../../src/capture.rs");
+const CAPTURE_SOURCE: &str = concat!(
+    include_str!("../../src/capture.rs"),
+    include_str!("../../src/handoff/outgoing.rs")
+);
 
 /// `input_capture::CaptureHandle` used by the coalescer contract test.
 const HANDLE: input_capture::CaptureHandle = 7;
@@ -1653,14 +1656,13 @@ fn harness_guard_model_matches_the_production_guard() {
         "const HANDOFF_RESIDUAL_MAX_PX: f64 = 32.0;",
         "const HANDOFF_REVERSE_GUARD: Duration = Duration::from_millis(60);",
         "fn handoff_outward_px(pos: Position, dx: f64, dy: f64) -> f64",
-        "reverse_guard_until: Option<Instant>",
-        "self.reverse_guard_until = Some(handoff_began + fixed_guard);",
+        "window_until: Instant",
+        "window_until: now + window,",
         "(HANDOFF_REVERSE_GUARD, HANDOFF_POSITION_GUARD)",
-        "self.residual_reverse_px = Some(HANDOFF_RESIDUAL_MAX_PX);",
-        // Final (task-7) window-only decision: the delta is dropped whole and
-        // only the *telemetry* saturates at 0.
-        "The window is the only decision",
-        "let left_px = (remaining_px - reverse_px).max(0.0);",
+        "remaining_px: HANDOFF_RESIDUAL_MAX_PX,",
+        "self.guard.arm(handoff_began, guarded_receiver);",
+        // The delta is dropped whole and only the *telemetry* saturates at 0.
+        "armed.remaining_px = (armed.remaining_px - outward_px).max(0.0);",
         "\"guard_remaining_us\"",
     ] {
         assert!(

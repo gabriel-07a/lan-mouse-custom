@@ -181,22 +181,22 @@ mod replay {
     /// 204.0-205.4 ms settling cluster from the trace.
     fn replay_expire_fixed_window_only(task: &mut CaptureTask) {
         assert!(
-            task.handoff_inward_px.is_some(),
+            task.guard.armed().map(|a| a.inward_px).is_some(),
             "precondition: the position-aware filter must be armed after Begin"
         );
-        task.reverse_guard_until = Some(Instant::now() - Duration::from_millis(1));
+        task.guard
+            .end_window(Instant::now() - Duration::from_millis(1));
     }
 
     /// Simulate both guard windows elapsing without sleeping: the fixed 200 ms
     /// telemetry window and the bounded position-aware filter.
     fn replay_expire_reverse_guard(task: &mut CaptureTask) {
         assert!(
-            task.handoff_inward_px.is_some(),
+            task.guard.armed().map(|a| a.inward_px).is_some(),
             "precondition: the position-aware filter must be armed after Begin"
         );
-        let past = Some(Instant::now() - Duration::from_millis(1));
-        task.reverse_guard_until = past;
-        task.handoff_leading_until = past;
+        task.guard
+            .hold_until(Instant::now() - Duration::from_millis(1));
     }
 
     /// The pointer motions the source actually forwarded, in send order.
@@ -1281,7 +1281,10 @@ fn reverse_delta(pos: input_capture::Position, px: f64) -> (f64, f64) {
 /// deadband must stay a few pixels so a real reverse still works.
 #[test]
 fn the_bidirectional_guard_and_deadband_stay_bounded() {
-    let capture = include_str!("../../src/capture.rs");
+    let capture = concat!(
+        include_str!("../../src/capture.rs"),
+        include_str!("../../src/handoff/outgoing.rs")
+    );
     assert!(
         !capture.contains("ENTER_MOTION_SETTLE"),
         "a timed all-motion settle must never return"
@@ -1293,7 +1296,7 @@ fn the_bidirectional_guard_and_deadband_stay_bounded() {
         "the EnterOnly re-entry gate must stay wired in the capture task"
     );
     assert!(
-        capture.contains("handoff_inward_px") && capture.contains("HANDOFF_ENTRY_BAND_PX"),
+        capture.contains("inward_px") && capture.contains("HANDOFF_ENTRY_BAND_PX"),
         "the source guard must stay position-aware"
     );
 
