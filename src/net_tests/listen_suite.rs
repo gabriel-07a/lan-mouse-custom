@@ -17,6 +17,11 @@ use crate::net_tests::{
 };
 
 const HANDSHAKE: Duration = Duration::from_secs(3);
+/// Wait for a handshake that must succeed. DTLS retransmits a lost flight
+/// after 1 s and then 2 s, so one datagram dropped on a loaded CI runner's
+/// loopback already takes a handshake past [`HANDSHAKE`]; that short bound
+/// stays for dials that must be refused, which wait it out in full.
+const ACCEPTED: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(600);
 
 fn run<F: std::future::Future<Output = ()>>(test: F) {
@@ -54,7 +59,7 @@ fn an_authorized_device_connects_and_is_heard() {
             .authorize(&peer)
             .start(cert("auth-listener"))
             .await;
-        let conn = dial(l.port, peer.clone(), HANDSHAKE)
+        let conn = dial(l.port, peer.clone(), ACCEPTED)
             .await
             .expect("handshake");
         let accepted = l
@@ -96,7 +101,7 @@ fn a_port_taken_at_startup_is_retried_until_free() {
         .expect("the freed port is taken within one retry period");
         assert_eq!(bound.expect("bound"), port);
 
-        let conn = dial(port, peer.clone(), HANDSHAKE)
+        let conn = dial(port, peer.clone(), ACCEPTED)
             .await
             .expect("peers get in once the port is bound");
         send(&conn, ProtoEvent::Ping).await;
@@ -263,7 +268,7 @@ fn kiosk_mode_refuses_everyone_silently_until_turned_off() {
         );
 
         *l.accept_incoming.write().unwrap() = true;
-        dial(l.port, peer, HANDSHAKE)
+        dial(l.port, peer, ACCEPTED)
             .await
             .expect("allowed again after kiosk mode");
         l.listener.terminate().await;
@@ -295,7 +300,7 @@ fn a_disconnected_device_retrying_is_refused_without_requests() {
             .write()
             .unwrap()
             .allow_reconnect(&fingerprint(&peer));
-        dial(l.port, peer, HANDSHAKE).await.expect("allowed again");
+        dial(l.port, peer, ACCEPTED).await.expect("allowed again");
         l.listener.terminate().await;
     });
 }
@@ -348,7 +353,7 @@ fn a_mouse_only_pairing_cannot_type() {
         }
         .start(cert("scoped-listener"))
         .await;
-        let conn = dial(l.port, cert("scoped-peer"), HANDSHAKE)
+        let conn = dial(l.port, cert("scoped-peer"), ACCEPTED)
             .await
             .expect("pairing accepts the device");
         send(
@@ -416,7 +421,7 @@ fn garbage_on_the_port_does_not_block_real_devices() {
                 loopback(l.port),
             )
             .await;
-        let conn = dial(l.port, peer, HANDSHAKE)
+        let conn = dial(l.port, peer, ACCEPTED)
             .await
             .expect("handshake after garbage");
         send(&conn, ProtoEvent::Ping).await;
@@ -436,7 +441,7 @@ fn undecodable_datagrams_do_not_end_the_session() {
             .authorize(&peer)
             .start(cert("undecodable-listener"))
             .await;
-        let conn = dial(l.port, peer, HANDSHAKE).await.expect("handshake");
+        let conn = dial(l.port, peer, ACCEPTED).await.expect("handshake");
         let junk: Vec<Vec<u8>> = vec![
             vec![0],                  // motion without its fields
             vec![4, 0, 0],            // truncated key
@@ -467,7 +472,7 @@ fn an_oversized_datagram_does_not_end_the_session() {
             .authorize(&peer)
             .start(cert("oversized-listener"))
             .await;
-        let conn = dial(l.port, peer, HANDSHAKE).await.expect("handshake");
+        let conn = dial(l.port, peer, ACCEPTED).await.expect("handshake");
         let big = vec![0x42; lan_mouse_proto::clipboard::MAX_CLIPBOARD_FRAME + 200];
         let _ = conn.send(&big).await;
         send(&conn, ProtoEvent::Ping).await;
@@ -487,14 +492,14 @@ fn a_reconnect_replaces_the_session_under_the_same_address() {
             .authorize(&peer)
             .start(cert("reconnect-listener"))
             .await;
-        let first = dial(l.port, peer.clone(), HANDSHAKE).await.expect("first");
+        let first = dial(l.port, peer.clone(), ACCEPTED).await.expect("first");
         let first_addr = l
             .expect("first accept", HANDSHAKE, |event| match event {
                 ListenEvent::Accept { addr, .. } => Some(*addr),
                 _ => None,
             })
             .await;
-        let second = dial(l.port, peer, HANDSHAKE).await.expect("second");
+        let second = dial(l.port, peer, ACCEPTED).await.expect("second");
         send(&second, ProtoEvent::Ping).await;
         let events = l.drain(QUIET).await;
         assert!(
@@ -528,7 +533,7 @@ fn a_local_disconnect_closes_the_transport() {
             .authorize(&peer)
             .start(cert("close-listener"))
             .await;
-        let conn = dial(l.port, peer.clone(), HANDSHAKE)
+        let conn = dial(l.port, peer.clone(), ACCEPTED)
             .await
             .expect("handshake");
         l.expect("accept", HANDSHAKE, |event| {
@@ -575,7 +580,7 @@ fn handshakes_are_capped_per_address_and_allow_again_lifts_the_cap() {
             .write()
             .unwrap()
             .grant_handshake_budget(Ipv4Addr::LOCALHOST.into());
-        dial(l.port, peer, HANDSHAKE)
+        dial(l.port, peer, ACCEPTED)
             .await
             .expect("the granted budget lets the device in");
         l.listener.terminate().await;
@@ -601,7 +606,7 @@ fn changing_the_port_moves_the_listener() {
             l.listener.port_changed().await.is_err(),
             "a taken port was accepted"
         );
-        dial(old, peer.clone(), HANDSHAKE)
+        dial(old, peer.clone(), ACCEPTED)
             .await
             .expect("the old port still works after a failed change");
         drop(busy);
@@ -609,7 +614,7 @@ fn changing_the_port_moves_the_listener() {
         let new = free_port();
         l.listener.request_port_change(new);
         assert_eq!(l.listener.port_changed().await.expect("port change"), new);
-        dial(new, peer.clone(), HANDSHAKE)
+        dial(new, peer.clone(), ACCEPTED)
             .await
             .expect("the new port accepts");
         assert!(
@@ -629,7 +634,7 @@ fn terminate_closes_everything() {
             .authorize(&peer)
             .start(cert("terminate-listener"))
             .await;
-        let conn = dial(l.port, peer.clone(), HANDSHAKE)
+        let conn = dial(l.port, peer.clone(), ACCEPTED)
             .await
             .expect("handshake");
         l.listener.terminate().await;
@@ -656,7 +661,7 @@ fn an_address_rule_adopts_only_matching_addresses() {
         .start(cert("rule-listener"))
         .await;
         let newcomer = cert("rule-peer");
-        dial(covered.port, newcomer.clone(), HANDSHAKE)
+        dial(covered.port, newcomer.clone(), ACCEPTED)
             .await
             .expect("the rule adopts the device");
         let adopted = covered
