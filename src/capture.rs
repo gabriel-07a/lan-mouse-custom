@@ -1492,6 +1492,10 @@ impl CaptureTask {
         Ok(())
     }
 
+    /// One captured event, in the order it is judged: local filters, the
+    /// incoming capture, a new hand-off, speed, the activation residual,
+    /// motion coalescing and finally the send. Each phase either passes the
+    /// event on or consumes it (`Ok(None)`).
     async fn handle_capture_event(
         &mut self,
         capture: &mut InputCapture,
@@ -1499,18 +1503,7 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         let (handle, mut event) = event;
         log::trace!("({handle}): {event:?}");
-        // The Windows backend stamps motion with the time its hook got it
-        // (diagnostics only): keep the stamp for the hand-off log and send
-        // the motion without it, as before.
-        let mut hook_stamp = None;
-        if stamps_with_service_clock(capture.backend()) {
-            if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, .. })) =
-                &mut event
-            {
-                hook_stamp = (*time != 0).then_some(*time);
-                *time = 0;
-            }
-        }
+        let hook_stamp = take_hook_stamp(capture, &mut event);
 
         // The capture may have been destroyed between the backend queueing the
         // event and this task consuming it (see get_pos); ignore stale events
@@ -1520,9 +1513,58 @@ impl CaptureTask {
             return Ok(());
         };
 
+        let Some(event) = self
+            .filter_local_event(capture, handle, capture_type, event)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        self.report_take_back(handle, capture_type, &event);
+
+        // enter only capture (for incoming connections)
+        if capture_type == CaptureType::EnterOnly {
+            return self.on_enter_only_event(capture, handle).await;
+        }
+
+        // activated a new client
+        if event.is_begin()
+            && !self.outgoing.is_active(handle)
+            && !self.begin_handoff(capture, handle, &event).await?
+        {
+            return Ok(());
+        }
+
+        let event = self.scale_motion(handle, event);
+
+        if self.residual_dropped(handle, &event) {
+            return Ok(());
+        }
+
+        let Some(event) = self
+            .coalesce_motion(capture, handle, event, hook_stamp)
+            .await?
+        else {
+            return Ok(());
+        };
+
+        self.send_captured(capture, handle, event).await
+    }
+
+    /// The filters that act on the event before any hand-off logic: local
+    /// activity, the begin of a pointer pushed back by a peer, the release
+    /// bind, drag ends, the emergency escape, the switch hotkey, a pushed
+    /// entry's motion, capabilities and injected lock keys.
+    async fn filter_local_event(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        capture_type: CaptureType,
+        event: CaptureEvent,
+    ) -> Result<Option<CaptureEvent>, CaptureError> {
         if matches!(event, CaptureEvent::LocalActivity) {
             self.on_local_activity(handle, capture_type);
-            return Ok(());
+            return Ok(None);
         }
 
         // While a peer drives this machine, a barrier begin on an outgoing
@@ -1541,13 +1583,13 @@ impl CaptureTask {
             // actual return hand-off is still driven by the emulation
             // EdgeReturn/Leave path.
             capture.release().await?;
-            return Ok(());
+            return Ok(None);
         }
 
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
             self.emergency.reset();
-            return self.release_capture(capture, None).await;
+            return self.release_capture(capture, None).await.map(|()| None);
         }
         if let CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
             button, state: 0, ..
@@ -1555,7 +1597,7 @@ impl CaptureTask {
         {
             if self.drag_released.remove(button) {
                 // the drag this release ends was already ended on this machine
-                return Ok(());
+                return Ok(None);
             }
             if self.outgoing.active().is_none() && capture_type == CaptureType::Default {
                 // The button went up in the moment a capture was being given
@@ -1565,7 +1607,7 @@ impl CaptureTask {
                     .send(ICaptureEvent::ReleaseLocalButtons(vec![*button]))
                     .ok()
                     .unwrap_or_default();
-                return Ok(());
+                return Ok(None);
             }
         }
         if let CaptureEvent::Input(input) = &event {
@@ -1575,11 +1617,11 @@ impl CaptureTask {
                 // escape is already off the pressed-key list, so the release
                 // below would not send it.
                 self.forward_key_release_now(input).await;
-                return self.release_capture(capture, None).await;
+                return self.release_capture(capture, None).await.map(|()| None);
             }
             match self.switch_hotkey.on_event(input) {
                 crate::switch_hotkey::Verdict::Forward => {}
-                crate::switch_hotkey::Verdict::Swallow => return Ok(()),
+                crate::switch_hotkey::Verdict::Swallow => return Ok(None),
                 crate::switch_hotkey::Verdict::Switch(target) => {
                     // "Next" fires on a modifier's release: hand it to the peer
                     // too, or it keeps that modifier held (a digit chord fires
@@ -1596,7 +1638,7 @@ impl CaptureTask {
                         })
                         .ok()
                         .unwrap_or_default();
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             if matches!(input, Event::Pointer(PointerEvent::Motion { .. }))
@@ -1604,7 +1646,7 @@ impl CaptureTask {
                     .drop_motion_until
                     .is_some_and(|until| Instant::now() < until)
             {
-                return Ok(());
+                return Ok(None);
             }
         }
 
@@ -1612,22 +1654,30 @@ impl CaptureTask {
             log::debug!(
                 "dropping {event:?} for client {handle}: capability not granted for the outgoing direction"
             );
-            return Ok(());
+            return Ok(None);
         }
 
         if is_suppressed_lock_key(&event, self.lock_keys_suppressed_until, Instant::now()) {
             log::debug!("not forwarding {event:?}: it is the lock key injected for lock sync");
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(event))
+    }
 
-        // Surface the begin as a local take-back request only when it can be
-        // one. While a remote peer drives this machine, the injected pointer is
-        // parked on the shared edge and every barrier re-activation reports an
-        // incoming-capture begin; those must not turn into a `Leave` per
-        // activation (the signature of the reported `along=None` storm).
+    /// Surface the begin as a local take-back request only when it can be
+    /// one. While a remote peer drives this machine, the injected pointer is
+    /// parked on the shared edge and every barrier re-activation reports an
+    /// incoming-capture begin; those must not turn into a `Leave` per
+    /// activation (the signature of the reported `along=None` storm).
+    fn report_take_back(
+        &mut self,
+        handle: CaptureHandle,
+        capture_type: CaptureType,
+        event: &CaptureEvent,
+    ) {
         if event.is_begin() && self.should_report_enter_only_begin(capture_type) {
             let along = match event {
-                CaptureEvent::BeginAt(along) => Some(along),
+                CaptureEvent::BeginAt(along) => Some(*along),
                 _ => None,
             };
             self.event_tx
@@ -1635,116 +1685,131 @@ impl CaptureTask {
                 .ok()
                 .unwrap_or_default();
         }
+    }
 
-        // enter only capture (for incoming connections)
-        if capture_type == CaptureType::EnterOnly {
-            // if there is no active outgoing connection at the current capture,
-            // we release the capture
-            let Some(pos) = self.get_pos(handle) else {
-                return Ok(());
-            };
-            if !self.is_default_capture_at(pos) {
-                log::info!("releasing capture: no active client at this position");
-                capture.release().await?;
-            }
-            // we dont care about events from incoming handles except for releasing the capture
+    /// An event of the incoming (EnterOnly) capture: it only matters for
+    /// releasing that capture when no outgoing client sits at its position.
+    async fn on_enter_only_event(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+    ) -> Result<(), CaptureError> {
+        // if there is no active outgoing connection at the current capture,
+        // we release the capture
+        let Some(pos) = self.get_pos(handle) else {
             return Ok(());
+        };
+        if !self.is_default_capture_at(pos) {
+            log::info!("releasing capture: no active client at this position");
+            capture.release().await?;
         }
+        // we dont care about events from incoming handles except for releasing the capture
+        Ok(())
+    }
 
-        // activated a new client
-        if event.is_begin() && !self.outgoing.is_active(handle) {
-            if !self.drag_allows_crossing(capture, handle).await? {
-                return Ok(());
-            }
-            // The peer is unreachable (e.g. the user clicked Connect while the
-            // other machine is off). The backend has already grabbed/locked
-            // the local pointer for this begin, but without a transport the
-            // `Enter` cannot be delivered; taking the capture would hold the
-            // pointer at the edge until the retry timeout and fight the
-            // compositor on release. Give the backend back immediately and
-            // retry only on a fresh crossing once connected.
-            if !self.conn.is_connected(handle) {
-                log::info!(
-                    "releasing capture before grabbing: client {handle} has no established connection"
-                );
-                self.outgoing.abort();
-                self.disconnected_since = None;
-                capture.release().await?;
-                return Ok(());
-            }
-            let handoff_began = Instant::now();
-            let peer_acks = self.conn.peer_supports_enter_ack(handle);
-            // A receiver of this build decides returns by position alone, so
-            // only the physical activation residual needs filtering here, by
-            // its shape: no timed window at all.
-            let guarded_receiver = self
-                .conn
-                .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
-            self.outgoing.begin(
-                handle,
-                event.begin_along(),
-                handoff_began,
-                peer_acks,
-                guarded_receiver,
-            );
-            // A capture started by our own pointer push: the push keeps
-            // going for a moment, and that motion is not the user's.
-            if self
-                .pushed_entry
-                .take()
-                .is_some_and(|(pushed, at)| pushed == handle && at.elapsed() < PUSHED_ENTRY_WINDOW)
-            {
-                self.drop_motion_until = Some(handoff_began + PUSHED_MOTION_DROP);
-            }
-            self.handoff_begin_at = Some(handoff_began);
-            self.flush_handoff_window();
-            input_capture::take_input_queue_delay_ms();
-            self.handoff_window = Some(ControllerWindow {
-                client: handle,
-                peer: self.conn.peer_addr(handle).map(|addr| addr.to_string()),
-                serial: None,
-                began: handoff_began,
-                ack_us: None,
-                capture: crate::handoff_stats::WindowStats::new(handoff_began),
-                send: crate::handoff_stats::WindowStats::new(handoff_began),
-                queue_us: Vec::new(),
-            });
-            if handoff_trace::enabled() {
-                self.trace_window_until =
-                    Some(Instant::now() + handoff_trace::window(Duration::from_millis(500)));
-                self.trace_last_motion = None;
-            }
-            handoff_trace::event(
-                "controller",
-                "capture.begin",
-                None,
-                Some(&format!("client {handle}")),
-                &[
-                    ("pos", format!("{:?}", self.get_pos(handle))),
-                    ("along", format!("{:?}", self.outgoing.along())),
-                ],
-            );
-            // The first motion of the hand-off must not wait for a batch
-            // window inherited from the movement on the previous screen.
-            self.coalescer.arm_leading_edge();
-            // A peer that echoes the serial back gets its lost `Enter`
-            // retransmitted and a duplicate dropped. A legacy peer (any
-            // upstream release) never acknowledges: waiting for an `Ack` would
-            // release the grab, re-grab at the barrier and fight the peer for
-            // the pointer, freezing both machines.
-            if !peer_acks {
-                log::debug!("client {handle} is a legacy peer: fire-and-forget Enter");
-            }
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .ok()
-                .unwrap_or_default();
+    /// A begin on a client this PC is not driving yet: start the hand-off.
+    /// `Ok(false)` when it cannot start (a drag held back, or the peer is not
+    /// connected) and the begin must go no further.
+    async fn begin_handoff(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        event: &CaptureEvent,
+    ) -> Result<bool, CaptureError> {
+        if !self.drag_allows_crossing(capture, handle).await? {
+            return Ok(false);
         }
+        // The peer is unreachable (e.g. the user clicked Connect while the
+        // other machine is off). The backend has already grabbed/locked
+        // the local pointer for this begin, but without a transport the
+        // `Enter` cannot be delivered; taking the capture would hold the
+        // pointer at the edge until the retry timeout and fight the
+        // compositor on release. Give the backend back immediately and
+        // retry only on a fresh crossing once connected.
+        if !self.conn.is_connected(handle) {
+            log::info!(
+                "releasing capture before grabbing: client {handle} has no established connection"
+            );
+            self.outgoing.abort();
+            self.disconnected_since = None;
+            capture.release().await?;
+            return Ok(false);
+        }
+        let handoff_began = Instant::now();
+        let peer_acks = self.conn.peer_supports_enter_ack(handle);
+        // A receiver of this build decides returns by position alone, so
+        // only the physical activation residual needs filtering here, by
+        // its shape: no timed window at all.
+        let guarded_receiver = self
+            .conn
+            .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
+        self.outgoing.begin(
+            handle,
+            event.begin_along(),
+            handoff_began,
+            peer_acks,
+            guarded_receiver,
+        );
+        // A capture started by our own pointer push: the push keeps
+        // going for a moment, and that motion is not the user's.
+        if self
+            .pushed_entry
+            .take()
+            .is_some_and(|(pushed, at)| pushed == handle && at.elapsed() < PUSHED_ENTRY_WINDOW)
+        {
+            self.drop_motion_until = Some(handoff_began + PUSHED_MOTION_DROP);
+        }
+        self.handoff_begin_at = Some(handoff_began);
+        self.flush_handoff_window();
+        input_capture::take_input_queue_delay_ms();
+        self.handoff_window = Some(ControllerWindow {
+            client: handle,
+            peer: self.conn.peer_addr(handle).map(|addr| addr.to_string()),
+            serial: None,
+            began: handoff_began,
+            ack_us: None,
+            capture: crate::handoff_stats::WindowStats::new(handoff_began),
+            send: crate::handoff_stats::WindowStats::new(handoff_began),
+            queue_us: Vec::new(),
+        });
+        if handoff_trace::enabled() {
+            self.trace_window_until =
+                Some(Instant::now() + handoff_trace::window(Duration::from_millis(500)));
+            self.trace_last_motion = None;
+        }
+        handoff_trace::event(
+            "controller",
+            "capture.begin",
+            None,
+            Some(&format!("client {handle}")),
+            &[
+                ("pos", format!("{:?}", self.get_pos(handle))),
+                ("along", format!("{:?}", self.outgoing.along())),
+            ],
+        );
+        // The first motion of the hand-off must not wait for a batch
+        // window inherited from the movement on the previous screen.
+        self.coalescer.arm_leading_edge();
+        // A peer that echoes the serial back gets its lost `Enter`
+        // retransmitted and a duplicate dropped. A legacy peer (any
+        // upstream release) never acknowledges: waiting for an `Ack` would
+        // release the grab, re-grab at the barrier and fight the peer for
+        // the pointer, freezing both machines.
+        if !peer_acks {
+            log::debug!("client {handle} is a legacy peer: fire-and-forget Enter");
+        }
+        self.event_tx
+            .send(ICaptureEvent::ClientEntered(handle))
+            .ok()
+            .unwrap_or_default();
+        Ok(true)
+    }
 
-        // Trim the speed for this client: Wayland (layer-shell) reports raw
-        // deltas while Windows/macOS report accelerated ones, so each peer
-        // combination may need a different scale.
-        let event = match event {
+    /// Trim the speed for this client: Wayland (layer-shell) reports raw
+    /// deltas while Windows/macOS report accelerated ones, so each peer
+    /// combination may need a different scale.
+    fn scale_motion(&self, handle: CaptureHandle, event: CaptureEvent) -> CaptureEvent {
+        match event {
             CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) => {
                 let scale = self.sensitivity.get(&handle).copied().unwrap_or(1.0);
                 if scale == 1.0 {
@@ -1758,108 +1823,126 @@ impl CaptureTask {
                 }
             }
             other => other,
-        };
+        }
+    }
 
-        // The activation residual right after a crossing must not reach the
-        // peer (see [`ResidualGuard`]).
-        if self.outgoing.guard().armed().is_some() {
-            let outward_px = match event {
-                CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) => Some(
-                    self.get_pos(handle)
-                        .map(|pos| handoff_outward_px(pos, dx, dy))
-                        .unwrap_or(0.0),
-                ),
-                _ => None,
-            };
-            if let Verdict::Drop(dropped) = self
-                .outgoing
-                .guard_mut()
-                .on_event(Instant::now(), outward_px)
-            {
-                if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
-                    dx, dy, ..
-                })) = event
-                {
+    /// The activation residual right after a crossing must not reach the
+    /// peer (see [`ResidualGuard`]): true when this event is part of it.
+    fn residual_dropped(&mut self, handle: CaptureHandle, event: &CaptureEvent) -> bool {
+        if self.outgoing.guard().armed().is_none() {
+            return false;
+        }
+        let outward_px = match event {
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) => Some(
+                self.get_pos(handle)
+                    .map(|pos| handoff_outward_px(pos, *dx, *dy))
+                    .unwrap_or(0.0),
+            ),
+            _ => None,
+        };
+        let Verdict::Drop(dropped) = self
+            .outgoing
+            .guard_mut()
+            .on_event(Instant::now(), outward_px)
+        else {
+            return false;
+        };
+        if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) = event {
+            handoff_trace::event(
+                "controller",
+                "capture.reverse_motion_dropped",
+                Some(self.outgoing.serial()),
+                Some(&format!("client {handle}")),
+                &[
+                    ("dx", dx.to_string()),
+                    ("dy", dy.to_string()),
+                    ("remaining_px", dropped.remaining_px.to_string()),
+                    ("inward_px", dropped.inward_px.to_string()),
+                    ("elapsed_us", dropped.elapsed.as_micros().to_string()),
+                    (
+                        "guard_remaining_us",
+                        dropped.guard_remaining.as_micros().to_string(),
+                    ),
+                    (
+                        "window_remaining_us",
+                        dropped.window_remaining.as_micros().to_string(),
+                    ),
+                ],
+            );
+        }
+        true
+    }
+
+    /// Coalesce pointer motion while a client is active. Motion that
+    /// arrives while we are still waiting for `Ack` is buffered and flushed
+    /// on the normal cadence (a lost `Enter` is repaired ahead of it by
+    /// `pair_enter_if_due`), so the handshake window does not drop the first
+    /// movements. Any other event is passed on.
+    async fn coalesce_motion(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        event: CaptureEvent,
+        hook_stamp: Option<u32>,
+    ) -> Result<Option<CaptureEvent>, CaptureError> {
+        if !self.coalescer.enabled() || !self.outgoing.is_active(handle) {
+            return Ok(Some(event));
+        }
+        let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) = event
+        else {
+            return Ok(Some(event));
+        };
+        let now = Instant::now();
+        if let Some(window) = &mut self.handoff_window {
+            if window.capture.expired(now) {
+                self.flush_handoff_window();
+            } else {
+                // libei stamps with its own clock (a source time
+                // only); the Windows hook with this process's
+                let src = hook_stamp.or((time != 0).then_some(time));
+                window.capture.motion(now, None, dx.hypot(dy), src);
+                if let Some(stamp) = hook_stamp {
+                    let waited = input_capture::capture_clock_origin().elapsed().as_micros() as u32;
+                    window.queue_us.push(u64::from(waited.wrapping_sub(stamp)));
+                }
+            }
+        }
+        if handoff_trace::enabled()
+            && self
+                .trace_window_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            let now = Instant::now();
+            if let Some(last) = self.trace_last_motion {
+                let gap = now.saturating_duration_since(last);
+                if gap > handoff_trace::INPUT_GAP_WARN {
                     handoff_trace::event(
                         "controller",
-                        "capture.reverse_motion_dropped",
+                        "controller.input_gap_exceeded",
                         Some(self.outgoing.serial()),
                         Some(&format!("client {handle}")),
-                        &[
-                            ("dx", dx.to_string()),
-                            ("dy", dy.to_string()),
-                            ("remaining_px", dropped.remaining_px.to_string()),
-                            ("inward_px", dropped.inward_px.to_string()),
-                            ("elapsed_us", dropped.elapsed.as_micros().to_string()),
-                            (
-                                "guard_remaining_us",
-                                dropped.guard_remaining.as_micros().to_string(),
-                            ),
-                            (
-                                "window_remaining_us",
-                                dropped.window_remaining.as_micros().to_string(),
-                            ),
-                        ],
+                        &[("gap_us", gap.as_micros().to_string())],
                     );
                 }
-                return Ok(());
             }
+            self.trace_last_motion = Some(now);
         }
-
-        // Coalesce pointer motion while a client is active. Motion that
-        // arrives while we are still waiting for `Ack` is buffered and flushed
-        // on the normal cadence (a lost `Enter` is repaired ahead of it by
-        // `pair_enter_if_due`), so the handshake window does not drop the first
-        // movements.
-        if self.coalescer.enabled() && self.outgoing.is_active(handle) {
-            if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) =
-                event
-            {
-                let now = Instant::now();
-                if let Some(window) = &mut self.handoff_window {
-                    if window.capture.expired(now) {
-                        self.flush_handoff_window();
-                    } else {
-                        // libei stamps with its own clock (a source time
-                        // only); the Windows hook with this process's
-                        let src = hook_stamp.or((time != 0).then_some(time));
-                        window.capture.motion(now, None, dx.hypot(dy), src);
-                        if let Some(stamp) = hook_stamp {
-                            let waited =
-                                input_capture::capture_clock_origin().elapsed().as_micros() as u32;
-                            window.queue_us.push(u64::from(waited.wrapping_sub(stamp)));
-                        }
-                    }
-                }
-                if handoff_trace::enabled()
-                    && self
-                        .trace_window_until
-                        .is_some_and(|until| Instant::now() < until)
-                {
-                    let now = Instant::now();
-                    if let Some(last) = self.trace_last_motion {
-                        let gap = now.saturating_duration_since(last);
-                        if gap > handoff_trace::INPUT_GAP_WARN {
-                            handoff_trace::event(
-                                "controller",
-                                "controller.input_gap_exceeded",
-                                Some(self.outgoing.serial()),
-                                Some(&format!("client {handle}")),
-                                &[("gap_us", gap.as_micros().to_string())],
-                            );
-                        }
-                    }
-                    self.trace_last_motion = Some(now);
-                }
-                let due = self.coalescer.push(handle, time, dx, dy, Instant::now());
-                if due && !self.flush_motion().await {
-                    log::warn!("releasing capture: failed to send coalesced motion");
-                    return self.release_capture(capture, None).await;
-                }
-                return Ok(());
-            }
+        let due = self.coalescer.push(handle, time, dx, dy, Instant::now());
+        if due && !self.flush_motion().await {
+            log::warn!("releasing capture: failed to send coalesced motion");
+            return self.release_capture(capture, None).await.map(|()| None);
         }
+        Ok(None)
+    }
 
+    /// Send an event that got through every filter: the `Enter` of a new
+    /// hand-off, or input for the client being driven.
+    async fn send_captured(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        event: CaptureEvent,
+    ) -> Result<(), CaptureError> {
         // Preserve ordering: never let a discrete event overtake pending
         // motion. `Begin` is excluded because it is the *start* of a new
         // session and any pending motion belongs to the old one.
@@ -1885,7 +1968,7 @@ impl CaptureTask {
         }
 
         let event = match event {
-            // handled at the top of `handle_capture_event`
+            // consumed by `filter_local_event`
             CaptureEvent::LocalActivity => return Ok(()),
             CaptureEvent::Begin | CaptureEvent::BeginAt(_) => {
                 let event = self.enter_event(handle, opposite_pos);
@@ -2272,6 +2355,21 @@ fn is_suppressed_lock_key(event: &CaptureEvent, until: Option<Instant>, now: Ins
     };
     (*key == crate::lock_sync::KEY_CAPSLOCK || *key == crate::lock_sync::KEY_NUMLOCK)
         && until.is_some_and(|until| now < until)
+}
+
+/// The Windows backend stamps motion with the time its hook got it
+/// (diagnostics only): take the stamp for the hand-off log and send the
+/// motion without it, as before.
+fn take_hook_stamp(capture: &InputCapture, event: &mut CaptureEvent) -> Option<u32> {
+    if !stamps_with_service_clock(capture.backend()) {
+        return None;
+    }
+    let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, .. })) = event else {
+        return None;
+    };
+    let stamp = (*time != 0).then_some(*time);
+    *time = 0;
+    stamp
 }
 
 /// Whether a capture event must be ignored because a remote peer is driving

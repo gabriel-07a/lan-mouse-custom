@@ -1,6 +1,6 @@
 # Handoff como máquina de estados explícita — mapa e proposta
 
-Status: **em andamento** — passos 1 e 2a feitos em 2026-12-09 (`src/handoff/outgoing.rs`). Proposta original: 2026-11-14.
+Status: **em andamento** — passos 1, 2a e 2b-1 feitos em 2026-12-09 (`src/handoff/outgoing.rs`). Proposta original: 2026-11-14.
 Base: `main` em `74fc6cb` (0.2.19). Complementa
 [`docs/analysis/handoff-bidirectional.md`](../analysis/handoff-bidirectional.md),
 que explica *por que* os guards existem; este documento trata de *onde* o
@@ -199,7 +199,8 @@ só no sentido de recusar peers velhos, não de quebrar o formato de wire.
 | 0 | Este documento + decisão sobre peers antigos | — |
 | 1 ✅ | `src/handoff/outgoing.rs`: `EnterState` e o guard extraídos; os cinco campos do guard viraram `ResidualGuard { armed: Option<Armed> }`, com tempo injetado e o trace devolvido como dado (`Verdict::Drop`). A parte morta da condição saiu: `HANDOFF_REVERSE_GUARD` (60 ms) é só telemetria, a decisão é `HANDOFF_POSITION_GUARD` (80 ms) ou a `ResidualShape`. Testes puros do guard em `residual_guard_tests`. | feito; matriz de fluidez (1900 casos) e desk-sim sem mudança |
 | 2a ✅ | `Outgoing` é a única dona da sessão (`Session::Idle / AwaitingAck(h) / Driving(h)`), do `EnterState`, da coordenada de entrada, do throttle de reparo e do guard; as transições são `begin`, `ack`, `abort`, `end`. Os campos `active_client`, `state`, `enter`, `enter_along`, `last_enter_pair` saíram da `CaptureTask`. A/B intercalado no desk-sim (1676 handoffs): Begin → primeiro movimento com mediana 1459 → 1427 µs, p95 2698 → 2635 µs. | feito |
-| 2b | `handle_capture_event` vira "traduz evento → `on()` → executa ações". | médio: caminho quente; medir antes e depois |
+| 2b-1 ✅ | `handle_capture_event` (494 linhas) dividido em fases com nome, sem mudar comportamento: `take_hook_stamp`, `filter_local_event` (filtros que não dependem do handoff), `report_take_back`, `on_enter_only_event`, `begin_handoff`, `scale_motion`, `residual_dropped`, `coalesce_motion`, `send_captured`. A função agora só encadeia as fases. A/B intercalado (1676 handoffs): mediana 1448 → 1443 µs, p95 2616 → 2635 µs. | feito |
+| 2b-2 | A decisão de handoff (`begin_handoff`, `residual_dropped`, o reparo de `Enter` em `send_captured`) vira `Outgoing::on(evento) → ações`, junto com o passo 3 para os dois lados usarem o mesmo vocabulário de ações. Metade da função antiga (release bind, hotkey, capability, lock keys, entrada da captura) não é estado de handoff e fica fora da máquina. | médio: caminho quente; medir antes e depois |
 | 3 | `src/handoff/incoming.rs`: `ReturnHandoff`, `return_serial` e o gate de take-back saem de `service.rs`/`capture.rs`; unificar as três camadas de dedupe (achado 4). | médio: muda o local de uma decisão entre tasks |
 | 4 | Teste de propriedade com as invariantes da §3.3. | baixo |
 | 5 | (Se decidido) remover os ramos de peer legado. | baixo depois dos passos 1–4 |
