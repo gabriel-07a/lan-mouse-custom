@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     task::{Context, Poll},
 };
@@ -162,6 +162,16 @@ impl<R: AsyncRead + Unpin> Stream for LineStream<R> {
     }
 }
 
+/// States of [`FrontendConnection::closed`].
+const OPEN: u8 = 0;
+/// A write failed because the peer went away: what it sent before going is
+/// still read, then the connection ends. A frontend that sends a request and
+/// closes at once (`cli shutdown`, a tray's Quit) races the full sync written
+/// to every new frontend; closing here outright dropped its request unread.
+const DRAINING: u8 = 1;
+/// The peer stopped reading (broadcast timeout): end the read half now.
+const CLOSED: u8 = 2;
+
 /// One event produced by a frontend connection.
 enum ClientEvent {
     Line(String),
@@ -176,11 +186,11 @@ struct FrontendConnection {
     /// Set once the close event was emitted; the next poll returns `None` so
     /// `SelectAll` drops the stream entirely.
     finished: bool,
-    /// Set by the writer side when this frontend stopped reading (broadcast
-    /// timeout). The read half must then end too: otherwise a peer that keeps
-    /// its side open without reading would retain the fd forever and defeat
-    /// the connection cap.
-    closed: Arc<AtomicBool>,
+    /// Set by the writer side when a broadcast to this frontend failed (see
+    /// [`OPEN`], [`DRAINING`], [`CLOSED`]). The read half must then end too:
+    /// otherwise a peer that keeps its side open without reading would
+    /// retain the fd forever and defeat the connection cap.
+    closed: Arc<AtomicU8>,
     /// The first line was a JSON message. Until then the peer is not known
     /// to be a frontend: a browser tricked into POSTing to the loopback port
     /// (Windows) sends HTTP header lines first, and its body could carry a
@@ -195,11 +205,18 @@ impl Stream for FrontendConnection {
         if self.finished {
             return Poll::Ready(None);
         }
-        if self.closed.load(Ordering::Relaxed) {
+        let state = self.closed.load(Ordering::Relaxed);
+        if state == CLOSED {
             self.finished = true;
             return Poll::Ready(None);
         }
-        match self.lines.poll_next_unpin(cx) {
+        let polled = self.lines.poll_next_unpin(cx);
+        if state == DRAINING && polled.is_pending() {
+            // what the peer sent before it went is all read
+            self.finished = true;
+            return Poll::Ready(None);
+        }
+        match polled {
             Poll::Ready(Some(Ok(line))) => {
                 if !self.speaks_json {
                     if serde_json::from_str::<serde_json::Value>(&line).is_err() {
@@ -247,7 +264,7 @@ pub struct AsyncFrontendListener {
     tx_streams: Vec<(u64, WriteHalf<IpcStream>)>,
     /// Shared "this frontend is closed" flags, so a broadcast failure ends the
     /// paired read half too (and releases its fd) instead of leaving it behind.
-    closed_flags: HashMap<u64, Arc<AtomicBool>>,
+    closed_flags: HashMap<u64, Arc<AtomicU8>>,
     next_id: u64,
     /// One-shot timer used to retry after an accept error at a bounded rate
     /// instead of spinning or stalling until some unrelated event wakes the
@@ -406,22 +423,22 @@ impl AsyncFrontendListener {
                 Ok(Ok(())) => keep.push((id, tx)),
                 Ok(Err(e)) => {
                     log::debug!("dropping IPC frontend {id}: {e}");
-                    failed.push((id, tx));
+                    failed.push((id, tx, DRAINING));
                 }
                 Err(_) => {
                     log::warn!("IPC frontend {id} stopped reading; dropping it");
-                    failed.push((id, tx));
+                    failed.push((id, tx, CLOSED));
                 }
             }
         }
         self.tx_streams = keep;
-        for (id, mut tx) in failed {
+        for (id, mut tx, state) in failed {
             // Closing the write side makes a peer that is still reading see a
             // clean EOF instead of a half-written frame. The read half is
             // signalled too: a peer that keeps its side open without reading
             // would otherwise retain the fd forever (defeating the cap).
             if let Some(closed) = self.closed_flags.get(&id) {
-                closed.store(true, Ordering::Relaxed);
+                closed.store(state, Ordering::Relaxed);
             }
             let _ = timeout(SHUTDOWN_TIMEOUT, tx.shutdown()).await;
             log::debug!("closed IPC frontend {id}");
@@ -509,7 +526,7 @@ impl Stream for AsyncFrontendListener {
                     self.next_id = self.next_id.wrapping_add(1);
                     let id = self.next_id;
                     let (rx, tx) = tokio::io::split(stream);
-                    let closed = Arc::new(AtomicBool::new(false));
+                    let closed = Arc::new(AtomicU8::new(OPEN));
                     self.connections.push(FrontendConnection {
                         id,
                         lines: LineStream::new(rx, MAX_MESSAGE_LINE),

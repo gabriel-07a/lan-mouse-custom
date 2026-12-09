@@ -1603,6 +1603,51 @@ mod ipc_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// `cli shutdown` (or a tray's Quit) sends its request and closes at once,
+    /// while the service writes the full sync every new frontend gets. That
+    /// write fails on the closed socket; the request already sent must still
+    /// be read, or Quit does nothing.
+    #[tokio::test]
+    async fn a_request_sent_just_before_closing_is_not_lost() {
+        let path = socket_path("send-and-close");
+        let mut listener = AsyncFrontendListener::new_at(path.clone())
+            .await
+            .expect("listener");
+        let (reader, mut writer) = connect_async_at(&path, Some(Duration::from_secs(2)))
+            .await
+            .expect("connect");
+        writer
+            .request(FrontendRequest::Shutdown)
+            .await
+            .expect("request");
+        drop((reader, writer));
+
+        let first = tokio::time::timeout(Duration::from_secs(5), listener.next())
+            .await
+            .expect("timed out waiting for the connect sync")
+            .expect("listener closed");
+        assert!(matches!(first, Ok(FrontendRequest::Sync)));
+        // the full sync: written to a frontend that is gone
+        for _ in 0..10 {
+            if listener.frontend_count() == 0 {
+                break;
+            }
+            listener
+                .broadcast(FrontendEvent::PortChanged(4242, None))
+                .await;
+        }
+        assert_eq!(listener.frontend_count(), 0, "the write never failed");
+
+        let request = tokio::time::timeout(Duration::from_secs(5), listener.next())
+            .await
+            .expect("the request sent before closing was lost")
+            .expect("listener closed");
+        assert!(matches!(request, Ok(FrontendRequest::Shutdown)));
+
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn a_second_listener_on_the_same_path_is_rejected() {
         let path = socket_path("duplicate");
