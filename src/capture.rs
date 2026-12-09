@@ -15,7 +15,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::handoff::outgoing::{EnterState, EnterTick, ResidualGuard, Verdict};
+use crate::handoff::outgoing::{EnterTick, Outgoing, Verdict};
 use crate::handoff_trace;
 use crate::{
     coalesce::MotionCoalescer,
@@ -530,8 +530,6 @@ const ENTER_PAIR_THROTTLE: Duration = Duration::from_millis(5);
 /// an in-flight connection attempt on a single capture loop iteration before
 /// falling back to the `disconnected_since` grace tracker.
 const DISCRETE_SEND_BUDGET: Duration = Duration::from_millis(15);
-/// Give up on a peer that never acknowledges `Enter` and release the grab.
-const ENTER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long after a remote peer starts driving this machine an incoming
 /// (`EnterOnly`) capture begin is treated as settling jitter instead of a local
 /// take-back request.
@@ -599,7 +597,6 @@ macro_rules! debounce {
 struct CaptureTask {
     /// see [`LastInjected`]
     last_injected: LastInjected,
-    active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
     /// replaces `backend` when set (desk simulator)
     custom_backend: Option<CaptureFactory>,
@@ -607,13 +604,8 @@ struct CaptureTask {
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     coalescer: MotionCoalescer,
     conn: Box<dyn CaptureConnection>,
-    /// `Enter`/`Ack` handoff state
-    enter: EnterState,
-    /// Normalised crossing coordinate along the entry edge for the current
-    /// hand-off (`BeginAt`); reused by retries and repair `EnterAt` events.
-    enter_along: Option<f32>,
-    /// filters the activation residual of the current hand-off
-    guard: ResidualGuard,
+    /// the hand-off this PC's mouse is in, if any (see [`Outgoing`])
+    outgoing: Outgoing,
     /// When the current hand-off began; used to log the first motion latency
     /// (debug only).
     handoff_begin_at: Option<Instant>,
@@ -624,10 +616,6 @@ struct CaptureTask {
     /// the first seconds of the current outgoing hand-off, for the
     /// connection log
     handoff_window: Option<ControllerWindow>,
-    /// Last time an unacknowledged `Enter` was paired with input, throttled by
-    /// [`ENTER_PAIR_THROTTLE`] so the retransmission is repaired quickly
-    /// without flooding the link.
-    last_enter_pair: Option<Instant>,
     /// per-client motion scale (1.0 = unchanged)
     sensitivity: HashMap<CaptureHandle, f64>,
     /// literal crossing conversions; clients without one are proportional
@@ -673,7 +661,6 @@ struct CaptureTask {
     drop_motion_until: Option<Instant>,
     request_rx: Receiver<CaptureRequest>,
     selected_backend: Rc<Cell<Option<input_capture::Backend>>>,
-    state: State,
 }
 
 /// Everything [`CaptureTask::new`] needs; the rest of the task starts empty.
@@ -697,7 +684,6 @@ impl CaptureTask {
     fn new(parts: TaskParts) -> Self {
         Self {
             last_injected: parts.last_injected,
-            active_client: None,
             backend: parts.backend,
             custom_backend: parts.custom_backend,
             cancellation_token: parts.cancellation_token,
@@ -706,14 +692,11 @@ impl CaptureTask {
             outgoing_caps: Default::default(),
             lock_keys_suppressed_until: None,
             conn: parts.conn,
-            enter: EnterState::default(),
-            enter_along: None,
-            guard: ResidualGuard::default(),
+            outgoing: Outgoing::default(),
             handoff_begin_at: None,
             trace_window_until: None,
             trace_last_motion: None,
             handoff_window: None,
-            last_enter_pair: None,
             sensitivity: Default::default(),
             edge_maps: Default::default(),
             remote_peer: None,
@@ -732,7 +715,6 @@ impl CaptureTask {
             pushed_entry: None,
             drop_motion_until: None,
             selected_backend: parts.selected_backend,
-            state: Default::default(),
         }
     }
 
@@ -1192,7 +1174,7 @@ impl CaptureTask {
                 _ = enter_retry.tick() => {
                     self.retransmit_enter(capture).await?;
                     if let Some(since) = self.disconnected_since {
-                        if self.active_client.is_some() && since.elapsed() >= self.grace {
+                        if self.outgoing.active().is_some() && since.elapsed() >= self.grace {
                             log::warn!(
                                 "releasing capture: connection stayed down for {:?}",
                                 since.elapsed()
@@ -1243,7 +1225,7 @@ impl CaptureTask {
                             .unwrap_or_default();
                         continue;
                     }
-                    if let Some(active) = self.active_client {
+                    if let Some(active) = self.outgoing.active() {
                         if handle != active {
                             // we only care about events coming from the client we are currently connected to
                             // only `Ack` and `Leave` are relevant
@@ -1260,9 +1242,8 @@ impl CaptureTask {
                                     window.ack_us = Some(window.began.elapsed().as_micros() as u64);
                                 }
                             }
-                            if self.enter.ack(serial) {
+                            if self.outgoing.ack(serial) {
                                 log::info!("client {handle} acknowledged the connection!");
-                                self.state = State::Sending;
                                 if !self.flush_motion().await {
                                     log::warn!(
                                         "releasing capture: failed to send buffered motion"
@@ -1272,7 +1253,7 @@ impl CaptureTask {
                             } else {
                                 log::debug!(
                                     "ignoring stale Ack({serial}) from client {handle} (waiting for {:?})",
-                                    self.enter.awaiting_ack()
+                                    self.outgoing.awaiting_ack()
                                 );
                             }
                         }
@@ -1285,7 +1266,7 @@ impl CaptureTask {
                         // leave the peer's remote-control state latched, with
                         // the cursor stuck on its screen).
                         ProtoEvent::Leave(serial) => {
-                            if self.active_client == Some(handle) {
+                            if self.outgoing.is_active(handle) {
                                 // A non-zero serial is an explicit return
                                 // hand-off request. `Leave(0)` from a peer that
                                 // advertises serialized requests is only the
@@ -1320,7 +1301,7 @@ impl CaptureTask {
                             }
                         },
                         ProtoEvent::LeaveAt { serial, along } => {
-                            if self.active_client == Some(handle) {
+                            if self.outgoing.is_active(handle) {
                                 let along = self
                                     .edge_maps
                                     .get(&handle)
@@ -1381,7 +1362,7 @@ impl CaptureTask {
                         // pressed-key state to the peer; without this,
                         // `cli deactivate` (or a hostname change
                         // re-creating the client) would skip leave_hook.
-                        if self.active_client == Some(h) {
+                        if self.outgoing.is_active(h) {
                             self.release_capture(capture, None).await?;
                         }
                         self.remove_capture(h);
@@ -1396,7 +1377,7 @@ impl CaptureTask {
                     // release the grab and send the synthesized key-ups and
                     // Leave, otherwise the peer keeps phantom-held keys and a
                     // grabbed pointer until its watchdog fires.
-                    if self.active_client.is_some() {
+                    if self.outgoing.active().is_some() {
                         if let Err(e) = self.release_capture(capture, None).await {
                             log::warn!("failed to release the capture on shutdown: {e}");
                         }
@@ -1438,10 +1419,10 @@ impl CaptureTask {
         handle: CaptureHandle,
         opposite_pos: lan_mouse_proto::Position,
     ) -> ProtoEvent {
-        match self.enter_along {
+        match self.outgoing.along() {
             Some(along) if self.conn.peer_supports_edge_coordinate(handle) => ProtoEvent::EnterAt {
                 pos: opposite_pos,
-                serial: self.enter.serial(),
+                serial: self.outgoing.serial(),
                 along: self
                     .edge_maps
                     .get(&handle)
@@ -1449,7 +1430,7 @@ impl CaptureTask {
             },
             _ => ProtoEvent::Enter {
                 pos: opposite_pos,
-                serial: self.enter.serial(),
+                serial: self.outgoing.serial(),
             },
         }
     }
@@ -1460,7 +1441,7 @@ impl CaptureTask {
         let Event::Keyboard(KeyboardEvent::Key { state: 0, .. }) = input else {
             return;
         };
-        let Some(handle) = self.active_client else {
+        let Some(handle) = self.outgoing.active() else {
             return;
         };
         if let Err(e) = self.conn.send_now(ProtoEvent::Input(*input), handle).await {
@@ -1475,7 +1456,7 @@ impl CaptureTask {
         capture: &mut InputCapture,
         handle: CaptureHandle,
     ) -> Result<(), CaptureError> {
-        if self.active_client == Some(handle) {
+        if self.outgoing.is_active(handle) {
             return Ok(());
         }
         if self.remote_peer.is_some() {
@@ -1492,7 +1473,7 @@ impl CaptureTask {
             log::info!("not moving to client {handle} yet: not connected");
             return Ok(());
         }
-        if self.active_client.is_some() {
+        if self.outgoing.active().is_some() {
             self.release_capture(capture, None).await?;
         }
         if capture.begin(handle) {
@@ -1576,7 +1557,7 @@ impl CaptureTask {
                 // the drag this release ends was already ended on this machine
                 return Ok(());
             }
-            if self.active_client.is_none() && capture_type == CaptureType::Default {
+            if self.outgoing.active().is_none() && capture_type == CaptureType::Default {
                 // The button went up in the moment a capture was being given
                 // back (a drag held at the edge): nobody is driven, so it
                 // belongs to the app on this machine, which saw the press.
@@ -1606,12 +1587,12 @@ impl CaptureTask {
                     self.forward_key_release_now(input).await;
                     log::info!(
                         "switch hotkey: {target:?} (driving {:?})",
-                        self.active_client
+                        self.outgoing.active()
                     );
                     self.event_tx
                         .send(ICaptureEvent::Switch {
                             target,
-                            from: self.active_client,
+                            from: self.outgoing.active(),
                         })
                         .ok()
                         .unwrap_or_default();
@@ -1671,7 +1652,7 @@ impl CaptureTask {
         }
 
         // activated a new client
-        if event.is_begin() && Some(handle) != self.active_client {
+        if event.is_begin() && !self.outgoing.is_active(handle) {
             if !self.drag_allows_crossing(capture, handle).await? {
                 return Ok(());
             }
@@ -1686,16 +1667,26 @@ impl CaptureTask {
                 log::info!(
                     "releasing capture before grabbing: client {handle} has no established connection"
                 );
-                self.active_client = None;
-                self.state = State::WaitingForAck;
-                self.enter.reset();
+                self.outgoing.abort();
                 self.disconnected_since = None;
                 capture.release().await?;
                 return Ok(());
             }
-            self.active_client.replace(handle);
-            self.enter_along = event.begin_along();
             let handoff_began = Instant::now();
+            let peer_acks = self.conn.peer_supports_enter_ack(handle);
+            // A receiver of this build decides returns by position alone, so
+            // only the physical activation residual needs filtering here, by
+            // its shape: no timed window at all.
+            let guarded_receiver = self
+                .conn
+                .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
+            self.outgoing.begin(
+                handle,
+                event.begin_along(),
+                handoff_began,
+                peer_acks,
+                guarded_receiver,
+            );
             // A capture started by our own pointer push: the push keeps
             // going for a moment, and that motion is not the user's.
             if self
@@ -1705,13 +1696,6 @@ impl CaptureTask {
             {
                 self.drop_motion_until = Some(handoff_began + PUSHED_MOTION_DROP);
             }
-            // A receiver of this build decides returns by position alone, so
-            // only the physical activation residual needs filtering here, by
-            // its shape: no timed window at all.
-            let guarded_receiver = self
-                .conn
-                .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
-            self.guard.arm(handoff_began, guarded_receiver);
             self.handoff_begin_at = Some(handoff_began);
             self.flush_handoff_window();
             input_capture::take_input_queue_delay_ms();
@@ -1737,26 +1721,19 @@ impl CaptureTask {
                 Some(&format!("client {handle}")),
                 &[
                     ("pos", format!("{:?}", self.get_pos(handle))),
-                    ("along", format!("{:?}", self.enter_along)),
+                    ("along", format!("{:?}", self.outgoing.along())),
                 ],
             );
             // The first motion of the hand-off must not wait for a batch
             // window inherited from the movement on the previous screen.
             self.coalescer.arm_leading_edge();
-            if self.conn.peer_supports_enter_ack(handle) {
-                // The peer echoes the serial back, so a lost `Enter` can be
-                // retransmitted and a duplicate one can be dropped.
-                self.state = State::WaitingForAck;
-                self.enter.begin(Instant::now(), ENTER_TIMEOUT);
-                self.last_enter_pair = None;
-            } else {
-                // Legacy peer (e.g. any upstream release): it never
-                // acknowledges `Enter`. Waiting for an `Ack` would release
-                // the grab, immediately re-grab at the barrier and fight the
-                // peer for the pointer, freezing both machines.
+            // A peer that echoes the serial back gets its lost `Enter`
+            // retransmitted and a duplicate dropped. A legacy peer (any
+            // upstream release) never acknowledges: waiting for an `Ack` would
+            // release the grab, re-grab at the barrier and fight the peer for
+            // the pointer, freezing both machines.
+            if !peer_acks {
                 log::debug!("client {handle} is a legacy peer: fire-and-forget Enter");
-                self.enter.reset();
-                self.state = State::Sending;
             }
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -1785,7 +1762,7 @@ impl CaptureTask {
 
         // The activation residual right after a crossing must not reach the
         // peer (see [`ResidualGuard`]).
-        if self.guard.armed().is_some() {
+        if self.outgoing.guard().armed().is_some() {
             let outward_px = match event {
                 CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) => Some(
                     self.get_pos(handle)
@@ -1794,7 +1771,11 @@ impl CaptureTask {
                 ),
                 _ => None,
             };
-            if let Verdict::Drop(dropped) = self.guard.on_event(Instant::now(), outward_px) {
+            if let Verdict::Drop(dropped) = self
+                .outgoing
+                .guard_mut()
+                .on_event(Instant::now(), outward_px)
+            {
                 if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
                     dx, dy, ..
                 })) = event
@@ -1802,7 +1783,7 @@ impl CaptureTask {
                     handoff_trace::event(
                         "controller",
                         "capture.reverse_motion_dropped",
-                        Some(self.enter.serial()),
+                        Some(self.outgoing.serial()),
                         Some(&format!("client {handle}")),
                         &[
                             ("dx", dx.to_string()),
@@ -1830,7 +1811,7 @@ impl CaptureTask {
         // on the normal cadence (a lost `Enter` is repaired ahead of it by
         // `pair_enter_if_due`), so the handshake window does not drop the first
         // movements.
-        if self.coalescer.enabled() && self.active_client == Some(handle) {
+        if self.coalescer.enabled() && self.outgoing.is_active(handle) {
             if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time, dx, dy })) =
                 event
             {
@@ -1862,7 +1843,7 @@ impl CaptureTask {
                             handoff_trace::event(
                                 "controller",
                                 "controller.input_gap_exceeded",
-                                Some(self.enter.serial()),
+                                Some(self.outgoing.serial()),
                                 Some(&format!("client {handle}")),
                                 &[("gap_us", gap.as_micros().to_string())],
                             );
@@ -1882,9 +1863,7 @@ impl CaptureTask {
         // Preserve ordering: never let a discrete event overtake pending
         // motion. `Begin` is excluded because it is the *start* of a new
         // session and any pending motion belongs to the old one.
-        if self.active_client == Some(handle)
-            && !event.is_begin()
-            && !self.flush_handle(handle).await
+        if self.outgoing.is_active(handle) && !event.is_begin() && !self.flush_handle(handle).await
         {
             return self.release_capture(capture, None).await;
         }
@@ -1913,7 +1892,7 @@ impl CaptureTask {
                 handoff_trace::event(
                     "controller",
                     "capture.enter_queued",
-                    Some(self.enter.serial()),
+                    Some(self.outgoing.serial()),
                     Some(&format!("client {handle}")),
                     &[(
                         "elapsed_us",
@@ -1962,7 +1941,7 @@ impl CaptureTask {
                     handoff_trace::event(
                         "controller",
                         "capture.enter_sent",
-                        Some(self.enter.serial()),
+                        Some(self.outgoing.serial()),
                         Some(&format!("client {handle}")),
                         &[(
                             "elapsed_us",
@@ -1979,7 +1958,7 @@ impl CaptureTask {
                 // redundant `Leave(0)` and makes the common case survive an
                 // isolated packet loss; the receiver re-acks instead of
                 // re-applying it.
-                if is_begin && self.state == State::WaitingForAck {
+                if is_begin && self.outgoing.before_ack() {
                     let repair = self.enter_event(handle, opposite_pos);
                     let _ = self.conn.send_now(repair, handle).await;
                 }
@@ -2019,22 +1998,14 @@ impl CaptureTask {
     /// the worst case down to [`ENTER_PAIR_THROTTLE`] without a retransmission
     /// flood: the receiver deduplicates the serial and only re-acks it.
     async fn pair_enter_if_due(&mut self, handle: CaptureHandle) {
-        if self.state != State::WaitingForAck
-            || self.enter.awaiting_ack().is_none()
-            || self.active_client != Some(handle)
-        {
-            return;
-        }
-        if self
-            .last_enter_pair
-            .is_some_and(|last| last.elapsed() < ENTER_PAIR_THROTTLE)
-        {
+        let now = Instant::now();
+        if !self.outgoing.pair_due(handle, now, ENTER_PAIR_THROTTLE) {
             return;
         }
         let Some(pos) = self.get_pos(handle) else {
             return;
         };
-        self.last_enter_pair = Some(Instant::now());
+        self.outgoing.paired(now);
         let event = self.enter_event(handle, to_proto_pos(pos.opposite()));
         let _ = self.conn.send_now(event, handle).await;
     }
@@ -2128,7 +2099,7 @@ impl CaptureTask {
             handoff_trace::event(
                 "controller",
                 "capture.first_motion_sent",
-                Some(self.enter.serial()),
+                Some(self.outgoing.serial()),
                 Some(&format!("client {handle}")),
                 &[
                     ("elapsed_us", elapsed.as_micros().to_string()),
@@ -2165,19 +2136,21 @@ impl CaptureTask {
     /// the capture if the peer never answers.
     async fn retransmit_enter(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         let retry_interval = adaptive_enter_retry_interval(
-            self.active_client.and_then(|h| self.conn.peer_rtt_ms(h)),
+            self.outgoing
+                .active()
+                .and_then(|h| self.conn.peer_rtt_ms(h)),
         );
-        match self.enter.tick(Instant::now(), retry_interval) {
+        match self.outgoing.tick(Instant::now(), retry_interval) {
             EnterTick::Idle => return Ok(()),
             EnterTick::GiveUp => {
-                if let Some(handle) = self.active_client {
+                if let Some(handle) = self.outgoing.active() {
                     log::warn!("client {handle} did not acknowledge Enter, releasing capture");
                 }
                 return self.release_capture(capture, None).await;
             }
             EnterTick::Retransmit => {}
         }
-        let Some(handle) = self.active_client else {
+        let Some(handle) = self.outgoing.active() else {
             return Ok(());
         };
         let Some(pos) = self.get_pos(handle) else {
@@ -2208,7 +2181,10 @@ impl CaptureTask {
         // (pending motion, key-ups, `Leave`) never delays it. The held keys
         // are taken before, because releasing clears the capture's set.
         let held_keys = capture.take_pressed_keys();
-        let active_pos = self.active_client.and_then(|handle| self.get_pos(handle));
+        let active_pos = self
+            .outgoing
+            .active()
+            .and_then(|handle| self.get_pos(handle));
         let released = if let (Some(pos), Some(along)) = (active_pos, return_along) {
             capture.release_at(pos, along).await
         } else {
@@ -2222,13 +2198,10 @@ impl CaptureTask {
         // into another release.
         self.flush_motion_now().await;
         self.disconnected_since = None;
-        self.state = State::WaitingForAck;
-        self.enter.reset();
-        // The hand-off is over: a later session starts from a clean estimate.
-        self.guard.clear();
+        let ended = self.outgoing.end();
 
         // If we have an active client, notify them we're leaving
-        if let Some(handle) = self.active_client.take() {
+        if let Some(handle) = ended {
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
@@ -2288,13 +2261,6 @@ impl CaptureTask {
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    WaitingForAck,
-    Sending,
 }
 
 /// Whether `event` is a lock key captured while a locally injected lock key
@@ -2503,6 +2469,7 @@ mod enter_state_tests {
 mod capture_handle_tests {
     use super::*;
     use crate::client::ClientManager;
+    use crate::handoff::outgoing::Session;
     use crate::handoff::outgoing::{ACTIVATION_BURST_MAX_DELTAS, HANDOFF_RESIDUAL_MAX_PX};
 
     fn certificate() -> webrtc_dtls::crypto::Certificate {
@@ -2574,8 +2541,8 @@ mod capture_handle_tests {
         let modern_handle = modern.add_with_config(config(true));
         modern.set_peer_hello(modern_handle, Some(*b"fork0000"), 1, CAPABILITIES, None);
         let mut task = capture_task_with_manager(vec![], modern);
-        task.enter_along = Some(0.25);
-        task.enter.begin(Instant::now(), Duration::from_secs(2));
+        task.outgoing
+            .set_for_test(Session::AwaitingAck(7), Some(0.25), Instant::now());
         match task.enter_event(modern_handle, ProtoPosition::Right) {
             ProtoEvent::EnterAt { pos, along, .. } => {
                 assert_eq!(pos as u8, ProtoPosition::Right as u8);
@@ -2588,8 +2555,8 @@ mod capture_handle_tests {
         let legacy_handle = legacy.add_with_config(config(true));
         legacy.set_peer_hello(legacy_handle, Some(*b"legacy00"), 0, 0, None);
         let mut task = capture_task_with_manager(vec![], legacy);
-        task.enter_along = Some(0.25);
-        task.enter.begin(Instant::now(), Duration::from_secs(2));
+        task.outgoing
+            .set_for_test(Session::AwaitingAck(7), Some(0.25), Instant::now());
         assert!(matches!(
             task.enter_event(legacy_handle, ProtoPosition::Right),
             ProtoEvent::Enter { .. }
@@ -2632,8 +2599,11 @@ mod capture_handle_tests {
             &[rect(1920, 1080)],
         );
         task.set_edge_map(handle, map);
-        task.enter_along = Some(740.0 / 1440.0);
-        task.enter.begin(Instant::now(), Duration::from_secs(2));
+        task.outgoing.set_for_test(
+            Session::AwaitingAck(7),
+            Some(740.0 / 1440.0),
+            Instant::now(),
+        );
         match task.enter_event(handle, ProtoPosition::Left) {
             ProtoEvent::EnterAt { along, .. } => assert!((along - 0.5).abs() < 1e-4, "{along}"),
             other => panic!("expected EnterAt, got {other:?}"),
@@ -2651,25 +2621,28 @@ mod capture_handle_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_lost_enter_is_paired_at_most_once_per_throttle_window() {
         let mut task = capture_task(vec![(7, Position::Left, CaptureType::Default)]);
-        task.active_client = Some(7);
-        task.state = State::WaitingForAck;
-        task.enter.begin(Instant::now(), Duration::from_secs(2));
+        task.outgoing
+            .set_for_test(Session::AwaitingAck(7), None, Instant::now());
 
         task.pair_enter_if_due(7).await;
-        let first = task.last_enter_pair.expect("first pair is due immediately");
+        let first = task
+            .outgoing
+            .last_pair()
+            .expect("first pair is due immediately");
         task.pair_enter_if_due(7).await;
         assert_eq!(
-            task.last_enter_pair,
+            task.outgoing.last_pair(),
             Some(first),
             "a second call inside the throttle window must not send another Enter"
         );
 
         // Simulate the throttle window elapsing instead of sleeping.
-        task.last_enter_pair =
-            Some(Instant::now() - ENTER_PAIR_THROTTLE - Duration::from_millis(1));
+        task.outgoing.set_last_pair_for_test(Some(
+            Instant::now() - ENTER_PAIR_THROTTLE - Duration::from_millis(1),
+        ));
         task.pair_enter_if_due(7).await;
         assert!(
-            task.last_enter_pair.is_some_and(|last| last > first),
+            task.outgoing.last_pair().is_some_and(|last| last > first),
             "the next input after the throttle window gets a fresh repair Enter"
         );
     }
@@ -2677,19 +2650,24 @@ mod capture_handle_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pairing_is_inert_after_the_ack_and_for_other_handles() {
         let mut task = capture_task(vec![(7, Position::Left, CaptureType::Default)]);
-        task.active_client = Some(7);
-        task.enter.begin(Instant::now(), Duration::from_secs(2));
-        task.state = State::Sending;
+        // driving, with an `Enter` serial still in flight
+        task.outgoing
+            .set_for_test(Session::AwaitingAck(7), None, Instant::now());
+        let serial = task.outgoing.serial();
+        task.outgoing
+            .set_for_test(Session::Driving(7), None, Instant::now());
+        assert_eq!(task.outgoing.awaiting_ack(), Some(serial));
         task.pair_enter_if_due(7).await;
         assert!(
-            task.last_enter_pair.is_none(),
+            task.outgoing.last_pair().is_none(),
             "an acknowledged hand-off must not be retransmitted"
         );
 
-        task.state = State::WaitingForAck;
+        task.outgoing
+            .set_for_test(Session::AwaitingAck(7), None, Instant::now());
         task.pair_enter_if_due(8).await;
         assert!(
-            task.last_enter_pair.is_none(),
+            task.outgoing.last_pair().is_none(),
             "only the active client's hand-off is repaired"
         );
     }
@@ -2879,7 +2857,8 @@ mod capture_handle_tests {
             .expect("begin");
         // Keep the guard window wide so the assertion does not race test
         // scheduling; the real 200 ms value is pinned in a separate test.
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, -2.0, 0.0).await;
@@ -2890,7 +2869,7 @@ mod capture_handle_tests {
             "the first forward motion must be forwarded without any settle window"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX),
             "a forward delta must not disarm the reverse guard: an old receiver \
              returns on the backswing that arrives after the crossing motion"
@@ -2916,7 +2895,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
 
         // Back into the source screen: on the receiver these point out of its
@@ -2930,7 +2910,7 @@ mod capture_handle_tests {
             sent.borrow()
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 14.0),
             "the suppressed distance must be tracked"
         );
@@ -2943,7 +2923,7 @@ mod capture_handle_tests {
             "forward motion after the residual burst must be forwarded"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 14.0),
             "forward motion neither consumes the reverse budget nor disarms the guard"
         );
@@ -2954,8 +2934,8 @@ mod capture_handle_tests {
     /// sleeping: the pointer never moved clearly inward.
     fn expire_handoff_filter(task: &mut CaptureTask) {
         let expired = Instant::now() - Duration::from_millis(1);
-        task.guard.hold_until(expired);
-        task.guard.hold_until(expired);
+        task.outgoing.guard_mut().hold_until(expired);
+        task.outgoing.guard_mut().hold_until(expired);
     }
 
     /// The touchpad backswing keeps producing reverse deltas *after* the
@@ -2977,7 +2957,7 @@ mod capture_handle_tests {
             .await
             .expect("begin");
         let pinned = Instant::now() + Duration::from_secs(60);
-        task.guard.hold_until(pinned);
+        task.outgoing.guard_mut().hold_until(pinned);
 
         // The crossing motion is forwarded at once.
         send_pointer(&mut task, &mut capture, -3.0, 0.0).await;
@@ -2991,17 +2971,17 @@ mod capture_handle_tests {
             "reverse residuals after the first forward delta must stay suppressed"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 10.0),
             "the post-forward residual distance must be tracked"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.window_until),
+            task.outgoing.guard_mut().armed().map(|a| a.window_until),
             Some(pinned),
             "dropped deltas must not extend the fixed hand-off window"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.leading_until),
+            task.outgoing.guard_mut().armed().map(|a| a.leading_until),
             Some(pinned),
             "dropped deltas must not extend the position-aware bound either"
         );
@@ -3011,10 +2991,34 @@ mod capture_handle_tests {
         expire_handoff_filter(&mut task);
         send_pointer(&mut task, &mut capture, 5.0, 0.0).await;
         assert_eq!(sent_motions(&sent), vec![(-3.0, 0.0), (5.0, 0.0)]);
-        assert!(task.guard.armed().map(|a| a.remaining_px).is_none());
-        assert!(task.guard.armed().map(|a| a.window_until).is_none());
-        assert!(task.guard.armed().map(|a| a.inward_px).is_none());
-        assert!(task.guard.armed().map(|a| a.leading_until).is_none());
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.remaining_px)
+                .is_none()
+        );
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.window_until)
+                .is_none()
+        );
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.inward_px)
+                .is_none()
+        );
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.leading_until)
+                .is_none()
+        );
         capture.terminate().await.expect("terminate");
     }
 
@@ -3034,7 +3038,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, 4.0, 0.0).await;
@@ -3048,7 +3053,7 @@ mod capture_handle_tests {
             "forward deltas must be forwarded immediately, reverse deltas dropped"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(HANDOFF_RESIDUAL_MAX_PX - 9.0)
         );
         capture.terminate().await.expect("terminate");
@@ -3072,7 +3077,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, 63.272, 0.0).await;
@@ -3081,7 +3087,7 @@ mod capture_handle_tests {
             "a single large activation warp must be suppressed inside the window"
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(0.0),
             "the trace distance saturates at 0 but the window keeps the guard armed"
         );
@@ -3272,7 +3278,8 @@ mod capture_handle_tests {
         );
         type_keys(&mut task, &mut capture, &[(54, 0)]).await;
         assert_eq!(
-            task.active_client, None,
+            task.outgoing.active(),
+            None,
             "the emergency release brought the keyboard home"
         );
         assert!(
@@ -3299,7 +3306,8 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
 
         // Observed serial 2 shape: -17.96 residual + -16.94 warp (34.9 px),
@@ -3313,12 +3321,16 @@ mod capture_handle_tests {
             sent.borrow()
         );
         assert_eq!(
-            task.guard.armed().map(|a| a.remaining_px),
+            task.outgoing.guard_mut().armed().map(|a| a.remaining_px),
             Some(0.0),
             "a burst past the nominal bound saturates the trace distance"
         );
         assert!(
-            task.guard.armed().map(|a| a.window_until).is_some(),
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.window_until)
+                .is_some(),
             "the guard is bounded by the window, not by accumulated distance"
         );
 
@@ -3332,9 +3344,27 @@ mod capture_handle_tests {
             vec![(20.0, 0.0)],
             "reverse motion after the bounded filter must be forwarded unchanged"
         );
-        assert!(task.guard.armed().map(|a| a.remaining_px).is_none());
-        assert!(task.guard.armed().map(|a| a.window_until).is_none());
-        assert!(task.guard.armed().map(|a| a.inward_px).is_none());
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.remaining_px)
+                .is_none()
+        );
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.window_until)
+                .is_none()
+        );
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.inward_px)
+                .is_none()
+        );
         capture.terminate().await.expect("terminate");
     }
 
@@ -3354,9 +3384,11 @@ mod capture_handle_tests {
         task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
             .await
             .expect("begin");
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() + Duration::from_secs(60));
 
         send_pointer(&mut task, &mut capture, -3.0, 0.0).await;
@@ -3372,7 +3404,13 @@ mod capture_handle_tests {
             vec![(-3.0, 0.0), (5.0, 0.0)],
             "a reverse delta after the bounded guard must be forwarded"
         );
-        assert!(task.guard.armed().map(|a| a.remaining_px).is_none());
+        assert!(
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.remaining_px)
+                .is_none()
+        );
         capture.terminate().await.expect("terminate");
     }
 
@@ -3403,8 +3441,8 @@ mod capture_handle_tests {
         let (mut task, sent, mut capture) = guarded_receiver_task().await;
         let now = Instant::now();
         for until in [
-            task.guard.armed().map(|a| a.window_until),
-            task.guard.armed().map(|a| a.leading_until),
+            task.outgoing.guard_mut().armed().map(|a| a.window_until),
+            task.outgoing.guard_mut().armed().map(|a| a.leading_until),
         ] {
             assert!(
                 until.is_none_or(|until| until <= now),
@@ -3412,7 +3450,7 @@ mod capture_handle_tests {
             );
         }
         assert_eq!(
-            task.guard.armed().and_then(|a| a.shape),
+            task.outgoing.guard_mut().armed().and_then(|a| a.shape),
             Some(crate::handoff::outgoing::ResidualShape::default())
         );
 
@@ -3528,9 +3566,11 @@ mod capture_handle_tests {
             task.handle_capture_event(&mut capture, (7, CaptureEvent::BeginAt(0.5)))
                 .await
                 .expect("begin");
-            task.guard
+            task.outgoing
+                .guard_mut()
                 .hold_until(Instant::now() + Duration::from_secs(60));
-            task.guard
+            task.outgoing
+                .guard_mut()
                 .hold_until(Instant::now() + Duration::from_secs(60));
 
             let mut receiver = OldReceiverModel::default();
@@ -3614,7 +3654,8 @@ mod capture_handle_tests {
             // The fixed telemetry window expires (simulated), but the pointer
             // has not moved clearly inward; a late ~17 px activation warp
             // arrives.
-            task.guard
+            task.outgoing
+                .guard_mut()
                 .end_window(Instant::now() - Duration::from_millis(1));
             send_pointer(&mut task, &mut capture, -fwd_sign * 17.0, 0.0).await;
 
@@ -3624,12 +3665,16 @@ mod capture_handle_tests {
                 "{pos:?}: a late reverse warp next to the edge must not be forwarded"
             );
             assert_eq!(
-                task.guard.armed().map(|a| a.inward_px),
+                task.outgoing.guard_mut().armed().map(|a| a.inward_px),
                 Some(3.0),
                 "{pos:?}: the tracked inward displacement must be integrated from forwarded deltas"
             );
             assert!(
-                task.guard.armed().map(|a| a.leading_until).is_some(),
+                task.outgoing
+                    .guard_mut()
+                    .armed()
+                    .map(|a| a.leading_until)
+                    .is_some(),
                 "{pos:?}: the position-aware filter must still be armed"
             );
             capture.terminate().await.expect("terminate");
@@ -3662,7 +3707,11 @@ mod capture_handle_tests {
                 "{pos:?}: every forward delta must be forwarded immediately"
             );
             assert!(
-                task.guard.armed().map(|a| a.inward_px).is_none(),
+                task.outgoing
+                    .guard_mut()
+                    .armed()
+                    .map(|a| a.inward_px)
+                    .is_none(),
                 "{pos:?}: 60 px inward is clearly inside; the residual filter must disarm"
             );
 
@@ -3706,7 +3755,8 @@ mod capture_handle_tests {
             "the crossing motion is forwarded; both reverse residuals are suppressed"
         );
         let inward = task
-            .guard
+            .outgoing
+            .guard_mut()
             .armed()
             .map(|a| a.inward_px)
             .expect("filter still armed");
@@ -3964,18 +4014,18 @@ mod capture_handle_tests {
             .expect("a disconnected begin must release, not fail");
 
         assert!(
-            task.active_client.is_none(),
+            task.outgoing.active().is_none(),
             "the capture must not stay armed for an unreachable peer"
         );
         assert!(
-            matches!(task.state, State::WaitingForAck),
+            matches!(task.outgoing.session(), Session::Idle),
             "state must be reset, not left as Sending/Waiting for a dead peer"
         );
         assert!(
             sent.borrow().is_empty(),
             "no Enter may be sent into a link that is not connected"
         );
-        assert_eq!(task.enter.awaiting_ack(), None);
+        assert_eq!(task.outgoing.awaiting_ack(), None);
 
         capture.terminate().await.expect("terminate");
     }

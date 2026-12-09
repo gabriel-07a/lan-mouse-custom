@@ -1660,7 +1660,7 @@ fn harness_guard_model_matches_the_production_guard() {
         "window_until: now + window,",
         "(HANDOFF_REVERSE_GUARD, HANDOFF_POSITION_GUARD)",
         "remaining_px: HANDOFF_RESIDUAL_MAX_PX,",
-        "self.guard.arm(handoff_began, guarded_receiver);",
+        "self.guard.arm(now, entry_guarded);",
         // The delta is dropped whole and only the *telemetry* saturates at 0.
         "armed.remaining_px = (armed.remaining_px - outward_px).max(0.0);",
         "\"guard_remaining_us\"",

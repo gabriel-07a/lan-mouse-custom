@@ -149,13 +149,11 @@ mod replay {
     /// Simulate the old receiver's prompt `Ack`: the real one acknowledges in
     /// the same millisecond it arms (see `docs/testing/handoff-trace.md`).
     fn replay_ack(task: &mut CaptureTask) {
-        assert_eq!(
-            task.state,
-            State::WaitingForAck,
-            "the replay models a modern peer: the capture waits for the Ack"
-        );
-        task.state = State::Sending;
-        task.enter.reset();
+        let serial = task
+            .outgoing
+            .awaiting_ack()
+            .expect("the replay models a modern peer: the capture waits for the Ack");
+        assert!(task.outgoing.ack(serial));
     }
 
     async fn replay_motion(
@@ -181,10 +179,15 @@ mod replay {
     /// 204.0-205.4 ms settling cluster from the trace.
     fn replay_expire_fixed_window_only(task: &mut CaptureTask) {
         assert!(
-            task.guard.armed().map(|a| a.inward_px).is_some(),
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.inward_px)
+                .is_some(),
             "precondition: the position-aware filter must be armed after Begin"
         );
-        task.guard
+        task.outgoing
+            .guard_mut()
             .end_window(Instant::now() - Duration::from_millis(1));
     }
 
@@ -192,10 +195,15 @@ mod replay {
     /// telemetry window and the bounded position-aware filter.
     fn replay_expire_reverse_guard(task: &mut CaptureTask) {
         assert!(
-            task.guard.armed().map(|a| a.inward_px).is_some(),
+            task.outgoing
+                .guard_mut()
+                .armed()
+                .map(|a| a.inward_px)
+                .is_some(),
             "precondition: the position-aware filter must be armed after Begin"
         );
-        task.guard
+        task.outgoing
+            .guard_mut()
             .hold_until(Instant::now() - Duration::from_millis(1));
     }
 

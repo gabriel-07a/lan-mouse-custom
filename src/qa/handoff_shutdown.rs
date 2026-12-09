@@ -509,7 +509,7 @@ fn the_handoff_uses_a_bounded_residual_filter_not_a_timed_settle() {
          forward motion (the reported cursor stick at the shared edge)"
     );
     assert!(
-        capture.contains("self.guard.arm(handoff_began")
+        capture.contains("self.guard.arm(now, entry_guarded)")
             && capture.contains("remaining_px: HANDOFF_RESIDUAL_MAX_PX"),
         "a new outgoing capture must arm the reverse-residual filter"
     );

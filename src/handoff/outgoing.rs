@@ -1,14 +1,18 @@
 //! The source side of a hand-off: this PC's mouse crossed into a peer.
 //!
+//! - [`Outgoing`]: which peer this PC drives and the phase of that session;
+//!   the only owner of the pieces below.
 //! - [`EnterState`]: the `Enter`/`Ack` exchange (serial, retransmission,
 //!   give-up).
 //! - [`ResidualGuard`]: which pointer deltas right after the crossing are
 //!   activation residual and must not reach the peer.
 //!
-//! Step 1 of the plan in `docs/design/handoff-state-machine.md`; the
-//! capture task still owns `active_client` and decides when to call these.
+//! Steps 1 and 2a of the plan in `docs/design/handoff-state-machine.md`: the
+//! capture task asks and tells [`Outgoing`], and carries out the I/O.
 
 use std::time::{Duration, Instant};
+
+use input_capture::CaptureHandle;
 
 /// Nominal reverse-distance bound reported by the hand-off trace, in logical
 /// px.
@@ -67,6 +71,182 @@ pub(crate) const HANDOFF_POSITION_GUARD: Duration = Duration::from_millis(80);
 /// forward delta (the burst is at most two deltas in every trace and in the
 /// desk simulator's GNOME personality).
 pub(crate) const ACTIVATION_BURST_MAX_DELTAS: u8 = 3;
+
+/// Who this PC's mouse drives, and how far that hand-off has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Session {
+    /// The mouse is on this PC.
+    #[default]
+    Idle,
+    /// `Enter` sent to a peer that acknowledges; input is buffered and the
+    /// `Enter` retransmitted until its `Ack`.
+    AwaitingAck(CaptureHandle),
+    /// Input flows to the peer (acknowledged, or a legacy peer that never
+    /// acknowledges).
+    Driving(CaptureHandle),
+}
+
+impl Session {
+    pub(crate) fn handle(self) -> Option<CaptureHandle> {
+        match self {
+            Session::Idle => None,
+            Session::AwaitingAck(handle) | Session::Driving(handle) => Some(handle),
+        }
+    }
+}
+
+/// The source side of the hand-off, owned by the capture task. Every change
+/// to who is driven goes through [`Outgoing::begin`], [`Outgoing::ack`],
+/// [`Outgoing::abort`] or [`Outgoing::end`], so the session, the `Enter`
+/// exchange and the residual guard always change together.
+#[derive(Debug, Default)]
+pub(crate) struct Outgoing {
+    session: Session,
+    enter: EnterState,
+    /// Normalised crossing coordinate along the entry edge (`BeginAt`);
+    /// reused by retransmitted and repair `EnterAt` events.
+    along: Option<f32>,
+    /// Last time an unacknowledged `Enter` was paired with input.
+    last_pair: Option<Instant>,
+    guard: ResidualGuard,
+}
+
+impl Outgoing {
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> Session {
+        self.session
+    }
+
+    /// The peer this PC's mouse drives, acknowledged or not.
+    pub(crate) fn active(&self) -> Option<CaptureHandle> {
+        self.session.handle()
+    }
+
+    pub(crate) fn is_active(&self, handle: CaptureHandle) -> bool {
+        self.active() == Some(handle)
+    }
+
+    /// Not yet driving (idle counts too): a repair `Enter` may still help.
+    pub(crate) fn before_ack(&self) -> bool {
+        !matches!(self.session, Session::Driving(_))
+    }
+
+    pub(crate) fn serial(&self) -> u32 {
+        self.enter.serial()
+    }
+
+    pub(crate) fn awaiting_ack(&self) -> Option<u32> {
+        self.enter.awaiting_ack()
+    }
+
+    pub(crate) fn along(&self) -> Option<f32> {
+        self.along
+    }
+
+    pub(crate) fn guard(&self) -> &ResidualGuard {
+        &self.guard
+    }
+
+    pub(crate) fn guard_mut(&mut self) -> &mut ResidualGuard {
+        &mut self.guard
+    }
+
+    /// The mouse crossed into `handle` at `now`. A peer that acknowledges
+    /// gets a fresh `Enter` serial and is driven once it acks; a legacy peer
+    /// is driven at once (fire-and-forget `Enter`). A receiver with
+    /// `ENTRY_GUARDED` gets the shape-based residual guard.
+    pub(crate) fn begin(
+        &mut self,
+        handle: CaptureHandle,
+        along: Option<f32>,
+        now: Instant,
+        peer_acks: bool,
+        entry_guarded: bool,
+    ) {
+        self.along = along;
+        self.guard.arm(now, entry_guarded);
+        if peer_acks {
+            self.enter.begin(now, ENTER_TIMEOUT);
+            self.last_pair = None;
+            self.session = Session::AwaitingAck(handle);
+        } else {
+            self.enter.reset();
+            self.session = Session::Driving(handle);
+        }
+    }
+
+    /// The peer acknowledged `serial`: driving from now on. `false` for a
+    /// stale or unexpected serial.
+    pub(crate) fn ack(&mut self, serial: u32) -> bool {
+        if !self.enter.ack(serial) {
+            return false;
+        }
+        if let Session::AwaitingAck(handle) = self.session {
+            self.session = Session::Driving(handle);
+        }
+        true
+    }
+
+    /// A crossing that could not be taken (no connection): nothing is driven.
+    /// The residual guard is left as it was.
+    pub(crate) fn abort(&mut self) {
+        self.session = Session::Idle;
+        self.enter.reset();
+    }
+
+    /// The hand-off is over (released, returned, given up): the mouse is on
+    /// this PC again and a later hand-off starts from a clean estimate.
+    /// Returns the peer that was driven.
+    pub(crate) fn end(&mut self) -> Option<CaptureHandle> {
+        let ended = self.active();
+        self.session = Session::Idle;
+        self.enter.reset();
+        self.guard.clear();
+        ended
+    }
+
+    /// Retransmission timer of the unacknowledged `Enter`.
+    pub(crate) fn tick(&mut self, now: Instant, retry_interval: Duration) -> EnterTick {
+        self.enter.tick(now, retry_interval)
+    }
+
+    /// Whether input for `handle` should carry a repair copy of the still
+    /// unacknowledged `Enter` (at most one per `throttle`).
+    pub(crate) fn pair_due(&self, handle: CaptureHandle, now: Instant, throttle: Duration) -> bool {
+        self.session == Session::AwaitingAck(handle)
+            && self.enter.awaiting_ack().is_some()
+            && self
+                .last_pair
+                .is_none_or(|last| now.saturating_duration_since(last) >= throttle)
+    }
+
+    pub(crate) fn paired(&mut self, now: Instant) {
+        self.last_pair = Some(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_pair(&self) -> Option<Instant> {
+        self.last_pair
+    }
+
+    /// Tests: put the session in a given state without a capture backend.
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&mut self, session: Session, along: Option<f32>, now: Instant) {
+        self.session = session;
+        self.along = along;
+        if matches!(session, Session::AwaitingAck(_)) {
+            self.enter.begin(now, ENTER_TIMEOUT);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_pair_for_test(&mut self, at: Option<Instant>) {
+        self.last_pair = at;
+    }
+}
+
+/// Give up on a peer that never acknowledges `Enter` and release the grab.
+pub(crate) const ENTER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Handoff state for the `Enter`/`Ack` exchange.
 ///
@@ -614,5 +794,100 @@ mod residual_guard_tests {
             position_guard > HANDOFF_REVERSE_GUARD && position_guard.as_millis() <= 300,
             "the bounded position guard must stay short: {position_guard:?}"
         );
+    }
+}
+
+/// The session alone: who is driven, through begin, ack, abort and end.
+#[cfg(test)]
+mod outgoing_tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_peer_that_acknowledges_is_driven_only_after_its_ack() {
+        let t0 = Instant::now();
+        let mut out = Outgoing::default();
+        assert_eq!(out.active(), None);
+        out.begin(7, Some(0.5), t0, true, false);
+        assert_eq!(out.session(), Session::AwaitingAck(7));
+        assert!(out.before_ack());
+        assert_eq!(out.along(), Some(0.5));
+        assert!(out.guard().armed().is_some());
+        let serial = out.awaiting_ack().expect("an Enter in flight");
+        assert!(!out.ack(serial.wrapping_add(1)), "a stale serial");
+        assert_eq!(out.session(), Session::AwaitingAck(7));
+        assert!(out.ack(serial));
+        assert_eq!(out.session(), Session::Driving(7));
+        assert!(!out.before_ack());
+        assert_eq!(out.awaiting_ack(), None);
+    }
+
+    #[test]
+    fn a_legacy_peer_is_driven_at_once_without_an_enter_in_flight() {
+        let mut out = Outgoing::default();
+        out.begin(3, None, Instant::now(), false, false);
+        assert_eq!(out.session(), Session::Driving(3));
+        assert_eq!(out.awaiting_ack(), None);
+        assert_eq!(out.tick(Instant::now() + MS * 5000, MS), EnterTick::Idle);
+    }
+
+    #[test]
+    fn crossing_into_another_peer_replaces_the_session_with_a_new_serial() {
+        let t0 = Instant::now();
+        let mut out = Outgoing::default();
+        out.begin(1, None, t0, true, false);
+        let first = out.serial();
+        out.begin(2, None, t0 + MS, true, false);
+        assert_eq!(out.session(), Session::AwaitingAck(2));
+        assert_eq!(out.serial(), first.wrapping_add(1));
+        assert!(!out.ack(first), "the first peer's serial is stale now");
+    }
+
+    #[test]
+    fn end_returns_the_driven_peer_and_clears_everything() {
+        let t0 = Instant::now();
+        let mut out = Outgoing::default();
+        out.begin(7, None, t0, true, false);
+        assert_eq!(out.end(), Some(7));
+        assert_eq!(out.session(), Session::Idle);
+        assert_eq!(out.awaiting_ack(), None);
+        assert!(out.guard().armed().is_none());
+        assert_eq!(out.end(), None, "ending twice ends nothing");
+    }
+
+    #[test]
+    fn abort_drops_the_session_but_keeps_the_guard() {
+        let mut out = Outgoing::default();
+        out.begin(7, None, Instant::now(), true, false);
+        out.abort();
+        assert_eq!(out.active(), None);
+        assert_eq!(out.awaiting_ack(), None);
+        assert!(out.guard().armed().is_some());
+    }
+
+    #[test]
+    fn the_enter_gives_up_after_the_timeout() {
+        let t0 = Instant::now();
+        let mut out = Outgoing::default();
+        out.begin(7, None, t0, true, false);
+        assert_eq!(out.tick(t0 + MS * 35, MS * 35), EnterTick::Retransmit);
+        assert_eq!(out.tick(t0 + ENTER_TIMEOUT, MS * 35), EnterTick::GiveUp);
+    }
+
+    #[test]
+    fn a_repair_enter_is_due_once_per_throttle_and_only_before_the_ack() {
+        let t0 = Instant::now();
+        let throttle = MS * 5;
+        let mut out = Outgoing::default();
+        out.begin(7, None, t0, true, false);
+        assert!(out.pair_due(7, t0, throttle));
+        assert!(!out.pair_due(8, t0, throttle), "only the driven peer");
+        out.paired(t0);
+        assert!(!out.pair_due(7, t0 + MS, throttle));
+        assert!(out.pair_due(7, t0 + throttle, throttle));
+        let serial = out.awaiting_ack().unwrap();
+        out.ack(serial);
+        assert!(!out.pair_due(7, t0 + throttle * 10, throttle));
     }
 }
