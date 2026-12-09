@@ -24,8 +24,6 @@
 //! PC's over the encrypted link.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -62,7 +60,7 @@ pub(crate) fn path() -> Option<PathBuf> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|w| w.path.clone())
+        .map(|w| w.file.path().to_path_buf())
 }
 
 /// Append one record. `fields` must be a JSON object; `ts`, `ts_us` and
@@ -84,42 +82,7 @@ pub(crate) fn tail(max_bytes: u64) -> String {
 }
 
 fn tail_of(path: &Path, max_bytes: u64) -> String {
-    let mut parts = Vec::new();
-    let mut budget = max_bytes;
-    for file in std::iter::once(path.to_path_buf()).chain((1..=KEEP).map(|n| rotated(path, n))) {
-        if budget == 0 {
-            break;
-        }
-        let Ok(text) = read_tail(&file, budget) else {
-            continue;
-        };
-        budget = budget.saturating_sub(text.len() as u64);
-        parts.push(text);
-    }
-    parts.reverse();
-    parts.concat()
-}
-
-fn read_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
-    let mut skipped = String::new();
-    if start > 0 {
-        // drop the partial first line
-        reader.read_line(&mut skipped)?;
-    }
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut reader, &mut text)?;
-    Ok(text)
-}
-
-fn rotated(path: &Path, n: u32) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{n}"));
-    PathBuf::from(name)
+    crate::rotating_log::tail(path, KEEP, max_bytes)
 }
 
 /// RFC 3339 UTC with milliseconds, without a date library.
@@ -147,44 +110,16 @@ pub(crate) fn rfc3339(time: SystemTime) -> String {
 }
 
 struct Writer {
-    path: PathBuf,
-    file: Option<File>,
-    size: u64,
+    file: crate::rotating_log::RotatingLog,
     warned: bool,
 }
 
 impl Writer {
     fn new(path: PathBuf) -> Self {
         Self {
-            path,
-            file: None,
-            size: 0,
+            file: crate::rotating_log::RotatingLog::new(path, MAX_SIZE, KEEP),
             warned: false,
         }
-    }
-
-    fn open(&mut self) -> std::io::Result<&mut File> {
-        if self.file.is_none() {
-            if let Some(dir) = self.path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            self.size = file.metadata()?.len();
-            self.file = Some(file);
-        }
-        Ok(self.file.as_mut().expect("just opened"))
-    }
-
-    fn rotate(&mut self) {
-        self.file = None;
-        for n in (1..KEEP).rev() {
-            let _ = std::fs::rename(rotated(&self.path, n), rotated(&self.path, n + 1));
-        }
-        let _ = std::fs::rename(&self.path, rotated(&self.path, 1));
-        self.size = 0;
     }
 
     fn write(&mut self, kind: &str, fields: Value, now: SystemTime) {
@@ -200,21 +135,13 @@ impl Writer {
         }
         let mut text = Value::Object(line).to_string();
         text.push('\n');
-        if self.size + text.len() as u64 > MAX_SIZE {
-            self.rotate();
-        }
-        let result = self.open().and_then(|file| file.write_all(text.as_bytes()));
-        match result {
-            Ok(()) => self.size += text.len() as u64,
-            Err(e) => {
-                self.file = None;
-                if !self.warned {
-                    self.warned = true;
-                    log::warn!(
-                        "cannot write the connection log {}: {e}",
-                        self.path.display()
-                    );
-                }
+        if let Err(e) = self.file.append(text.as_bytes()) {
+            if !self.warned {
+                self.warned = true;
+                log::warn!(
+                    "cannot write the connection log {}: {e}",
+                    self.file.path().display()
+                );
             }
         }
     }
@@ -233,6 +160,7 @@ pub(crate) fn percentiles_us(samples: &mut [u64]) -> (u64, u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rotating_log::rotated;
 
     fn temp(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

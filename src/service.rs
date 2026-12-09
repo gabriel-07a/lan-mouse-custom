@@ -2288,6 +2288,15 @@ impl Service {
                 ),
                 crate::conn_log::tail(REPORT_CONN_LOG_BYTES),
             ),
+            (
+                format!(
+                    "Service log (end, {})",
+                    crate::service_log::path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "off".into())
+                ),
+                crate::service_log::tail(REPORT_SERVICE_LOG_BYTES),
+            ),
         ];
         #[cfg(target_os = "linux")]
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -4691,6 +4700,8 @@ fn return_retry_delay(attempts: u32) -> Duration {
 /// How much of the connection log goes into a diagnostic report (and so into
 /// the logs sent to a peer).
 const REPORT_CONN_LOG_BYTES: u64 = 1024 * 1024;
+/// End of the service log in a diagnostic report (and so in a peer's bundle).
+const REPORT_SERVICE_LOG_BYTES: u64 = 512 * 1024;
 
 /// How often live links are snapshotted into the connection log.
 const LINK_LOG_INTERVAL: Duration = Duration::from_secs(10);

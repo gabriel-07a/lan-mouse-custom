@@ -406,9 +406,16 @@ The Enter serial is in both hand-off summaries, so the two sides line up:
 a gap in the controller's `capture` too is a hand that paused, a gap only
 in `send` a busy sender, a gap only at the receiver the network.
 
+**Service log**: the daemon also writes everything it logs (the
+`LAN_MOUSE_LOG_LEVEL` lines, default `info`) to `service.log` in the same
+directory, rotated at 2 MiB into `.1` and `.2`; a panic is added as one
+`PANIC` line. stderr still gets every line (the systemd journal on Linux),
+but on Windows the daemon has no console, so this file is the only place
+its log survives.
+
 **Collecting both PCs' logs**: Settings → "Collect logs from both PCs" or
-`lan-mouse cli collect-logs` writes this PC's diagnostic report (now with
-the end of its connection log) and sends `LogRequest` to every connected
+`lan-mouse cli collect-logs` writes this PC's diagnostic report (with the
+end of its connection log and of its service log) and sends `LogRequest` to every connected
 peer advertising `LOG_SHARE`. The peer answers with its own report as
 clipboard transfer frames behind the first byte `0xC0`: the same chunking,
 acknowledgements and retransmission as a copy, but outside the clipboard
@@ -458,8 +465,8 @@ only and disappear on restart.
 
 | OS | Config, identity and audit | Extra runtime state |
 | --- | --- | --- |
-| Linux | `${XDG_CONFIG_HOME:-~/.config}/lan-mouse/` (`config.toml`, `lan-mouse.pem`), `${XDG_STATE_HOME:-~/.local/state}/lan-mouse/` (`audit.jsonl`) | portal consent tokens in the state directory (`input-capture.token`, `remote-desktop.token`, `clipboard.token`), migrated from the legacy `${XDG_CACHE_HOME:-~/.cache}/lan-mouse/` |
-| Windows | `%LOCALAPPDATA%\lan-mouse\` (`config.toml`, `lan-mouse.pem`, `audit.jsonl`) | installation itself: `%PROGRAMFILES64%\Lan Mouse`, shortcuts, `HKLM` keys, firewall rule `Lan Mouse` |
+| Linux | `${XDG_CONFIG_HOME:-~/.config}/lan-mouse/` (`config.toml`, `lan-mouse.pem`), `${XDG_STATE_HOME:-~/.local/state}/lan-mouse/` (`audit.jsonl`, `connection.jsonl`, `service.log`) | portal consent tokens in the state directory (`input-capture.token`, `remote-desktop.token`, `clipboard.token`), migrated from the legacy `${XDG_CACHE_HOME:-~/.cache}/lan-mouse/` |
+| Windows | `%LOCALAPPDATA%\lan-mouse\` (`config.toml`, `lan-mouse.pem`, `audit.jsonl`, `connection.jsonl`, `service.log`) | installation itself: `%PROGRAMFILES64%\Lan Mouse`, shortcuts, `HKLM` keys, firewall rule `Lan Mouse` |
 
 **Upgrade vs fresh install.** Package upgrades intentionally keep the user's
 configuration. A *fresh* install must not resurrect devices from an older

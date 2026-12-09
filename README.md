@@ -143,6 +143,10 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   (quando o movimento foi capturado, enviado e chegou, e os maiores
   buracos), latência e perda do link a cada 10 s, sinal do Wi-Fi, quedas,
   suspensões e reinícios. Só tempos e contagens, nunca o que foi digitado.
+- O serviço também grava o próprio log em `service.log`, na mesma pasta
+  (`%LOCALAPPDATA%\lan-mouse` no Windows, `~/.local/state/lan-mouse` no
+  Linux), com no máximo ~6 MiB. No Windows é o único lugar onde esse log
+  fica, e o fim dele vai no relatório de diagnóstico.
 - **Configurações → Coletar logs dos dois PCs** (ou
   `lan-mouse-custom cli collect-logs`) salva o relatório deste PC e busca o
   do outro pelo próprio link criptografado, inclusive do Windows, sem

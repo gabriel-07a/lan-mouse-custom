@@ -57,14 +57,22 @@ fn main() {
     // still visible.
     attach_parent_console();
 
+    // The daemon runs without a console: on Windows its stderr goes nowhere,
+    // so it also logs to a file (see `lan_mouse::service_log`).
+    let daemon = is_daemon_invocation(std::env::args().skip(1));
+
     // init logging
     let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
-    env_logger::init_from_env(env);
+    let mut logger = env_logger::Builder::from_env(env);
+    if daemon {
+        logger.target(lan_mouse::service_log::target(
+            lan_mouse::service_log::default_path(),
+        ));
+    }
+    logger.init();
 
-    // The daemon runs without a console (and on Windows without any log the
-    // user can find): its window learns why it died only from the file the
-    // daemon leaves behind (see `lan_mouse_ipc::service_files`).
-    let daemon = is_daemon_invocation(std::env::args().skip(1));
+    // Its window learns why it died only from the file the daemon leaves
+    // behind (see `lan_mouse_ipc::service_files`).
     if daemon {
         record_panics_as_start_failure();
     }
@@ -87,6 +95,7 @@ fn is_daemon_invocation(mut args: impl Iterator<Item = String>) -> bool {
 fn record_panics_as_start_failure() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        lan_mouse::service_log::record_panic(&info.to_string());
         lan_mouse_ipc::service_files::record_start_failure(&format!(
             "the Lan Mouse service crashed: {info}"
         ));
