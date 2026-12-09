@@ -131,6 +131,11 @@ struct ConnCtx {
     /// when a connect intent was last sent per handle (see
     /// [`crate::listen::ConnectIntents`])
     intent_sent: Rc<RefCell<HashMap<ClientHandle, Instant>>>,
+    /// Set by [`LanMouseConnection::shut_down`]: no transport is dialed or
+    /// installed any more. The background tasks hold clones of this context,
+    /// so without it a stopped service kept reconnecting with its identity
+    /// and fought the next service of the same PC for the peer's session.
+    shut_down: Rc<Cell<bool>>,
 }
 
 /// Latency measurement state of one outgoing transport.
@@ -182,6 +187,9 @@ impl ConnCtx {
         // undone by that retry and the controller silently re-established the
         // session behind the UI's back. Only an explicit activation may start
         // a new session.
+        if self.shut_down.get() {
+            return;
+        }
         if !self.client_manager.is_active(handle) {
             log::debug!("client {handle}: refusing to connect, client is not active");
             return;
@@ -202,7 +210,7 @@ impl ConnCtx {
 
     /// Keep trying to restore a connection for an active client.
     fn schedule_reconnect(&self, handle: ClientHandle) {
-        if !self.client_manager.is_active(handle) {
+        if self.shut_down.get() || !self.client_manager.is_active(handle) {
             return;
         }
         if !self.reconnecting.borrow_mut().insert(handle) {
@@ -213,7 +221,7 @@ impl ConnCtx {
             let mut delay = RECONNECT_BACKOFF_MIN;
             loop {
                 tokio::time::sleep(delay).await;
-                if !ctx.client_manager.is_active(handle) {
+                if ctx.shut_down.get() || !ctx.client_manager.is_active(handle) {
                     break;
                 }
                 if ctx.active(handle).is_some() {
@@ -380,6 +388,7 @@ impl LanMouseConnection {
             cable_failed_at: Default::default(),
             path_watch: Default::default(),
             intent_sent: Default::default(),
+            shut_down: Default::default(),
         };
         Self {
             sender: ConnectionSender { ctx },
@@ -387,6 +396,20 @@ impl LanMouseConnection {
             clipboard_rx: Some(clipboard_rx),
             log_rx: Some(log_rx),
             state_rx: Some(state_rx),
+        }
+    }
+
+    /// Stop for good: close every live transport (the peer gets a close
+    /// notify and sees the link end now, not at its ping timeout) and dial
+    /// nothing more, background reconnects included.
+    pub(crate) async fn shut_down(&self) {
+        let ctx = &self.sender.ctx;
+        ctx.shut_down.set(true);
+        let live: Vec<_> = ctx.active.borrow_mut().drain().collect();
+        for (handle, active) in live {
+            ctx.client_manager.set_active_addr(handle, None);
+            ctx.notify_connected(handle, false);
+            let _ = active.conn.close().await;
         }
     }
 
@@ -1152,6 +1175,9 @@ async fn path_watcher(ctx: ConnCtx) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        if ctx.shut_down.get() {
+            return;
+        }
         let live = ctx
             .active
             .borrow()
@@ -1348,6 +1374,11 @@ async fn connect_to_handle(
         // A dial can race the peer's AuthRevoke (or a local deactivate). The
         // handshake may already have succeeded while the client was marked
         // inactive; never install a transport for an inactive client.
+        if ctx.shut_down.get() {
+            log::debug!("client {handle}: discarding connection to {addr}, shutting down");
+            let _ = conn.close().await;
+            return Ok(());
+        }
         if !ctx.client_manager.is_active(handle) {
             log::info!(
                 "client {handle}: discarding connection to {addr}, the client was deactivated while dialing"
@@ -1809,7 +1840,10 @@ async fn receive_loop(ctx: ConnCtx, handle: ClientHandle, active: ActiveConnecti
         }
         let n = match active.conn.recv(&mut buf).await {
             Ok(n) => n,
-            Err(_) => break,
+            Err(e) => {
+                log::warn!("recv error from {addr}: {e}");
+                break;
+            }
         };
         // A replacement transport may have been installed while this one was
         // blocked in `recv`; never let stale data touch the client state.
@@ -1944,7 +1978,6 @@ async fn receive_loop(ctx: ConnCtx, handle: ClientHandle, active: ActiveConnecti
             Err(e) => log::debug!("ignoring undecodable event from {addr}: {e}"),
         }
     }
-    log::warn!("recv error");
     ctx.disconnect(handle, active.generation).await;
 }
 
@@ -2380,6 +2413,64 @@ mod tests {
 
                 listener_a.terminate().await;
                 listener_b.terminate().await;
+            })
+            .await;
+    }
+
+    /// A stopped service must let go of its peers: its links close at once
+    /// (the peer is told, not left to its ping timeout) and nothing dials
+    /// again. Background tasks kept reconnecting with the PC's identity after
+    /// a service stopped, and fought the next service of the same PC for the
+    /// peer's session: each one's dial made the peer close the other's link.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_shut_down_connection_closes_its_link_and_never_redials() {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let port = free_udp_port();
+                let listener_cert = unique_cert("shutdown-listener");
+                let client_cert = unique_cert("shutdown-client");
+                let fp = crypto::certificate_fingerprint(&client_cert);
+                let mut listener = listener_with_authorized(port, listener_cert, vec![fp]).await;
+
+                let (manager, handle) = client_manager_for(port);
+                let conn = LanMouseConnection::new(client_cert, manager.clone(), 2000);
+                conn.send(
+                    ProtoEvent::Enter {
+                        pos: ProtoPosition::Right,
+                        serial: 1,
+                    },
+                    handle,
+                )
+                .await
+                .expect("enter");
+                expect_event(&mut listener, |e| matches!(e, ProtoEvent::Enter { .. })).await;
+
+                conn.shut_down().await;
+                assert!(!conn.is_connected(handle));
+                // well inside the ping timeout (two missed 2 s rounds)
+                let closed = tokio::time::timeout(Duration::from_secs(1), async {
+                    while let Some(event) = listener.next().await {
+                        if matches!(event, ListenEvent::Closed { .. }) {
+                            return;
+                        }
+                    }
+                })
+                .await;
+                assert!(closed.is_ok(), "the peer was not told the link closed");
+
+                conn.ensure_connected(handle);
+                let redial = tokio::time::timeout(RECONNECT_BACKOFF_MIN * 6, async {
+                    while let Some(event) = listener.next().await {
+                        if matches!(event, ListenEvent::Accept { .. }) {
+                            return;
+                        }
+                    }
+                })
+                .await;
+                assert!(redial.is_err(), "a shut down connection dialed again");
+                assert!(!conn.is_connected(handle));
+                listener.terminate().await;
             })
             .await;
     }

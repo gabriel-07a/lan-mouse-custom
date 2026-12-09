@@ -57,10 +57,16 @@ pub(crate) trait CaptureConnection {
     async fn recv(&mut self) -> (CaptureHandle, ProtoEvent);
     async fn disconnect(&self, handle: CaptureHandle);
     async fn drop_transport(&self, handle: CaptureHandle);
+    /// Close every link and dial nothing more: the capture task has stopped.
+    async fn shut_down(&self) {}
 }
 
 #[async_trait::async_trait(?Send)]
 impl CaptureConnection for LanMouseConnection {
+    async fn shut_down(&self) {
+        LanMouseConnection::shut_down(self).await
+    }
+
     fn peer_supports_enter_ack(&self, handle: CaptureHandle) -> bool {
         LanMouseConnection::peer_supports_enter_ack(self, handle)
     }
@@ -978,6 +984,13 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
+        self.run_until_cancelled().await;
+        // The capture task owns the connection: once it stops, nothing may
+        // dial again with this PC's identity (see `LanMouseConnection::shut_down`).
+        self.conn.shut_down().await;
+    }
+
+    async fn run_until_cancelled(&mut self) {
         let mut recovery = crate::recovery::Recovery::default();
         loop {
             let started = Instant::now();
