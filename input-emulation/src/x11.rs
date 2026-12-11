@@ -57,6 +57,9 @@ pub(crate) struct X11Emulation {
     /// past the entry edge); X11 only clamps the pointer and tells nobody
     edge_return: Option<crate::EdgeReturnNotifier>,
     edge_return_latch: super::absolute::EdgeReturnLatch,
+    /// a drag holds at the edge: no return hand-off (see
+    /// [`crate::Emulation::hold_edge_return`])
+    edge_return_held: bool,
 }
 
 unsafe impl Send for X11Emulation {}
@@ -113,6 +116,7 @@ impl X11Emulation {
             remote_edge: None,
             edge_return: None,
             edge_return_latch: Default::default(),
+            edge_return_held: false,
         })
     }
 
@@ -153,6 +157,10 @@ impl X11Emulation {
         let Some(entry) = self.remote_edge else {
             return;
         };
+        if self.edge_return_held {
+            // a drag rests at the edge (see `hold_edge_return`)
+            return;
+        }
         let Some((pointer, size)) = self.pointer_and_screen() else {
             return;
         };
@@ -310,6 +318,10 @@ impl Drop for X11Emulation {
 impl Emulation for X11Emulation {
     fn set_edge_return_notifier(&mut self, notifier: crate::EdgeReturnNotifier) {
         self.edge_return = Some(notifier);
+    }
+
+    fn hold_edge_return(&mut self, hold: bool) {
+        self.edge_return_held = hold;
     }
 
     async fn end_remote_control(&mut self) {

@@ -16,7 +16,7 @@ SIZES = 3  # fluidity::SIZES
 SCENARIOS = [
     "CrossAndStop", "RoundTrip", "QuickReturn", "EdgeStart", "EdgeEnd",
     "NearCornerLow", "NearCornerHigh", "SlowCrawl", "Flick", "DragHold",
-    "DragCross", "HandSwitch", "BothMice", "KeyHeldAcrossReturn",
+    "DragCross", "DragHoldBack", "HandSwitch", "BothMice", "KeyHeldAcrossReturn",
     "HotkeyFromEither",
 ]
 TWO_HANDS = {"HandSwitch", "BothMice", "HotkeyFromEither"}

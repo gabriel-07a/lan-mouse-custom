@@ -1599,6 +1599,23 @@ impl CaptureTask {
             return Ok(None);
         }
 
+        if capture_type == CaptureType::EnterOnly
+            && event.is_begin()
+            && self.remote_peer.is_some()
+            && self.drag_across == lan_mouse_ipc::DragAcross::Hold
+        {
+            // A drag the peer drives here reached the edge back to it (the
+            // backend sees the injected pointer, like Windows hooks): it
+            // cannot continue over there, so it rests at the edge until the
+            // button is let go, and the take-back waits for the next push.
+            let held = capture.held_buttons().await.unwrap_or_default();
+            if !held.is_empty() {
+                log::debug!("holding a driven drag at the edge: buttons {held:?} are down");
+                capture.release().await?;
+                return Ok(None);
+            }
+        }
+
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
             self.emergency.reset();

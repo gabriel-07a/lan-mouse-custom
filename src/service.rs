@@ -357,6 +357,7 @@ impl Service {
             capture.last_injected(),
         );
         emulation.set_absolute_sensitivity(config.absolute_pointer_sensitivity());
+        emulation.set_drag_holds(config.drag_across() == lan_mouse_ipc::DragAcross::Hold);
         capture.set_drag_across(config.drag_across());
         input_capture::set_windows_os_acceleration(config.windows_pointer_acceleration());
         crate::latency::set_keep_awake(config.keep_wifi_awake());
@@ -1024,6 +1025,8 @@ impl Service {
             FrontendRequest::SetDragAcross(policy) => {
                 self.config.set_drag_across(policy);
                 self.capture.set_drag_across(policy);
+                self.emulation
+                    .set_drag_holds(policy == lan_mouse_ipc::DragAcross::Hold);
                 self.save_config();
                 self.notify_frontend(FrontendEvent::DragAcross(policy));
             }

@@ -52,6 +52,9 @@ pub(crate) enum Scenario {
     DragHold,
     /// reach the edge holding a button with `drag_across = "cross"`
     DragCross,
+    /// drag on the target screen (driven by the source's mouse) back to the
+    /// edge it came in through (default policy: hold)
+    DragHoldBack,
     /// the other PC's own mouse takes over while it is being driven
     HandSwitch,
     /// both mice move at the same time
@@ -245,6 +248,46 @@ async fn play(desk: &Desk, case: &Case) {
             assert!(
                 !desk.pc("B").state().app_buttons.contains(&BTN_LEFT),
                 "{case:?}: B got a button press"
+            );
+        }
+        Scenario::DragHoldBack => {
+            cross(desk, "A", side, 0.5).await;
+            let (ox, oy) = outward(side);
+            // into B, then press A's button there: a drag on B's screen
+            desk.move_mouse_on("A", ox * 120.0, oy * 120.0).await;
+            desk.button_on("A", BTN_LEFT, 1).await;
+            desk.wait_until(
+                &format!("{case:?}: the drag began on B"),
+                Duration::from_secs(1),
+                |d| d.pc("B").state().app_buttons.contains(&BTN_LEFT),
+            )
+            .await;
+            // dragged back to the edge to A and on past it
+            desk.move_mouse_on("A", -ox * 400.0, -oy * 400.0).await;
+            desk.hold(
+                &format!("{case:?}: a drag on B stays on B"),
+                Duration::from_millis(300),
+                |d| d.focus() == Focus::On("B"),
+            )
+            .await;
+            assert!(
+                desk.pc("B").state().app_buttons.contains(&BTN_LEFT),
+                "{case:?}: the drag on B was broken off\n{}",
+                desk.report()
+            );
+            desk.button_on("A", BTN_LEFT, 0).await;
+            desk.wait_until(
+                &format!("{case:?}: the drop reached B"),
+                Duration::from_secs(1),
+                |d| !d.pc("B").state().app_buttons.contains(&BTN_LEFT),
+            )
+            .await;
+            // dropped at the edge: the next push leads back to A
+            desk.move_mouse_on("A", -ox * 60.0, -oy * 60.0).await;
+            desk.wait_focus("A").await;
+            assert!(
+                !desk.pc("A").state().app_buttons.contains(&BTN_LEFT),
+                "{case:?}: A got the button of B's drag"
             );
         }
         Scenario::DragCross if (case.source)().begin_on_edge_touch => {

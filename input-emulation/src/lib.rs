@@ -145,6 +145,11 @@ pub struct InputEmulation {
     /// released when the handle is destroyed: a peer that disconnects mid-drag
     /// would otherwise leave the button pressed in the OS forever.
     pressed_buttons: HashMap<EmulationHandle, HashSet<u32>>,
+    /// a drag (a peer's button held down) stays on this screen at the edge
+    /// it would return through (`drag_across = "hold"`)
+    drag_holds: bool,
+    /// what the backend was last told through [`Emulation::hold_edge_return`]
+    edge_return_held: bool,
 }
 
 impl InputEmulation {
@@ -184,6 +189,8 @@ impl InputEmulation {
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
             pressed_buttons: HashMap::new(),
+            drag_holds: true,
+            edge_return_held: false,
         })
     }
 
@@ -201,6 +208,8 @@ impl InputEmulation {
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
             pressed_buttons: HashMap::new(),
+            drag_holds: true,
+            edge_return_held: false,
         })
     }
 
@@ -215,6 +224,8 @@ impl InputEmulation {
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
             pressed_buttons: HashMap::new(),
+            drag_holds: true,
+            edge_return_held: false,
         }
     }
 
@@ -230,6 +241,33 @@ impl InputEmulation {
     /// backend's barrier detection remains the only return path there.
     pub fn set_edge_return_notifier(&mut self, notifier: EdgeReturnNotifier) {
         self.emulation.set_edge_return_notifier(notifier);
+    }
+
+    /// Whether a drag driven by a peer holds at the edge it would return
+    /// through (`true`, `drag_across = "hold"`) or may cross (`false`).
+    pub fn set_drag_holds(&mut self, holds: bool) {
+        self.drag_holds = holds;
+        self.sync_edge_return_hold();
+    }
+
+    /// Whether a peer's mouse button is held down on this machine right now.
+    pub fn has_pressed_buttons(&self) -> bool {
+        self.pressed_buttons.values().any(|b| !b.is_empty())
+    }
+
+    /// Tell the backend whether the return hand-off is held back: a drag
+    /// cannot continue on the other PC, so with `hold` it rests at the edge
+    /// until the button is let go, like a drag made with this PC's own mouse.
+    fn sync_edge_return_hold(&mut self) {
+        let held = self.drag_holds && self.has_pressed_buttons();
+        if held != self.edge_return_held {
+            self.edge_return_held = held;
+            log::debug!(
+                "{} the return hand-off while a drag is in progress",
+                if held { "holding back" } else { "allowing" }
+            );
+            self.emulation.hold_edge_return(held);
+        }
     }
 
     /// Adjust the absolute-pointer sensitivity (1.0 = 100%) live.
@@ -351,10 +389,18 @@ impl InputEmulation {
                     self.update_pressed_buttons(handle, button, state),
                     ButtonUpdate::Pressed | ButtonUpdate::Released
                 );
-                if forward {
-                    self.emulation.consume(event, handle).await?;
+                // A press holds the return back before the backend sees it;
+                // a release lets it go only once the release is injected.
+                if state != 0 {
+                    self.sync_edge_return_hold();
                 }
-                Ok(())
+                let result = if forward {
+                    self.emulation.consume(event, handle).await
+                } else {
+                    Ok(())
+                };
+                self.sync_edge_return_hold();
+                result
             }
             _ => self.emulation.consume(event, handle).await,
         }
@@ -395,6 +441,7 @@ impl InputEmulation {
             self.pressed_buttons.remove(&handle);
             self.emulation.destroy(handle).await
         }
+        self.sync_edge_return_hold();
     }
 
     pub async fn terminate(&mut self) {
@@ -468,6 +515,7 @@ impl InputEmulation {
             first_error.get_or_insert(e);
         }
 
+        self.sync_edge_return_hold();
         match first_error {
             Some(e) => Err(e),
             None => Ok(()),
@@ -578,6 +626,12 @@ pub trait Emulation: Send {
     /// it here so the service can hand control back to the peer.
     fn set_edge_return_notifier(&mut self, _notifier: EdgeReturnNotifier) {}
 
+    /// While `hold` is set a drag driven by the peer is in progress and must
+    /// rest at the edge: pushing past the entry edge is not reported as a
+    /// return hand-off, and does not use up any once-per-contact latch, so the
+    /// first push after `hold` clears is the return.
+    fn hold_edge_return(&mut self, _hold: bool) {}
+
     /// Adjust the sensitivity multiplier of the absolute pointer injection
     /// (1.0 = 100%). Takes effect live; backends without absolute injection
     /// ignore it.
@@ -633,10 +687,22 @@ mod tests {
         /// Fail every release-shaped event (key/button up, modifier reset) to
         /// exercise the release path of a peer whose backend is already dying.
         fail_on_release: bool,
+        /// every `hold_edge_return` call, with how many events had been
+        /// injected by then
+        holds: Holds,
     }
+
+    type Holds = Arc<Mutex<Vec<(bool, usize)>>>;
 
     #[async_trait]
     impl Emulation for RecordingEmulation {
+        fn hold_edge_return(&mut self, hold: bool) {
+            let injected = self.events.lock().expect("recording lock").len();
+            self.holds
+                .lock()
+                .expect("holds lock")
+                .push((hold, injected));
+        }
         async fn consume(
             &mut self,
             event: Event,
@@ -672,11 +738,14 @@ mod tests {
                 events: events.clone(),
                 synthesize_repeat,
                 fail_on_release,
+                holds: Default::default(),
             }),
             backend: Backend::Dummy,
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
             pressed_buttons: HashMap::new(),
+            drag_holds: true,
+            edge_return_held: false,
         };
         (emulation, events)
     }
@@ -691,6 +760,87 @@ mod tests {
             key,
             state,
         })
+    }
+
+    fn hold_recording(drag_holds: bool) -> (InputEmulation, Holds) {
+        let holds: Holds = Default::default();
+        let mut emulation = InputEmulation::from_backend(Box::new(RecordingEmulation {
+            holds: holds.clone(),
+            ..Default::default()
+        }));
+        emulation.set_drag_holds(drag_holds);
+        (emulation, holds)
+    }
+
+    /// "Hold at the edge while dragging" for a drag the peer drives on this
+    /// screen: the backend holds the return hand-off back from before the
+    /// press is injected until after the release is, so neither the press
+    /// nor the release can race a return through the edge.
+    #[tokio::test]
+    async fn a_peer_drag_holds_the_return_back_until_its_button_is_let_go() {
+        let (mut emulation, holds) = hold_recording(true);
+        emulation.create(1).await;
+        emulation
+            .consume(button(input_event::BTN_LEFT, 1), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            *holds.lock().unwrap(),
+            vec![(true, 0)],
+            "held before the press"
+        );
+        // a second button and a duplicate press change nothing
+        emulation
+            .consume(button(input_event::BTN_RIGHT, 1), 1)
+            .await
+            .unwrap();
+        emulation
+            .consume(button(input_event::BTN_LEFT, 1), 1)
+            .await
+            .unwrap();
+        emulation
+            .consume(button(input_event::BTN_LEFT, 0), 1)
+            .await
+            .unwrap();
+        assert_eq!(holds.lock().unwrap().len(), 1, "right is still down");
+        emulation
+            .consume(button(input_event::BTN_RIGHT, 0), 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            *holds.lock().unwrap(),
+            vec![(true, 0), (false, 4)],
+            "let go only after the last release was injected"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_leaves_mid_drag_does_not_keep_the_return_held() {
+        let (mut emulation, holds) = hold_recording(true);
+        emulation.create(1).await;
+        emulation
+            .consume(button(input_event::BTN_LEFT, 1), 1)
+            .await
+            .unwrap();
+        emulation.destroy(1).await;
+        // the press, then the button release and modifier reset of the teardown
+        assert_eq!(holds.lock().unwrap().last(), Some(&(false, 3)));
+        assert!(!emulation.has_pressed_buttons());
+    }
+
+    #[tokio::test]
+    async fn with_drag_across_cross_a_drag_does_not_hold_the_return() {
+        let (mut emulation, holds) = hold_recording(false);
+        emulation.create(1).await;
+        emulation
+            .consume(button(input_event::BTN_LEFT, 1), 1)
+            .await
+            .unwrap();
+        assert!(holds.lock().unwrap().is_empty());
+        // switching to hold mid-drag applies at once, and back again
+        emulation.set_drag_holds(true);
+        emulation.set_drag_holds(false);
+        assert_eq!(*holds.lock().unwrap(), vec![(true, 1), (false, 1)]);
     }
 
     fn button(button: u32, state: u32) -> Event {

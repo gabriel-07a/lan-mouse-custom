@@ -142,6 +142,18 @@ fn gnome_to_gnome_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_gnome_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_gnome_right_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -306,6 +318,17 @@ fn gnome_to_gnome_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn gnome_to_gnome_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -482,6 +505,18 @@ fn gnome_to_gnome_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_gnome_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -667,6 +702,18 @@ fn gnome_to_gnome_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_gnome_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_gnome_left_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -842,6 +889,18 @@ fn gnome_to_gnome_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_gnome_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -1027,6 +1086,18 @@ fn gnome_to_gnome_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_gnome_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_gnome_left_size2_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -1202,6 +1273,18 @@ fn gnome_to_gnome_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_gnome_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -1387,6 +1470,18 @@ fn gnome_to_gnome_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_gnome_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_gnome_top_size1_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -1562,6 +1657,18 @@ fn gnome_to_gnome_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_gnome_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -1747,6 +1854,18 @@ fn gnome_to_gnome_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_gnome_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_gnome_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -1922,6 +2041,18 @@ fn gnome_to_gnome_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_gnome_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -2107,6 +2238,18 @@ fn gnome_to_gnome_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_gnome_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_gnome_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -2287,6 +2430,18 @@ fn gnome_to_windows_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_windows_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_windows_right_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -2451,6 +2606,17 @@ fn gnome_to_windows_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn gnome_to_windows_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -2627,6 +2793,18 @@ fn gnome_to_windows_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_windows_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -2812,6 +2990,18 @@ fn gnome_to_windows_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_windows_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_windows_left_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -2987,6 +3177,18 @@ fn gnome_to_windows_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_windows_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -3172,6 +3374,18 @@ fn gnome_to_windows_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_windows_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_windows_left_size2_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -3347,6 +3561,18 @@ fn gnome_to_windows_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_windows_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -3532,6 +3758,18 @@ fn gnome_to_windows_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_windows_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_windows_top_size1_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -3707,6 +3945,18 @@ fn gnome_to_windows_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_windows_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -3892,6 +4142,18 @@ fn gnome_to_windows_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_windows_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_windows_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -4067,6 +4329,18 @@ fn gnome_to_windows_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_windows_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -4252,6 +4526,18 @@ fn gnome_to_windows_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_windows_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_windows_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -4432,6 +4718,18 @@ fn gnome_to_sway_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_sway_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_sway_right_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -4596,6 +4894,17 @@ fn gnome_to_sway_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn gnome_to_sway_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -4772,6 +5081,18 @@ fn gnome_to_sway_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_sway_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -4957,6 +5278,18 @@ fn gnome_to_sway_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_sway_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_sway_left_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -5132,6 +5465,18 @@ fn gnome_to_sway_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_sway_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -5317,6 +5662,18 @@ fn gnome_to_sway_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_sway_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_sway_left_size2_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -5492,6 +5849,18 @@ fn gnome_to_sway_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_sway_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -5677,6 +6046,18 @@ fn gnome_to_sway_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_sway_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_sway_top_size1_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -5852,6 +6233,18 @@ fn gnome_to_sway_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_sway_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -6037,6 +6430,18 @@ fn gnome_to_sway_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_sway_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_sway_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -6212,6 +6617,18 @@ fn gnome_to_sway_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_sway_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -6397,6 +6814,18 @@ fn gnome_to_sway_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_sway_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_sway_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::gnome,
@@ -6577,6 +7006,18 @@ fn gnome_to_x11_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_x11_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_x11_right_size0_key_held_across_return() {
     run(Case {
         source: Personality::gnome,
@@ -6705,6 +7146,17 @@ fn gnome_to_x11_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn gnome_to_x11_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -6848,6 +7300,18 @@ fn gnome_to_x11_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_x11_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -6997,6 +7461,18 @@ fn gnome_to_x11_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_x11_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_x11_left_size0_key_held_across_return() {
     run(Case {
         source: Personality::gnome,
@@ -7136,6 +7612,18 @@ fn gnome_to_x11_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_x11_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -7285,6 +7773,18 @@ fn gnome_to_x11_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_x11_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_x11_left_size2_key_held_across_return() {
     run(Case {
         source: Personality::gnome,
@@ -7424,6 +7924,18 @@ fn gnome_to_x11_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_x11_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -7573,6 +8085,18 @@ fn gnome_to_x11_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_x11_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_x11_top_size1_key_held_across_return() {
     run(Case {
         source: Personality::gnome,
@@ -7712,6 +8236,18 @@ fn gnome_to_x11_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_x11_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -7861,6 +8397,18 @@ fn gnome_to_x11_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_x11_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_x11_bottom_size0_key_held_across_return() {
     run(Case {
         source: Personality::gnome,
@@ -8000,6 +8548,18 @@ fn gnome_to_x11_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn gnome_to_x11_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -8149,6 +8709,18 @@ fn gnome_to_x11_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn gnome_to_x11_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::gnome,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn gnome_to_x11_bottom_size2_key_held_across_return() {
     run(Case {
         source: Personality::gnome,
@@ -8288,6 +8860,18 @@ fn windows_to_gnome_right_size0_drag_cross() {
         side: Position::Right,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_gnome_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -8457,6 +9041,17 @@ fn windows_to_gnome_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn windows_to_gnome_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -8633,6 +9228,18 @@ fn windows_to_gnome_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_gnome_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -8818,6 +9425,18 @@ fn windows_to_gnome_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_gnome_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_gnome_left_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -8993,6 +9612,18 @@ fn windows_to_gnome_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_gnome_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -9178,6 +9809,18 @@ fn windows_to_gnome_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_gnome_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_gnome_left_size2_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -9353,6 +9996,18 @@ fn windows_to_gnome_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_gnome_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -9538,6 +10193,18 @@ fn windows_to_gnome_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_gnome_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_gnome_top_size1_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -9713,6 +10380,18 @@ fn windows_to_gnome_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_gnome_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -9898,6 +10577,18 @@ fn windows_to_gnome_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_gnome_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_gnome_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -10073,6 +10764,18 @@ fn windows_to_gnome_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_gnome_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -10258,6 +10961,18 @@ fn windows_to_gnome_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_gnome_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_gnome_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -10438,6 +11153,18 @@ fn windows_to_windows_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_windows_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_windows_right_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -10602,6 +11329,17 @@ fn windows_to_windows_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn windows_to_windows_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -10778,6 +11516,18 @@ fn windows_to_windows_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_windows_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -10963,6 +11713,18 @@ fn windows_to_windows_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_windows_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_windows_left_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -11138,6 +11900,18 @@ fn windows_to_windows_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_windows_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -11323,6 +12097,18 @@ fn windows_to_windows_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_windows_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_windows_left_size2_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -11498,6 +12284,18 @@ fn windows_to_windows_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_windows_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -11683,6 +12481,18 @@ fn windows_to_windows_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_windows_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_windows_top_size1_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -11858,6 +12668,18 @@ fn windows_to_windows_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_windows_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -12043,6 +12865,18 @@ fn windows_to_windows_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_windows_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_windows_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -12218,6 +13052,18 @@ fn windows_to_windows_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_windows_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -12403,6 +13249,18 @@ fn windows_to_windows_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_windows_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_windows_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -12583,6 +13441,18 @@ fn windows_to_sway_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_sway_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_sway_right_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -12747,6 +13617,17 @@ fn windows_to_sway_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn windows_to_sway_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -12923,6 +13804,18 @@ fn windows_to_sway_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_sway_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -13108,6 +14001,18 @@ fn windows_to_sway_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_sway_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_sway_left_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -13283,6 +14188,18 @@ fn windows_to_sway_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_sway_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -13468,6 +14385,18 @@ fn windows_to_sway_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_sway_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_sway_left_size2_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -13643,6 +14572,18 @@ fn windows_to_sway_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_sway_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -13828,6 +14769,18 @@ fn windows_to_sway_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_sway_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_sway_top_size1_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -14003,6 +14956,18 @@ fn windows_to_sway_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_sway_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -14188,6 +15153,18 @@ fn windows_to_sway_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_sway_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_sway_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -14363,6 +15340,18 @@ fn windows_to_sway_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_sway_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -14548,6 +15537,18 @@ fn windows_to_sway_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_sway_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_sway_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::windows,
@@ -14728,6 +15729,18 @@ fn windows_to_x11_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_x11_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_x11_right_size0_key_held_across_return() {
     run(Case {
         source: Personality::windows,
@@ -14856,6 +15869,17 @@ fn windows_to_x11_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn windows_to_x11_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -14999,6 +16023,18 @@ fn windows_to_x11_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_x11_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -15148,6 +16184,18 @@ fn windows_to_x11_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_x11_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_x11_left_size0_key_held_across_return() {
     run(Case {
         source: Personality::windows,
@@ -15287,6 +16335,18 @@ fn windows_to_x11_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_x11_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -15436,6 +16496,18 @@ fn windows_to_x11_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_x11_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_x11_left_size2_key_held_across_return() {
     run(Case {
         source: Personality::windows,
@@ -15575,6 +16647,18 @@ fn windows_to_x11_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_x11_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -15724,6 +16808,18 @@ fn windows_to_x11_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_x11_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_x11_top_size1_key_held_across_return() {
     run(Case {
         source: Personality::windows,
@@ -15863,6 +16959,18 @@ fn windows_to_x11_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_x11_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -16012,6 +17120,18 @@ fn windows_to_x11_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_x11_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_x11_bottom_size0_key_held_across_return() {
     run(Case {
         source: Personality::windows,
@@ -16151,6 +17271,18 @@ fn windows_to_x11_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn windows_to_x11_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -16300,6 +17432,18 @@ fn windows_to_x11_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn windows_to_x11_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::windows,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn windows_to_x11_bottom_size2_key_held_across_return() {
     run(Case {
         source: Personality::windows,
@@ -16439,6 +17583,18 @@ fn sway_to_gnome_right_size0_drag_cross() {
         side: Position::Right,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_gnome_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -16608,6 +17764,17 @@ fn sway_to_gnome_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn sway_to_gnome_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -16784,6 +17951,18 @@ fn sway_to_gnome_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_gnome_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -16969,6 +18148,18 @@ fn sway_to_gnome_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_gnome_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_gnome_left_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -17144,6 +18335,18 @@ fn sway_to_gnome_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_gnome_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -17329,6 +18532,18 @@ fn sway_to_gnome_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_gnome_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_gnome_left_size2_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -17504,6 +18719,18 @@ fn sway_to_gnome_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_gnome_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -17689,6 +18916,18 @@ fn sway_to_gnome_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_gnome_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_gnome_top_size1_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -17864,6 +19103,18 @@ fn sway_to_gnome_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_gnome_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -18049,6 +19300,18 @@ fn sway_to_gnome_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_gnome_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_gnome_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -18224,6 +19487,18 @@ fn sway_to_gnome_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_gnome_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -18409,6 +19684,18 @@ fn sway_to_gnome_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_gnome_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::gnome,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_gnome_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -18589,6 +19876,18 @@ fn sway_to_windows_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_windows_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_windows_right_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -18753,6 +20052,17 @@ fn sway_to_windows_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn sway_to_windows_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -18929,6 +20239,18 @@ fn sway_to_windows_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_windows_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -19114,6 +20436,18 @@ fn sway_to_windows_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_windows_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_windows_left_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -19289,6 +20623,18 @@ fn sway_to_windows_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_windows_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -19474,6 +20820,18 @@ fn sway_to_windows_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_windows_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_windows_left_size2_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -19649,6 +21007,18 @@ fn sway_to_windows_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_windows_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -19834,6 +21204,18 @@ fn sway_to_windows_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_windows_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_windows_top_size1_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -20009,6 +21391,18 @@ fn sway_to_windows_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_windows_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -20194,6 +21588,18 @@ fn sway_to_windows_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_windows_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_windows_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -20369,6 +21775,18 @@ fn sway_to_windows_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_windows_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -20554,6 +21972,18 @@ fn sway_to_windows_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_windows_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::windows,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_windows_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -20734,6 +22164,18 @@ fn sway_to_sway_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_sway_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_sway_right_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -20898,6 +22340,17 @@ fn sway_to_sway_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn sway_to_sway_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -21074,6 +22527,18 @@ fn sway_to_sway_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_sway_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -21259,6 +22724,18 @@ fn sway_to_sway_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_sway_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_sway_left_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -21434,6 +22911,18 @@ fn sway_to_sway_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_sway_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -21619,6 +23108,18 @@ fn sway_to_sway_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_sway_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_sway_left_size2_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -21794,6 +23295,18 @@ fn sway_to_sway_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_sway_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -21979,6 +23492,18 @@ fn sway_to_sway_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_sway_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_sway_top_size1_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -22154,6 +23679,18 @@ fn sway_to_sway_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_sway_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -22339,6 +23876,18 @@ fn sway_to_sway_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_sway_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_sway_bottom_size0_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -22514,6 +24063,18 @@ fn sway_to_sway_bottom_size1_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_sway_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -22699,6 +24260,18 @@ fn sway_to_sway_bottom_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_sway_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::sway,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_sway_bottom_size2_hand_switch() {
     run(Case {
         source: Personality::sway,
@@ -22879,6 +24452,18 @@ fn sway_to_x11_right_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_x11_right_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_x11_right_size0_key_held_across_return() {
     run(Case {
         source: Personality::sway,
@@ -23007,6 +24592,17 @@ fn sway_to_x11_right_size1_drag_cross() {
         side: Position::Right,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[test]
+fn sway_to_x11_right_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -23150,6 +24746,18 @@ fn sway_to_x11_right_size2_drag_cross() {
         side: Position::Right,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_x11_right_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Right,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -23299,6 +24907,18 @@ fn sway_to_x11_left_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_x11_left_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_x11_left_size0_key_held_across_return() {
     run(Case {
         source: Personality::sway,
@@ -23438,6 +25058,18 @@ fn sway_to_x11_left_size1_drag_cross() {
         side: Position::Left,
         sizes: SIZES[1],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_x11_left_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -23587,6 +25219,18 @@ fn sway_to_x11_left_size2_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_x11_left_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Left,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_x11_left_size2_key_held_across_return() {
     run(Case {
         source: Personality::sway,
@@ -23726,6 +25370,18 @@ fn sway_to_x11_top_size0_drag_cross() {
         side: Position::Top,
         sizes: SIZES[0],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_x11_top_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -23875,6 +25531,18 @@ fn sway_to_x11_top_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_x11_top_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_x11_top_size1_key_held_across_return() {
     run(Case {
         source: Personality::sway,
@@ -24014,6 +25682,18 @@ fn sway_to_x11_top_size2_drag_cross() {
         side: Position::Top,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_x11_top_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Top,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 
@@ -24163,6 +25843,18 @@ fn sway_to_x11_bottom_size0_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_x11_bottom_size0_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[0],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_x11_bottom_size0_key_held_across_return() {
     run(Case {
         source: Personality::sway,
@@ -24307,6 +25999,18 @@ fn sway_to_x11_bottom_size1_drag_cross() {
 
 #[ignore = "full matrix: cargo test -- --ignored"]
 #[test]
+fn sway_to_x11_bottom_size1_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[1],
+        scenario: Scenario::DragHoldBack,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
 fn sway_to_x11_bottom_size1_key_held_across_return() {
     run(Case {
         source: Personality::sway,
@@ -24446,6 +26150,18 @@ fn sway_to_x11_bottom_size2_drag_cross() {
         side: Position::Bottom,
         sizes: SIZES[2],
         scenario: Scenario::DragCross,
+    });
+}
+
+#[ignore = "full matrix: cargo test -- --ignored"]
+#[test]
+fn sway_to_x11_bottom_size2_drag_hold_back() {
+    run(Case {
+        source: Personality::sway,
+        target: Personality::x11,
+        side: Position::Bottom,
+        sizes: SIZES[2],
+        scenario: Scenario::DragHoldBack,
     });
 }
 

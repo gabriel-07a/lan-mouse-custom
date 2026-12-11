@@ -82,6 +82,9 @@ pub(crate) struct WindowsEmulation {
     /// back out through *that* edge is the return hand-off; the other three
     /// edges must keep the cursor clamped on this screen.
     remote_edge: Option<PointerEdge>,
+    /// a drag holds at the edge: no return hand-off (see
+    /// [`Emulation::hold_edge_return`])
+    edge_return_held: bool,
 }
 
 impl WindowsEmulation {
@@ -102,6 +105,7 @@ impl WindowsEmulation {
             edge_return: None,
             edge_return_latch: EdgeReturnLatch::default(),
             remote_edge: None,
+            edge_return_held: false,
         })
     }
 
@@ -322,6 +326,10 @@ impl Emulation for WindowsEmulation {
         self.edge_return = Some(notifier);
     }
 
+    fn hold_edge_return(&mut self, hold: bool) {
+        self.edge_return_held = hold;
+    }
+
     async fn begin_remote_control(
         &mut self,
         edge: PointerEdge,
@@ -390,6 +398,11 @@ impl WindowsEmulation {
     /// that keeps pushing at the edge cannot generate an unbounded stream of
     /// hand-off requests.
     fn request_edge_return(&mut self, edge: PointerEdge, along: Option<f32>) {
+        if self.edge_return_held {
+            // a drag rests at the edge; the latch stays unused so the first
+            // push after the button is let go is the return
+            return;
+        }
         let Some(notifier) = &self.edge_return else {
             return;
         };

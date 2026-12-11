@@ -61,6 +61,13 @@ there is no measurement to calibrate one.
   barrier is taken away while the button is down, and the cursor rests at the
   edge. `cross` lets go of the button on the source PC first. On wlroots a
   drag always holds, because of the Wayland implicit grab.
+- **A drag on the driven PC crossed back.** Dragging on the driven screen
+  (the button pressed with the other PC's mouse) to the edge it was entered
+  through handed control back mid-drag on every OS. With `hold`, the
+  receiver now holds the return while a peer's button is down: the emulation
+  backends skip the edge return (`Emulation::hold_edge_return`, without using
+  up their once-per-contact latch) and the incoming capture ignores a begin
+  while the OS reports a held button. Scenario `DragHoldBack`.
 - **Local injection dropped a button release** that had no press through the
   same handle (`InputEmulation::consume_untracked`).
 - **Both PCs could drive each other (a loop).** This was found by the random

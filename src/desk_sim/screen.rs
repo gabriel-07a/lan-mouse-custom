@@ -264,6 +264,13 @@ pub(crate) struct ScreenState {
     pub(crate) app_buttons: HashSet<u32>,
     /// keys the app on this PC believes are down (injected by a peer)
     pub(crate) app_keys: HashSet<u32>,
+    /// mouse buttons the emulation injected and has not released: the OS
+    /// counts them as held like the physical ones (Windows key state, the
+    /// GNOME cursor extension)
+    injected_buttons: HashSet<u32>,
+    /// the service holds the return hand-off back: a drag is in progress
+    /// (`Emulation::hold_edge_return`)
+    edge_return_held: bool,
     pub(crate) log: Vec<Logged>,
     pub(crate) personality: Personality,
     /// backswing still owed after the first user motion of this capture
@@ -318,6 +325,8 @@ impl ScreenState {
             physical_buttons: HashSet::new(),
             app_buttons: HashSet::new(),
             app_keys: HashSet::new(),
+            injected_buttons: HashSet::new(),
+            edge_return_held: false,
             log: Vec::new(),
             personality: Personality::baseline(),
             pending_backswing: None,
@@ -631,10 +640,15 @@ impl ScreenState {
             PointerEdge::Bottom => (y > self.max_y(), y > self.max_y() - touch && dy > 0.0),
         };
         let entry = to_position(edge);
+        // Wayland implicit grab (see `local_motion`): a button the peer
+        // holds down keeps the virtual pointer on the dragging app as well.
+        let grabbed = self.personality.begin_on_edge_touch
+            && !(self.physical_buttons.is_empty() && self.injected_buttons.is_empty());
         if (past || touched)
             && self.personality.injected_crossing_begins_capture
             && self.captured.is_none()
             && self.barriers.contains(&entry)
+            && !grabbed
         {
             self.record(ScreenEvent::Quirk("injected crossing seen by capture"));
             self.begin_capture(entry);
@@ -645,6 +659,10 @@ impl ScreenState {
         }
         if self.inward_travel_px < self.return_deadband_px {
             // pushed out before the pointer was used inside: entry residual
+            return;
+        }
+        if self.edge_return_held {
+            // a drag rests at the edge; this contact is not used up
             return;
         }
         let now = Instant::now();
@@ -793,7 +811,11 @@ impl input_capture::Capture for SimCapture {
     async fn held_buttons(&mut self) -> Option<Vec<u32>> {
         let state = lock(&self.screen);
         state.personality.reports_buttons.then(|| {
-            let mut held: Vec<u32> = state.physical_buttons.iter().copied().collect();
+            let mut held: Vec<u32> = state
+                .physical_buttons
+                .union(&state.injected_buttons)
+                .copied()
+                .collect();
             held.sort_unstable();
             held
         })
@@ -888,9 +910,11 @@ impl input_emulation::Emulation for SimEmulation {
                         button, state: 0, ..
                     }) => {
                         state.app_buttons.remove(&button);
+                        state.injected_buttons.remove(&button);
                     }
                     Event::Pointer(PointerEvent::Button { button, .. }) => {
                         state.app_buttons.insert(button);
+                        state.injected_buttons.insert(button);
                     }
                     Event::Keyboard(input_event::KeyboardEvent::Key { key, state: 0, .. }) => {
                         state.app_keys.remove(&key);
@@ -928,6 +952,10 @@ impl input_emulation::Emulation for SimEmulation {
 
     fn set_edge_return_notifier(&mut self, notifier: EdgeReturnNotifier) {
         lock(&self.screen).edge_return = Some(notifier);
+    }
+
+    fn hold_edge_return(&mut self, hold: bool) {
+        lock(&self.screen).edge_return_held = hold;
     }
 
     async fn begin_remote_control(

@@ -810,3 +810,165 @@ async fn the_cursor_shows_whenever_the_peer_enters_again_after_a_return() {
         })
         .await;
 }
+
+const MUTTER_IC: &str = "org.gnome.Mutter.InputCapture";
+const MUTTER_IC_PATH: &str = "/org/gnome/Mutter/InputCapture";
+const MUTTER_IC_SESSION: &str = "org.gnome.Mutter.InputCapture.Session";
+
+/// A Mutter input-capture session (what the InputCapture portal uses
+/// underneath) with one barrier on the right edge of the primary monitor,
+/// enabled. Returns the session and its EIS socket, which must stay open.
+async fn mutter_capture_right_edge(bus: &zbus::Connection) -> (OwnedObjectPath, OwnedFd) {
+    let reply = bus
+        .call_method(
+            Some(MUTTER_IC),
+            MUTTER_IC_PATH,
+            Some(MUTTER_IC),
+            "CreateSession",
+            &(3u32,),
+        )
+        .await
+        .expect("Mutter InputCapture.CreateSession");
+    let session: OwnedObjectPath = reply.body().deserialize().expect("capture session");
+    let call = |method: &'static str| {
+        bus.call_method(
+            Some(MUTTER_IC),
+            session.as_str(),
+            Some(MUTTER_IC_SESSION),
+            method,
+            &(),
+        )
+    };
+    let reply = call("GetZones").await.expect("GetZones");
+    let (serial, _zones): (u32, Vec<(u32, u32, i32, i32)>) =
+        reply.body().deserialize().expect("zones");
+    let p = read_probe().expect("probe");
+    let right = (p.mx + p.width) as i32;
+    let barrier = (right, p.my as i32, right, (p.my + p.height - 1) as i32);
+    bus.call_method(
+        Some(MUTTER_IC),
+        session.as_str(),
+        Some(MUTTER_IC_SESSION),
+        "AddBarrier",
+        &(serial, barrier),
+    )
+    .await
+    .expect("AddBarrier");
+    let reply = call("ConnectToEIS")
+        .await
+        .expect("InputCapture ConnectToEIS");
+    let fd: zvariant::OwnedFd = reply.body().deserialize().expect("capture EIS fd");
+    call("Enable").await.expect("Enable");
+    (session, fd.into())
+}
+
+/// Push right until the capture barrier activates.
+async fn push_until_activated(
+    bus: &zbus::Connection,
+    session: &OwnedObjectPath,
+    emulation: &mut InputEmulation,
+) {
+    use futures::StreamExt;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(MUTTER_IC_SESSION)
+        .unwrap()
+        .member("Activated")
+        .unwrap()
+        .path(session.as_str())
+        .unwrap()
+        .build();
+    let mut activated = zbus::MessageStream::for_match_rule(rule, bus, None)
+        .await
+        .expect("match Activated");
+    for _ in 0..100 {
+        motion(emulation, 20.0, 0.0).await;
+        if tokio::time::timeout(Duration::from_millis(30), activated.next())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    panic!("the capture barrier never activated: {:?}", read_probe());
+}
+
+/// Regression for "hold at the edge while dragging works on Windows only":
+/// a drag (left button down) that reaches the capture barrier must still be
+/// seen as a drag at the moment the capture activates, since that is when
+/// Lan Mouse asks which buttons are held to decide whether to cross.
+#[tokio::test(flavor = "current_thread")]
+async fn a_drag_reaching_the_capture_barrier_still_reports_its_button() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, rd, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+            let p = read_probe().expect("probe");
+            walk_to(&mut emulation, p.mx + p.width / 2, p.my + p.height / 2).await;
+            let (capture, _capture_fd) = mutter_capture_right_edge(&bus).await;
+
+            emulation
+                .consume(
+                    Event::Pointer(PointerEvent::Button {
+                        time: 0,
+                        button: input_event::BTN_LEFT,
+                        state: 1,
+                    }),
+                    0,
+                )
+                .await
+                .expect("press");
+            push_until_activated(&bus, &capture, &mut emulation).await;
+            let held = buttons_held(&bus).await.expect("ButtonsHeld") & 0x1f00;
+            eprintln!("buttons held at activation: {held:#x}");
+
+            // Leave the shell as the next test expects it: capture given
+            // back and gone, button up. The assertion comes after that.
+            let options: HashMap<&str, zvariant::Value> = HashMap::new();
+            let ic = |method: &'static str| {
+                bus.call_method(
+                    Some(MUTTER_IC),
+                    capture.as_str(),
+                    Some(MUTTER_IC_SESSION),
+                    method,
+                    &(),
+                )
+            };
+            bus.call_method(
+                Some(MUTTER_IC),
+                capture.as_str(),
+                Some(MUTTER_IC_SESSION),
+                "Release",
+                &(options,),
+            )
+            .await
+            .expect("InputCapture Release");
+            let _ = ic("Disable").await;
+            let _ = ic("Close").await;
+            emulation
+                .consume(
+                    Event::Pointer(PointerEvent::Button {
+                        time: 0,
+                        button: input_event::BTN_LEFT,
+                        state: 0,
+                    }),
+                    0,
+                )
+                .await
+                .expect("release");
+            // off the right edge: the next test nudges the pointer right
+            walk_to(&mut emulation, p.mx + p.width / 2, p.my + p.height / 2).await;
+            emulation.terminate().await;
+            assert_eq!(held, 1 << 8, "the drag's left button is down at activation");
+            stop(&bus, &rd).await;
+        })
+        .await;
+}

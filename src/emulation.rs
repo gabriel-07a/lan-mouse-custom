@@ -247,6 +247,9 @@ enum EmulationRequest {
     RemoteLeave,
     /// Update the absolute-pointer sensitivity (percent).
     SetAbsoluteSensitivity(u16),
+    /// Whether a drag the peer drives here holds at the return edge
+    /// (`drag_across = "hold"`).
+    SetDragHolds(bool),
     /// Send this machine's keyboard lock state to an incoming peer.
     SendLocks(SocketAddr, crate::lock_sync::Locks),
     /// send extension events (monitor layout, placement) to the incoming
@@ -412,6 +415,15 @@ impl Emulation {
     pub(crate) fn set_absolute_sensitivity(&self, percent: u16) {
         self.request_tx
             .send(EmulationRequest::SetAbsoluteSensitivity(percent))
+            .ok()
+            .unwrap_or_default();
+    }
+
+    /// Whether a drag the peer drives here holds at the edge it would return
+    /// through (`drag_across = "hold"`) instead of crossing back.
+    pub(crate) fn set_drag_holds(&self, holds: bool) {
+        self.request_tx
+            .send(EmulationRequest::SetDragHolds(holds))
             .ok()
             .unwrap_or_default();
     }
@@ -1048,6 +1060,9 @@ impl ListenTask {
                     EmulationRequest::SetAbsoluteSensitivity(percent) => self
                         .emulation_proxy
                         .set_absolute_sensitivity(percent as f64 / 100.0),
+                    EmulationRequest::SetDragHolds(holds) => {
+                        self.emulation_proxy.set_drag_holds(holds)
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -1135,6 +1150,8 @@ enum ProxyRequest {
     RemoteLeave,
     /// Set the absolute-pointer sensitivity gain (1.0 = 100%).
     SetAbsoluteSensitivity(f64),
+    /// See [`EmulationRequest::SetDragHolds`].
+    SetDragHolds(bool),
     Terminate,
     /// Automatic wake-up (peer session exists). Only starts the backend if no
     /// previous permission request was cancelled/failed.
@@ -1182,6 +1199,7 @@ impl EmulationProxy {
             handoff_window: None,
             allow_portal,
             absolute_sensitivity: 1.0,
+            drag_holds: true,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -1287,6 +1305,14 @@ impl EmulationProxy {
             .unwrap_or_default();
     }
 
+    /// See [`InputEmulation::set_drag_holds`].
+    fn set_drag_holds(&self, holds: bool) {
+        self.request_tx
+            .send(ProxyRequest::SetDragHolds(holds))
+            .ok()
+            .unwrap_or_default();
+    }
+
     /// The peer released the machine: stop edge tracking.
     fn end_remote_control(&self) {
         self.request_tx
@@ -1345,6 +1371,8 @@ struct EmulationTask {
     /// absolute-pointer sensitivity gain (1.0 = 100%), applied on creation and
     /// on every live update
     absolute_sensitivity: f64,
+    /// `drag_across = "hold"`, applied on creation and on every live update
+    drag_holds: bool,
 }
 
 /// Receive the next [`ProxyRequest`], returning `peeked` first if a previous
@@ -1454,6 +1482,7 @@ impl EmulationTask {
                 ProxyRequest::SetAbsoluteSensitivity(gain) => {
                     self.absolute_sensitivity = gain;
                 }
+                ProxyRequest::SetDragHolds(holds) => self.drag_holds = holds,
                 ProxyRequest::Remove(..) | ProxyRequest::Open(..) => continue,
             }
         }
@@ -1554,6 +1583,7 @@ impl EmulationTask {
                     ProxyRequest::SetAbsoluteSensitivity(gain) => {
                         self.absolute_sensitivity = gain;
                     }
+                    ProxyRequest::SetDragHolds(holds) => self.drag_holds = holds,
                     ProxyRequest::Remove(addr) => {
                         self.closed.insert(addr);
                     }
@@ -1736,6 +1766,7 @@ impl EmulationTask {
                     ProxyRequest::SetAbsoluteSensitivity(gain) => {
                         self.absolute_sensitivity = gain;
                     }
+                    ProxyRequest::SetDragHolds(holds) => self.drag_holds = holds,
                     ProxyRequest::WarmUp
                     | ProxyRequest::Reenable
                     | ProxyRequest::Input(..) => {
@@ -1773,6 +1804,7 @@ impl EmulationTask {
 
         // Apply the persisted absolute-pointer sensitivity before any input.
         emulation.set_absolute_sensitivity(self.absolute_sensitivity);
+        emulation.set_drag_holds(self.drag_holds);
 
         // create active handles
         if let Err(e) = self.create_clients(&mut emulation).await {
@@ -1888,6 +1920,10 @@ impl EmulationTask {
                     ProxyRequest::SetAbsoluteSensitivity(gain) => {
                         self.absolute_sensitivity = gain;
                         emulation.set_absolute_sensitivity(gain);
+                    }
+                    ProxyRequest::SetDragHolds(holds) => {
+                        self.drag_holds = holds;
+                        emulation.set_drag_holds(holds);
                     }
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable | ProxyRequest::WarmUp => continue,

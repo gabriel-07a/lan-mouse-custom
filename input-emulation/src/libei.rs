@@ -126,6 +126,9 @@ pub(crate) struct LibeiEmulation {
     absolute: Option<AbsoluteTracker>,
     /// service notifier for the return hand-off
     edge_return: Option<EdgeReturnNotifier>,
+    /// a drag holds at the edge: no return hand-off (see
+    /// [`Emulation::hold_edge_return`])
+    edge_return_held: bool,
     /// warning about a missing absolute pointer is logged once per activation
     absolute_warned: bool,
     /// monotonic clock (EI frame timestamps must use CLOCK_MONOTONIC)
@@ -362,6 +365,10 @@ struct AbsoluteTracker {
     /// since arming (`min_x`, `max_x`, `min_y`, `max_y`); debug diagnostics.
     reached: (f64, f64, f64, f64),
     fired: bool,
+    /// A drag (a peer's button held down) holds at the edge: a push past the
+    /// entry edge neither hands control back nor uses up the `fired` latch,
+    /// so the first push after the button is let go is the return.
+    return_held: bool,
     /// Inward travel needed before an outward push is a return: the guarded
     /// [`ENTRY_WORK_DEADBAND_PX`] or [`LEGACY_ENTRY_DEADBAND_PX`].
     deadband_px: f64,
@@ -444,6 +451,7 @@ impl AbsoluteTracker {
             y,
             reached: (x, x, y, y),
             fired: false,
+            return_held: false,
             deadband_px: ENTRY_WORK_DEADBAND_PX,
             inward_travel_px: 0.0,
         })
@@ -581,6 +589,14 @@ impl AbsoluteTracker {
             };
         self.x = x;
         self.y = y;
+        if near_edge && past_edge && self.return_held {
+            // the pointer rests at the edge like on a plain screen; no
+            // pressure replay either (nothing to reveal on the shared edge)
+            return AppliedMotion {
+                handoff: None,
+                pressed: false,
+            };
+        }
         if near_edge && past_edge && self.return_ready() {
             self.fired = true;
             // Snap to the edge so reversing the push moves the cursor again
@@ -1047,6 +1063,7 @@ impl LibeiEmulation {
             source_guarded: true,
             absolute: None,
             edge_return: None,
+            edge_return_held: false,
             absolute_warned: false,
             clock: Instant::now(),
             absolute_sensitivity: 1.0,
@@ -1071,6 +1088,10 @@ impl Drop for LibeiEmulation {
 impl Emulation for LibeiEmulation {
     fn set_edge_return_notifier(&mut self, notifier: EdgeReturnNotifier) {
         self.edge_return = Some(notifier);
+    }
+
+    fn hold_edge_return(&mut self, hold: bool) {
+        self.edge_return_held = hold;
     }
 
     fn set_absolute_sensitivity(&mut self, gain: f64) {
@@ -1192,6 +1213,7 @@ impl Emulation for LibeiEmulation {
                         };
                         if let Some(pointer) = usable {
                             let mut tracker = self.absolute.take().expect("checked above");
+                            tracker.return_held = self.edge_return_held;
                             // Mirror the receiver's pointer acceleration so
                             // the physical feel matches the relative path on
                             // every resolution/scale (slow = 1:1 fine control,
@@ -2072,6 +2094,22 @@ mod absolute_tracker_tests {
         // the raw delta limit is 4096; the tracker must accept the boosted
         // value (up to 3x) instead of treating it as corrupted
         assert_eq!(tracker.apply(-8800.0, 0.0), Some(PointerEdge::Left));
+    }
+
+    #[test]
+    fn a_held_drag_rests_at_the_edge_and_returns_once_let_go() {
+        let mut tracker = tracker(PointerEdge::Left);
+        established(&mut tracker);
+        tracker.return_held = true;
+        for _ in 0..5 {
+            let push = tracker.apply_motion(-30.0, 0.0);
+            assert_eq!(push.handoff, None, "a drag must not cross");
+            assert!(!push.pressed, "no pressure replay on the held edge");
+        }
+        assert!(!tracker.fired, "holding must not use up the latch");
+        // the button is let go at the edge: the very next push returns
+        tracker.return_held = false;
+        assert_eq!(tracker.apply(-1.0, 0.0), Some(PointerEdge::Left));
     }
 
     #[test]

@@ -447,7 +447,9 @@ que o fork está público. Só não trate como suporte oficial.
    `DESKTOP-ABC.local` (mDNS), que é como Windows e macOS se anunciam na rede
    local.
    Arrastar algo (botão do mouse segurado) até a borda mantém o cursor neste
-   PC até soltar o botão; com `drag_across = "cross"` no `config.toml` (ou
+   PC até soltar o botão — também quando o arraste é feito na tela do outro PC
+   com o mouse deste e volta até a borda de entrada (vale a opção do PC onde
+   o arraste acontece); com `drag_across = "cross"` no `config.toml` (ou
    `lan-mouse cli drag-across cross`, ou o botão nas Configurações) o arraste
    termina na borda e o cursor atravessa. No sway/wlroots o arraste sempre
    fica (limitação do Wayland).
