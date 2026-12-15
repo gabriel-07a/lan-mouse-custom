@@ -652,10 +652,13 @@ impl DeviceStore {
         }
 
         // Validation passed: apply atomically from the caller's point of view.
-        let ephemeral = self.ephemeral.clone();
-        self.devices.clear();
+        let ephemeral = &self.ephemeral;
+        self.devices
+            .retain(|fingerprint, _| ephemeral.contains(fingerprint));
         self.denied.clear();
         for device in devices {
+            // a device the policy lists is no longer just a session grant
+            self.ephemeral.remove(&device.fingerprint);
             self.devices.insert(device.fingerprint.clone(), device);
         }
         for record in denied {
@@ -663,7 +666,6 @@ impl DeviceStore {
                 self.denied.insert(record.fingerprint.clone(), record);
             }
         }
-        self.ephemeral = ephemeral;
         for fingerprint in self.denied.keys() {
             self.devices.remove(fingerprint);
             self.ephemeral.remove(fingerprint);
@@ -929,6 +931,40 @@ mod tests {
         assert!(imported.is_denied(&fp(2)));
         assert_eq!(imported_rules.len(), 1);
         assert_eq!(imported_rules[0].net.to_string(), "10.0.0.0/24");
+    }
+
+    #[test]
+    fn an_import_keeps_session_grants_it_does_not_mention() {
+        let guest = |n| Device {
+            incoming: DirectionPolicy::allow_all(),
+            ..Device::new(fp(n), format!("guest {n}"))
+        };
+        let mut store = DeviceStore::default();
+        for n in 1..=3 {
+            store.put_ephemeral(guest(n));
+        }
+        let policy = PolicyBundle {
+            devices: vec![PolicyDevice {
+                fingerprint: fp(2),
+                name: "known now".into(),
+                incoming: DirectionPolicy::deny(),
+                outgoing: DirectionPolicy::deny(),
+                source: None,
+            }],
+            denied: vec![PolicyDenied {
+                fingerprint: fp(3),
+                expires: None,
+                reason: None,
+            }],
+            ..Default::default()
+        };
+        store
+            .import_bundle(&policy, &mut Vec::new())
+            .expect("valid");
+
+        assert!(store.is_ephemeral(&fp(1)) && store.incoming(&fp(1)).allowed);
+        assert!(!store.is_ephemeral(&fp(2)) && !store.incoming(&fp(2)).allowed);
+        assert!(!store.is_known(&fp(3)) && store.is_denied(&fp(3)));
     }
 
     #[test]

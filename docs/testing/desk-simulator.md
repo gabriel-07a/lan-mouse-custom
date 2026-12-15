@@ -280,6 +280,25 @@ Fala com o serviço pelo IPC, com as mesmas requisições da GUI.
 | `a_device_added_from_the_network_page_with_an_unresolvable_name_connects` | o mesmo com um nome que nunca resolve (RFC 6761), como o nome de um Windows numa rede sem resolução local; o cliente leva esse nome |
 | `the_scan_reports_the_port_and_identity_add_needs` | a sonda devolve porta, impressão digital e nome; uma porta sem beacon não é oferecida |
 
+### Permissões (`permission_scenarios.rs`)
+
+A escolha feita em um PC passa pelo serviço real; o que se confere é se o
+mouse, o teclado e o clipboard do outro ainda entram.
+
+| Cenário | O que garante |
+|---|---|
+| `denying_the_pc_that_drives_this_one_throws_it_out_for_good` | negar no meio do controle: o cursor volta, nada fica pressionado, e o PC não entra nem com Connect nem depois de reiniciar |
+| `a_timed_deny_ends_by_itself` | a negação com prazo vale até o fim e acaba sozinha |
+| `taking_the_keyboard_away_applies_to_the_live_link` | tirar o teclado vale na sessão aberta, e devolver também |
+| `switching_incoming_control_off_drops_the_link_until_it_is_on_again` | sem permissão de entrada nada chega, nem com Connect |
+| `switching_outgoing_control_off_only_stops_that_direction` | proibir a saída não afeta o outro sentido |
+| `a_device_without_clipboard_write_cannot_change_this_clipboard` | só leitura do clipboard: a cópia do outro PC nunca substitui a deste |
+| `a_session_grant_ends_with_the_session` | "só desta vez": não é gravada e acaba com a sessão (R-31, R-32) |
+| `the_pairing_window_takes_one_device_with_its_permissions` | a janela aceita um PC, com as permissões dela, fecha e mostra quem entrou (R-33) |
+| `importing_a_policy_that_denies_a_device_throws_it_out` / `denying_a_device_in_the_config_file_throws_it_out` | política trocada vale para a sessão aberta (R-30) |
+| `importing_a_policy_applies_the_outgoing_direction` | idem para a saída |
+| `a_broken_policy_file_changes_nothing` | arquivo inválido: avisa e mantém tudo |
+
 ### Conexões (`connection_scenarios.rs`)
 
 Situações reais de conexão. Cada uma confere o que o usuário vê: se o link

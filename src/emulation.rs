@@ -121,7 +121,11 @@ pub(crate) enum EmulationEvent {
         fingerprint: String,
     },
     /// connection closed
-    Disconnected { addr: SocketAddr },
+    Disconnected {
+        addr: SocketAddr,
+        /// the device, when this was its last open session
+        gone: Option<String>,
+    },
     /// the port of the listener has changed
     PortChanged(Result<u16, ListenerCreationError>),
     /// emulation was disabled
@@ -199,6 +203,16 @@ pub(crate) enum EmulationEvent {
         addr: SocketAddr,
         placement: crate::edge_map::Placement,
     },
+}
+
+/// Forget the session at `addr`; returns its device when no other session of
+/// it is open (a reconnect can open the new one before the old one closes).
+fn take_last_session(
+    fingerprints: &mut HashMap<SocketAddr, String>,
+    addr: SocketAddr,
+) -> Option<String> {
+    let fingerprint = fingerprints.remove(&addr)?;
+    (!fingerprints.values().any(|other| *other == fingerprint)).then_some(fingerprint)
 }
 
 /// Addresses of every live incoming session of \`fingerprint\`.
@@ -553,6 +567,26 @@ impl PointerPush {
 #[cfg(test)]
 mod pointer_push_tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_gone_only_with_its_last_session() {
+        let addr = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut sessions = HashMap::from([
+            (addr(1), "a".to_string()),
+            (addr(2), "a".to_string()),
+            (addr(3), "b".to_string()),
+        ]);
+        assert_eq!(take_last_session(&mut sessions, addr(1)), None);
+        assert_eq!(
+            take_last_session(&mut sessions, addr(2)).as_deref(),
+            Some("a")
+        );
+        assert_eq!(take_last_session(&mut sessions, addr(2)), None);
+        assert_eq!(
+            take_last_session(&mut sessions, addr(3)).as_deref(),
+            Some("b")
+        );
+    }
 
     #[test]
     fn a_walk_moves_outward_and_ends() {
@@ -968,13 +1002,13 @@ impl ListenTask {
                     }
                     Some(ListenEvent::Closed { addr }) => {
                         driving.remove(&addr);
-                        self.fingerprints.remove(&addr);
+                        let gone = take_last_session(&mut self.fingerprints, addr);
                         self.peer_caps.remove(&addr);
                         if last_response.remove(&addr).is_some() {
                             self.emulation_proxy.remove(addr);
                             last_enter.clear(addr);
                             self.event_tx
-                                .send(EmulationEvent::Disconnected { addr })
+                                .send(EmulationEvent::Disconnected { addr, gone })
                                 .ok()
                                 .unwrap_or_default();
                         }
@@ -1107,7 +1141,8 @@ impl ListenTask {
                         recv_cadence.remove(&addr);
                         recv_published.remove(&addr);
                         self.listener.disconnect(addr).await;
-                        self.event_tx.send(EmulationEvent::Disconnected { addr }).ok().unwrap_or_default();
+                        let gone = take_last_session(&mut self.fingerprints, addr);
+                        self.event_tx.send(EmulationEvent::Disconnected { addr, gone }).ok().unwrap_or_default();
                     }
                     // Rejected handshakes are deduplicated for a short window;
                     // drop old entries so a stream of random certificates cannot

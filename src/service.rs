@@ -1160,7 +1160,16 @@ impl Service {
             .cloned()
             .collect::<Vec<_>>();
         self.config.set_devices(devices);
-        let authorized_keys = self.authorized_keys.read().expect("lock").clone();
+        // Kept for older versions, which read only this list and grant full
+        // access to everyone on it: a session grant must not end up here.
+        let authorized_keys = self
+            .devices
+            .read()
+            .expect("lock")
+            .persistent_devices()
+            .filter(|device| device.incoming.allowed)
+            .map(|device| (device.fingerprint.clone(), device.name.clone()))
+            .collect();
         self.config.set_authorized_keys(authorized_keys);
         self.config
             .set_denied_devices(self.devices.read().expect("lock").denied());
@@ -1187,17 +1196,14 @@ impl Service {
         self.capture.set_release_bind(release_bind);
         // Rebuild the device store from disk. Policies edited by hand in the
         // config file take effect immediately.
+        let before = self.authorized_keys.read().expect("lock").clone();
         let mut store = DeviceStore::default();
         store.seed(self.config.devices(), self.config.denied_devices());
         *self.devices.write().expect("lock") = store;
         *self.trusted_nets.write().expect("lock") = self.config.address_rules();
         *self.accept_incoming.write().expect("lock") = self.config.accept_incoming();
         self.refresh_maps();
-        for handle in self.client_manager.active_clients() {
-            if let Some(fingerprint) = self.client_manager.fingerprint(handle) {
-                self.apply_outgoing_policy(&fingerprint);
-            }
-        }
+        self.enforce_replaced_policy(before.into_keys());
 
         // Size limits can change at runtime. The enabled toggle is owned by
         // the frontend/CLI, so an external config edit only takes effect on
@@ -1352,10 +1358,12 @@ impl Service {
                     self.attach_incoming(handle, addr);
                 }
             }
-            EmulationEvent::Disconnected { addr } => {
+            EmulationEvent::Disconnected { addr, gone } => {
                 self.incoming_peer_caps.write().expect("lock").remove(&addr);
                 self.return_requests.forget(addr);
-                self.expire_session_grants(addr);
+                if let Some(fingerprint) = gone {
+                    self.expire_session_grant(addr, &fingerprint);
+                }
                 let _ = self.clipboard_peer_events.send(addr);
                 if let Some(handle) = self.client_for_incoming(addr) {
                     // The transport went away without an explicit disconnect
@@ -1454,12 +1462,6 @@ impl Service {
                 // or open pairing window). It only inserted the fingerprint
                 // after the handshake succeeded; persist it here so the next
                 // connection matches by certificate instead of by address.
-                if from_pairing {
-                    // Track the adopted device for the post-pairing review,
-                    // then close the single-use window.
-                    self.pairing_adopted.push(fingerprint.clone());
-                    self.end_pairing();
-                }
                 let name = self.peer_display_name(addr.ip(), &fingerprint);
                 let source = if from_pairing {
                     DeviceSource::Pairing
@@ -1468,6 +1470,12 @@ impl Service {
                 };
                 self.ensure_device(&fingerprint, name.clone(), source, incoming, outgoing);
                 self.refresh_maps();
+                if from_pairing {
+                    // Close the single-use window. The review it sends lists
+                    // registered devices, so this comes after ensure_device.
+                    self.pairing_adopted.push(fingerprint.clone());
+                    self.end_pairing();
+                }
                 self.audit.event(
                     "grant_created",
                     Some(&fingerprint),
@@ -3120,28 +3128,20 @@ impl Service {
         log::info!("granted session access to {fingerprint} ({name})");
     }
 
-    /// Drop session-only grants whose peer disconnected.
-    fn expire_session_grants(&mut self, addr: SocketAddr) {
-        let fingerprint = self
-            .incoming_conn_info
-            .values()
-            .find(|incoming| incoming.addr == addr)
-            .map(|incoming| incoming.fingerprint.clone());
-        let Some(fingerprint) = fingerprint else {
-            return;
-        };
+    /// Drop the session-only grant of a device whose last session ended.
+    fn expire_session_grant(&mut self, addr: SocketAddr, fingerprint: &str) {
         let removed = self
             .devices
             .write()
             .expect("lock")
-            .remove_ephemeral(&fingerprint);
+            .remove_ephemeral(fingerprint);
         if !removed {
             return;
         }
         log::info!("session grant for {fingerprint} expired (peer disconnected)");
         self.audit.event(
             "session_grant_expired",
-            Some(&fingerprint),
+            Some(fingerprint),
             None,
             Some(&addr.to_string()),
             Some("reason=disconnected"),
@@ -3362,6 +3362,7 @@ impl Service {
             }
         };
         let mut rules = self.trusted_nets.read().expect("lock").clone();
+        let before = self.authorized_keys.read().expect("lock").clone();
         let result = self
             .devices
             .write()
@@ -3371,6 +3372,7 @@ impl Service {
             Ok(()) => {
                 *self.trusted_nets.write().expect("lock") = rules;
                 self.refresh_maps();
+                self.enforce_replaced_policy(before.into_keys());
                 self.audit.event(
                     "policy_imported",
                     None,
@@ -3980,6 +3982,44 @@ impl Service {
         // address (the previous attempts may have failed only because DNS was
         // down). `start_connecting` is gated on the client being active.
         self.capture.connect(handle);
+    }
+
+    /// Apply a policy that replaced the whole device store (an import, an
+    /// edited config file) to the links that are already up. The listener
+    /// keeps a session of a device that left the store on the permissions it
+    /// was adopted with, so it has to be closed here.
+    ///
+    /// `before` are the devices that could connect until now.
+    fn enforce_replaced_policy(&mut self, before: impl Iterator<Item = String>) {
+        let mut candidates: HashSet<String> = before.collect();
+        candidates.extend(
+            self.incoming_conn_info
+                .values()
+                .map(|incoming| incoming.fingerprint.clone()),
+        );
+        for fingerprint in candidates {
+            let allowed = self
+                .authorized_keys
+                .read()
+                .expect("lock")
+                .contains_key(&fingerprint);
+            if !allowed {
+                log::info!(
+                    "closing the sessions of {fingerprint}: the new policy does not allow it"
+                );
+                self.disconnect_fingerprint(&fingerprint);
+            }
+        }
+        for handle in self.client_manager.active_clients() {
+            let Some(fingerprint) = self.client_manager.fingerprint(handle) else {
+                continue;
+            };
+            if self.devices.read().expect("lock").is_denied(&fingerprint) {
+                self.deactivate_client(handle);
+            } else {
+                self.apply_outgoing_policy(&fingerprint);
+            }
+        }
     }
 
     /// An established incoming session means the peer is connected to this

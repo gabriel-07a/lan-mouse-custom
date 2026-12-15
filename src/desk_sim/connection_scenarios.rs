@@ -26,7 +26,7 @@ fn init_log() {
         .try_init();
 }
 
-fn run(scenario: impl std::future::Future<Output = ()>) {
+pub(super) fn run(scenario: impl std::future::Future<Output = ()>) {
     init_log();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -53,7 +53,7 @@ fn desk() -> super::DeskBuilder {
         .personality("B", Personality::windows())
 }
 
-async fn frontend(
+pub(super) async fn frontend(
     desk: &Desk,
     name: &str,
 ) -> (AsyncFrontendEventReader, AsyncFrontendRequestWriter) {
@@ -63,7 +63,7 @@ async fn frontend(
 }
 
 /// Whether every link `name` has configured is up.
-fn linked(desk: &Desk, name: &str) -> bool {
+pub(super) fn linked(desk: &Desk, name: &str) -> bool {
     let states = desk.pc(name).clients.get_client_states();
     !states.is_empty()
         && states
@@ -71,13 +71,13 @@ fn linked(desk: &Desk, name: &str) -> bool {
             .all(|(_, _, state)| state.active && state.active_addr.is_some() && state.alive)
 }
 
-async fn wait_linked(desk: &Desk, what: &str, within: Duration) {
+pub(super) async fn wait_linked(desk: &Desk, what: &str, within: Duration) {
     desk.wait_until(what, within, |d| linked(d, "A") && linked(d, "B"))
         .await;
 }
 
 /// The mouse goes from A over to B and back, and nothing stays pressed.
-async fn crosses_and_back(desk: &Desk) {
+pub(super) async fn crosses_and_back(desk: &Desk) {
     desk.approach_edge("A", Position::Right, 0.5).await;
     desk.move_mouse_on("A", 80.0, 0.0).await;
     desk.wait_focus("B").await;
@@ -86,7 +86,7 @@ async fn crosses_and_back(desk: &Desk) {
     assert_no_stuck_inputs(desk);
 }
 
-fn assert_no_stuck_inputs(desk: &Desk) {
+pub(super) fn assert_no_stuck_inputs(desk: &Desk) {
     let stuck = desk.stuck_inputs();
     assert!(
         stuck.is_empty(),
@@ -96,7 +96,10 @@ fn assert_no_stuck_inputs(desk: &Desk) {
 }
 
 /// Wait for the next connection request shown on a frontend.
-async fn next_pending(events: &mut AsyncFrontendEventReader, within: Duration) -> PendingView {
+pub(super) async fn next_pending(
+    events: &mut AsyncFrontendEventReader,
+    within: Duration,
+) -> PendingView {
     let deadline = tokio::time::Instant::now() + within;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -111,7 +114,10 @@ async fn next_pending(events: &mut AsyncFrontendEventReader, within: Duration) -
 }
 
 /// Whether a connection request shows up on a frontend within `wait`.
-async fn a_request_shows_up(events: &mut AsyncFrontendEventReader, wait: Duration) -> bool {
+pub(super) async fn a_request_shows_up(
+    events: &mut AsyncFrontendEventReader,
+    wait: Duration,
+) -> bool {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -128,7 +134,11 @@ async fn a_request_shows_up(events: &mut AsyncFrontendEventReader, wait: Duratio
     }
 }
 
-async fn approve(requests: &mut AsyncFrontendRequestWriter, pending: PendingView, side: Position) {
+pub(super) async fn approve(
+    requests: &mut AsyncFrontendRequestWriter,
+    pending: PendingView,
+    side: Position,
+) {
     let position = match side {
         Position::Left => lan_mouse_ipc::Position::Left,
         Position::Right => lan_mouse_ipc::Position::Right,
@@ -149,7 +159,11 @@ async fn approve(requests: &mut AsyncFrontendRequestWriter, pending: PendingView
 }
 
 /// The user presses Connect on every link of `name`.
-async fn press_connect(desk: &Desk, requests: &mut AsyncFrontendRequestWriter, name: &str) {
+pub(super) async fn press_connect(
+    desk: &Desk,
+    requests: &mut AsyncFrontendRequestWriter,
+    name: &str,
+) {
     for (handle, _, _) in desk.pc(name).clients.get_client_states() {
         requests
             .request(FrontendRequest::Activate(handle, true))
@@ -159,7 +173,7 @@ async fn press_connect(desk: &Desk, requests: &mut AsyncFrontendRequestWriter, n
 }
 
 /// This PC's identity, as the other PC sees it.
-fn fingerprint(desk: &Desk, name: &str) -> String {
+pub(super) fn fingerprint(desk: &Desk, name: &str) -> String {
     let path = desk
         .pc(name)
         .env
