@@ -180,39 +180,7 @@ async fn windows_backends_initialize_and_move_cursor_and_trigger_barrier() {
                         saw_key_down,
                         "WH_KEYBOARD_LL hook must capture the injected KeyA press while active"
                     );
-
-                    // Lock sync while driving the peer: the injected Caps Lock
-                    // must toggle this PC and must not go back to the peer.
-                    let before = caps_lock_on();
-                    tap_caps_lock(&mut emulation).await;
-                    assert_eq!(
-                        wait_caps_lock(!before).await,
-                        !before,
-                        "the capture hook swallowed the lock sync key"
-                    );
-                    tap_caps_lock(&mut emulation).await;
-                    assert_eq!(wait_caps_lock(before).await, before, "state restored");
-                    while let Ok(Some(event)) =
-                        tokio::time::timeout(Duration::from_millis(200), capture.next()).await
-                    {
-                        if let Ok((_, CaptureEvent::Input(Event::Keyboard(key)))) = event {
-                            let KeyboardEvent::Key { key, .. } = key else {
-                                continue;
-                            };
-                            assert_ne!(
-                                key,
-                                scancode::Linux::KeyCapsLock as u32,
-                                "the lock sync key was forwarded to the peer"
-                            );
-                        }
-                    }
                 } else {
-                    // The GitHub runners deliver hooks: skipping there would
-                    // silently drop the capture and lock sync checks above.
-                    assert!(
-                        std::env::var_os("GITHUB_ACTIONS").is_none(),
-                        "no capture begin on CI: {begin:?}"
-                    );
                     log::warn!(
                         "cursor started at {initial:?}, but desktop session blocked SendInput hook delivery"
                     );
@@ -261,21 +229,89 @@ async fn wait_caps_lock(expected: bool) -> bool {
     caps_lock_on()
 }
 
-/// Press and release Caps Lock the way lock sync does.
-async fn tap_caps_lock(emulation: &mut InputEmulation) {
+/// Press and release a key the way lock sync does.
+async fn tap_key(emulation: &mut InputEmulation, key: u32) {
     for state in [1, 0] {
         emulation
             .consume(
                 Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
-                    key: scancode::Linux::KeyCapsLock as u32,
+                    key,
                     state,
                 }),
                 0,
             )
             .await
-            .expect("caps lock");
+            .expect("key");
     }
+}
+
+/// Lock sync while this PC drives a peer: the Caps Lock we inject must pass
+/// the capture hook (this PC's lock changes) and must not go to the peer. Any
+/// other injected key is captured, which proves the hook was active.
+#[tokio::test(flavor = "current_thread")]
+async fn an_injected_caps_lock_toggles_this_pc_while_it_drives_a_peer() {
+    const KEY_A: u32 = scancode::Linux::KeyA as u32;
+    const KEY_CAPS: u32 = scancode::Linux::KeyCapsLock as u32;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut emulation = InputEmulation::new(Some(EmulationBackend::Windows))
+                .await
+                .expect("emulation");
+            emulation.create(0).await;
+            let mut capture = InputCapture::new(Some(CaptureBackend::Windows))
+                .await
+                .expect("capture");
+            capture.create(0, Position::Left).await.expect("left");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // like the "go to" hotkey: the CI desktop does not deliver the
+            // crossing of an injected motion
+            assert!(capture.begin(0), "the Windows capture can start on request");
+            let begun = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(event) = capture.next().await {
+                    if event.is_ok_and(|(_, event)| event.is_begin()) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            assert_eq!(begun, Ok(true), "the capture did not start");
+
+            let before = caps_lock_on();
+            tap_key(&mut emulation, KEY_CAPS).await;
+            let toggled = wait_caps_lock(!before).await;
+            if toggled != before {
+                tap_key(&mut emulation, KEY_CAPS).await;
+            }
+            let restored = wait_caps_lock(before).await;
+            tap_key(&mut emulation, KEY_A).await;
+
+            let mut captured = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(300), capture.next()).await
+            {
+                if let Ok((
+                    _,
+                    CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, .. })),
+                )) = event
+                {
+                    captured.push(key);
+                }
+            }
+            capture.release().await.expect("release");
+            capture.terminate().await.expect("terminate capture");
+            emulation.terminate().await;
+
+            assert_eq!(toggled, !before, "the hook swallowed the lock sync key");
+            assert_eq!(restored, before, "state restored");
+            assert_eq!(
+                captured,
+                [KEY_A, KEY_A],
+                "only the other key goes to the peer"
+            );
+        })
+        .await;
 }
 
 /// Note a measurement where a CI run shows it (the job summary on GitHub

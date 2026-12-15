@@ -23,10 +23,12 @@ Os testes marcados "Windows" abaixo só rodam lá (CI: `windows-2022` e
 | Leitura do estado no Windows (`GetKeyState`) | `lock_sync.rs::windows_reader_sees_a_caps_lock_toggle` (Windows) |
 | Sincronização entre dois serviços, mouse indo e voltando | `src/desk_sim/lock_scenarios.rs` (L3); lista em [desk-simulator.md](desk-simulator.md#caps-lock--num-lock-lock_scenariosrs) |
 | O hook do Windows deixa passar só a trava que nós injetamos | `event_thread.rs::only_our_own_injected_lock_keys_pass_the_hook` (Windows, L0) |
-| O mesmo com o hook e o teclado de verdade: a trava muda no PC e não volta ao peer | `tests/windows_input.rs::windows_backends_initialize_and_move_cursor_and_trigger_barrier` (Windows) |
+| O mesmo com o hook e o teclado de verdade: a trava muda no PC e não volta ao peer | `tests/windows_input.rs::an_injected_caps_lock_toggles_this_pc_while_it_drives_a_peer` (Windows) |
 
-No GitHub Actions esse último teste falha se a captura não começar, em vez de
-pular as verificações em silêncio. Fora do CI ele só avisa no log.
+Esse último teste começa a captura com `capture.begin`, como o atalho "ir para",
+porque a área de trabalho do CI não entrega o cruzamento da borda. Ele também
+injeta uma tecla comum e exige que ela seja capturada: sem isso, um hook parado
+passaria por correção.
 
 O simulador não roda o hook do Windows nem o GNOME. Ele imita a diferença que
 importa: com `locks_follow_captured_keys`, o PC que controla também alterna a
