@@ -19,6 +19,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_NUMLOCK};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
     RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE,
@@ -1206,6 +1207,13 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     }
 
+    // A lock key we injected while this machine drives a peer is lock sync
+    // following the peer's lock. Swallowed here, this machine kept its old
+    // state and switched the peer's lock back at the next hand-off.
+    if is_lock_sync_key(keyboard_low_level.vkCode, keyboard_low_level.dwExtraInfo) {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
+    }
+
     /* convert to key event */
     let Some(key_event) = to_key_event(wparam, lparam) else {
         return LRESULT(1);
@@ -1487,6 +1495,12 @@ fn update_clients(request: ClientUpdate) {
     }
 }
 
+/// Whether a hooked key is a lock key lan-mouse itself injected.
+fn is_lock_sync_key(vk_code: u32, extra_info: usize) -> bool {
+    extra_info == input_event::injection::KEY_TAG
+        && (vk_code == u32::from(VK_CAPITAL.0) || vk_code == u32::from(VK_NUMLOCK.0))
+}
+
 fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {
     let kybrdllhookstruct: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
     let mut scan_code = kybrdllhookstruct.scanCode;
@@ -1603,6 +1617,16 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
 mod tests {
     use super::*;
     use crate::Position;
+
+    #[test]
+    fn only_our_own_injected_lock_keys_pass_the_hook() {
+        use input_event::injection::KEY_TAG;
+        let (caps, num) = (u32::from(VK_CAPITAL.0), u32::from(VK_NUMLOCK.0));
+        assert!(is_lock_sync_key(caps, KEY_TAG));
+        assert!(is_lock_sync_key(num, KEY_TAG));
+        assert!(!is_lock_sync_key(caps, 0), "typed by the user");
+        assert!(!is_lock_sync_key(0x41, KEY_TAG), "not a lock key");
+    }
 
     /// The person moving or clicking this machine's mouse takes over; the
     /// peer's injected input, a release or the wheel do not.

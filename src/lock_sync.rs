@@ -32,9 +32,10 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const APPLY_ECHO_WINDOW: Duration = Duration::from_secs(2);
 
 /// How long after injecting a lock key the capture must not forward lock keys
-/// to a peer. Some capture backends see injected keys while they capture
-/// (Windows forwards injected keys; a compositor may route EIS input through
-/// its capture), and forwarding our own toggle would flip the peer back.
+/// to a peer. Some capture backends see injected keys while they capture (a
+/// compositor may route EIS input through its capture), and forwarding our own
+/// toggle would flip the peer back. Not used on Windows, where the hook
+/// recognizes the injected key.
 pub(crate) const INJECTED_KEY_SUPPRESS: Duration = Duration::from_millis(500);
 
 /// Lock state of one machine. Only the bits in `known` are meaningful.

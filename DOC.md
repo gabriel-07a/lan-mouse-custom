@@ -325,7 +325,9 @@ keyboard in use.
   (driven by the compositor or X server, so GNOME, KDE, wlroots and X11 all
   work, without privileges); Windows reads the toggle bit of `GetKeyState`.
   `known` carries the locks a machine can observe: a lock missing on either
-  side is never toggled blindly.
+  side is never toggled blindly. The state is read again when a peer reports
+  one: GNOME toggles the controlling PC's lock even for a captured key, so the
+  peer gets both the key and the new state and must not toggle twice.
 - **Tell**: a change made on a machine is sent as `LockState` to every peer
   that advertised `LOCK_SYNC`, over the outgoing connection when there is one,
   otherwise as a reply on the incoming session. When the pointer moves to a
@@ -336,10 +338,11 @@ keyboard in use.
   Windows), so the OS toggles the lock and drives the LED itself. On Windows
   Num Lock is the extended scan code `0xE045`.
 - **No loops**: a machine never re-sends a change it caused; after injecting it
-  expects that state and treats observing it (within 2 s) as the echo. The
-  capture also drops captured lock keys for 500 ms after an injection, because
-  some backends see injected keys while capturing and forwarding them would
-  toggle the peer back.
+  expects that state and treats observing it (within 2 s) as the echo. Some
+  capture backends see injected keys while capturing, and forwarding them would
+  toggle the peer back: the capture drops lock keys for 500 ms after an
+  injection. On Windows the injected keys carry a tag (`dwExtraInfo`) instead,
+  and the keyboard hook lets exactly those lock keys through to the local PC.
 - **Configuration**: `sync_num_lock = false` in `config.toml` limits the sync
   to Caps Lock (useful on laptops without a numeric keypad).
 

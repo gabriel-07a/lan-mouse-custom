@@ -131,6 +131,51 @@ async fn a_lock_key_typed_while_controlling_the_peer_lights_both_keyboards() {
         .await;
 }
 
+/// On GNOME a captured Caps Lock also toggles the controlling PC. B then gets
+/// the key and the new state, and must not toggle a second time because its
+/// last reading predates the key.
+#[tokio::test(flavor = "current_thread")]
+async fn a_captured_lock_key_that_also_toggles_this_pc_toggles_the_peer_once() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            let desk = desk_with(|b| b).await;
+            {
+                let mut a = desk.pc("A").state();
+                a.locks_follow_captured_keys = true;
+                // B polls half an interval after A, not at the same moment.
+                a.stall_next_lock_read = Some(crate::lock_sync::POLL_INTERVAL / 2);
+            }
+            settle(&desk).await;
+            desk.move_mouse(1200.0, 0.0).await;
+            desk.wait_focus("B").await;
+
+            for press in 1..=4 {
+                // Right after B's reading: A's next one comes first, so A's
+                // state reaches B while B's last reading predates the key.
+                let reads = desk.pc("B").state().lock_reads;
+                desk.wait_until("B reads its locks", Duration::from_secs(5), |desk| {
+                    desk.pc("B").state().lock_reads > reads
+                })
+                .await;
+                desk.key_tap_on("A", KEY_CAPSLOCK).await;
+                settle(&desk).await;
+                let expected = if press % 2 == 1 { CAPS } else { 0 };
+                for name in ["A", "B"] {
+                    assert_eq!(
+                        desk.pc(name).locks() & CAPS,
+                        expected,
+                        "{name} after press {press}: {}",
+                        desk.report()
+                    );
+                }
+                assert_eq!(taps(&desk, "B"), press, "only the forwarded key");
+                assert_eq!(taps(&desk, "A"), 0, "A already toggled itself");
+            }
+        })
+        .await;
+}
+
 /// The keyboard the user types on wins the hand-off: A starts with Caps Lock
 /// on and B with it off (they were never synced); moving the mouse to B
 /// switches B's on.

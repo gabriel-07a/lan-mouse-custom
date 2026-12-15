@@ -163,6 +163,9 @@ async fn launch(
         lock_reader: Some(Rc::new(move || {
             let mut state = lock(&lock_screen);
             state.lock_reads += 1;
+            if let Some(stall) = state.stall_next_lock_read.take() {
+                std::thread::sleep(stall);
+            }
             Some(crate::lock_sync::Locks {
                 known: lan_mouse_proto::lock_bits::CAPS | lan_mouse_proto::lock_bits::NUM,
                 on: state.locks,

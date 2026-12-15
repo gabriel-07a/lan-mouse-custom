@@ -2216,15 +2216,24 @@ impl Service {
 
     /// A peer reported its lock state: toggle the local locks that differ.
     fn apply_remote_locks(&mut self, locks: crate::lock_sync::Locks, from: &str) {
+        // Compare with the state of right now. On GNOME a captured lock key
+        // toggles the controlling PC too, so this PC gets the key and then the
+        // new state: against a reading from before the key it would toggle
+        // twice.
+        self.poll_locks();
         let now = Instant::now();
         let keys = self.lock_sync.on_remote(locks, now);
         if keys.is_empty() {
             return;
         }
         log::info!("syncing keyboard locks from {from}: injecting keys {keys:?}");
-        // The capture must not forward the injected key back to the peer.
-        self.capture
-            .suppress_lock_keys(now + crate::lock_sync::INJECTED_KEY_SUPPRESS);
+        // The capture must not forward the injected key back to the peer. The
+        // Windows hook recognizes the injected key itself: there the window
+        // would only lose a lock key the user really pressed.
+        if !cfg!(windows) {
+            self.capture
+                .suppress_lock_keys(now + crate::lock_sync::INJECTED_KEY_SUPPRESS);
+        }
         self.emulation.tap_keys(keys);
     }
 

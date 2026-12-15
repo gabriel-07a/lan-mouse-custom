@@ -15,6 +15,10 @@ pub mod injection {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// `dwExtraInfo` of every key lan-mouse injects on Windows: tells the
+    /// keyboard hook exactly which events are ours ("LANM").
+    pub const KEY_TAG: usize = 0x4C41_4E4D;
+
     /// Timestamp (milliseconds) of the last injected input, 0 = never.
     static LAST_INJECTED_MS: AtomicU64 = AtomicU64::new(0);
 

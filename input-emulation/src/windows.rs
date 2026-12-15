@@ -630,7 +630,7 @@ fn key_event(key: u32, state: u8) {
         wScan: scancode,
         dwFlags: flags,
         time: 0,
-        dwExtraInfo: 0,
+        dwExtraInfo: input_event::injection::KEY_TAG,
     };
     send_keyboard_input(ki);
 }

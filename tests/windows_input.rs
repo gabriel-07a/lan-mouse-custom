@@ -180,6 +180,32 @@ async fn windows_backends_initialize_and_move_cursor_and_trigger_barrier() {
                         saw_key_down,
                         "WH_KEYBOARD_LL hook must capture the injected KeyA press while active"
                     );
+
+                    // Lock sync while driving the peer: the injected Caps Lock
+                    // must toggle this PC and must not go back to the peer.
+                    let before = caps_lock_on();
+                    tap_caps_lock(&mut emulation).await;
+                    assert_eq!(
+                        wait_caps_lock(!before).await,
+                        !before,
+                        "the capture hook swallowed the lock sync key"
+                    );
+                    tap_caps_lock(&mut emulation).await;
+                    assert_eq!(wait_caps_lock(before).await, before, "state restored");
+                    while let Ok(Some(event)) =
+                        tokio::time::timeout(Duration::from_millis(200), capture.next()).await
+                    {
+                        if let Ok((_, CaptureEvent::Input(Event::Keyboard(key)))) = event {
+                            let KeyboardEvent::Key { key, .. } = key else {
+                                continue;
+                            };
+                            assert_ne!(
+                                key,
+                                scancode::Linux::KeyCapsLock as u32,
+                                "the lock sync key was forwarded to the peer"
+                            );
+                        }
+                    }
                 } else {
                     log::warn!(
                         "cursor started at {initial:?}, but desktop session blocked SendInput hook delivery"
@@ -212,6 +238,38 @@ async fn windows_backends_initialize_and_move_cursor_and_trigger_barrier() {
             emulation.terminate().await;
         })
         .await;
+}
+
+fn caps_lock_on() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+    unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) & 1 != 0 }
+}
+
+async fn wait_caps_lock(expected: bool) -> bool {
+    for _ in 0..50 {
+        if caps_lock_on() == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    caps_lock_on()
+}
+
+/// Press and release Caps Lock the way lock sync does.
+async fn tap_caps_lock(emulation: &mut InputEmulation) {
+    for state in [1, 0] {
+        emulation
+            .consume(
+                Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key: scancode::Linux::KeyCapsLock as u32,
+                    state,
+                }),
+                0,
+            )
+            .await
+            .expect("caps lock");
+    }
 }
 
 /// Note a measurement where a CI run shows it (the job summary on GitHub

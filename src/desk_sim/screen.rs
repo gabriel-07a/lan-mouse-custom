@@ -253,8 +253,15 @@ pub(crate) struct ScreenState {
     /// Caps Lock / Num Lock of this PC ([`lan_mouse_proto::lock_bits`]), as
     /// the OS keeps it: toggled by a local lock key and by an injected one
     pub(crate) locks: u8,
+    /// A captured lock key toggles this PC's lock too. Mutter updates its
+    /// keyboard state before the capture takes the key; the Windows hook
+    /// swallows the key first.
+    pub(crate) locks_follow_captured_keys: bool,
     /// lock keys injected by the emulation backend (lock sync)
     pub(crate) injected_lock_taps: usize,
+    /// Block this long in the next lock reading: the other PCs' polls run
+    /// late and stay that far behind this PC's.
+    pub(crate) stall_next_lock_read: Option<std::time::Duration>,
     /// times the service read this PC's lock state (one per lock poll)
     pub(crate) lock_reads: usize,
     /// mouse buttons the user physically holds on this PC's mouse
@@ -320,7 +327,9 @@ impl ScreenState {
             injected_motions: 0,
             injected_other: Vec::new(),
             locks: 0,
+            locks_follow_captured_keys: false,
             injected_lock_taps: 0,
+            stall_next_lock_read: None,
             lock_reads: 0,
             physical_buttons: HashSet::new(),
             app_buttons: HashSet::new(),
@@ -534,6 +543,9 @@ impl ScreenState {
                         state,
                     })),
                 );
+            }
+            if self.locks_follow_captured_keys {
+                self.toggle_lock(key);
             }
             return;
         }
