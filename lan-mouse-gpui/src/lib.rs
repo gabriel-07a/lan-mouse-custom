@@ -3053,6 +3053,7 @@ impl Render for Dashboard {
             self.first_frame_logged = true;
             log::info!("GPUI first render");
         }
+        // No app name here: the title bar right above already shows it.
         let sidebar = div()
             .w(px(220.0))
             .flex_shrink_0()
@@ -3064,13 +3065,6 @@ impl Render for Dashboard {
             .bg(rgb(SIDEBAR))
             .border_r_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().text_lg().text_color(rgb(TEXT)).child("Lan Mouse")),
-            )
             .child(
                 div()
                     .flex()
