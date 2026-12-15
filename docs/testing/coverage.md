@@ -1,46 +1,40 @@
 # Cobertura — baseline e ratchet
 
-Baseline medido em 2026-11-10 (commit `202182c`) com:
+Medido em 2026-12-15 (commit `aebed63`, job "coverage (Linux)") com
+`scripts/coverage.sh`: **83,7%** das linhas. O simulador e os testes em `src/`
+entram na conta. O mínimo exigido pelo CI está em `.github/coverage-floor`.
 
-```sh
-cargo llvm-cov --workspace --all-features --summary-only
-```
-
-## Resultado global
-
-| Métrica | Cobertura |
-|---|---|
-| Lines | **58,03%** |
-| Functions | **59,35%** |
-| Regions | **59,43%** |
-
-## Módulos críticos (lines)
+## Módulos (lines)
 
 | Módulo | Cobertura | Observação |
 |---|---|---|
-| `lan-mouse-proto` | 98,44% | protocolo e clipboard |
-| `src/connect.rs` | 91,60% | dial, retry, auth, caps |
-| `src/client.rs` | 90,84% | estado/identidade/capabilities |
-| `src/listen.rs` | 88,81% | policy gate, sessões |
-| `src/coalesce.rs` | 100,00% | movimento |
-| `src/service_core.rs` | 100,00% | decisões puras extraídas |
-| `input-emulation/src/absolute.rs` | 97,82% | tracker/âncora/overshoot |
-| `src/capture.rs` | 69,22% | task principal; falta o run-loop |
-| `src/emulation.rs` | 73,82% | task principal; falta o run-loop |
-| `src/service.rs` | 6,41% | orquestração ainda sem harness |
-| `lan-mouse-cli/src/lib.rs` | 18,52% | comandos CLI |
-| `input-capture/src/libei.rs` | 38,71% | backend Wayland |
-| `input-capture/src/layer_shell.rs` | 8,68% | backend Wayland |
+| `src/service_core.rs`, `src/coalesce.rs` | 100% | decisões puras, movimento |
+| `input-emulation/src/absolute.rs` | 98,8% | tracker/âncora/overshoot |
+| `src/devices.rs` | 97,8% | permissões |
+| `src/client.rs` | 95,9% | estado/identidade/capabilities |
+| `src/listen.rs` | 95,1% | policy gate, sessões |
+| `src/connect.rs` | 94,8% | dial, retry, auth, caps |
+| `src/capture.rs` | 92,7% | task principal |
+| `src/wired/nm_direct.rs` | 91,7% | cabo direto, com um NetworkManager de mentira |
+| `src/emulation.rs` | 88,8% | task principal |
+| `src/service.rs` | 77,4% | orquestração, pelo simulador de mesa |
+| `src/discovery.rs` | 69,1% | falta a descoberta pelo cabo em uma rede real |
+| `src/doctor.rs` | 40,0% | diagnóstico do sistema |
+| `lan-mouse-cli/src/lib.rs` | 33,7% | comandos CLI |
+| `input-clipboard/src/portal.rs` | 53,3% | clipboard no GNOME |
+| `input-clipboard/src/{x11,wayland}.rs` | 3% / 16% | rodam no job headless, fora desta conta |
+| `input-capture/src/{libei,layer_shell}.rs` | 39% / 7% | idem, em parte ([real-compositors.md](real-compositors.md)) |
 
 ## Regras de ratchet
 
 1. O CI usa `scripts/coverage.sh --check <threshold>`.
-2. Baseline inicial do workflow é **55%** (headroom de ~3 pontos sobre o medido).
-3. A cada rodada verde, subir **+2 pontos** até 75% global.
+2. O mínimo fica cerca de 3 pontos abaixo do medido.
+3. Quando a cobertura cresce, o mínimo sobe junto; nunca desce para uma
+   mudança passar.
 4. Metas por área:
    - `service_core` + `coalesce` + `proto`: ≥ 95%;
    - `connect`/`client`/`listen`/`capture`/`emulation`: ≥ 85%;
-   - `service` (quando o `ServiceHarness` existir): ≥ 70%;
+   - `service`: ≥ 75%;
    - backends de SO/UI: medidas apenas onde o CI nativo executa; código FFI
      exclusivo é documentado como exclusão.
 5. Não aceitar queda sem justificativa no PR; exceções entram como exclusão

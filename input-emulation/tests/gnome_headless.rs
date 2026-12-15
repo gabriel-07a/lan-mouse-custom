@@ -275,6 +275,20 @@ fn cursor_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("runtime dir")).join("lan-mouse")
 }
 
+/// The pointer's x once it has stopped: on a loaded machine the last motions
+/// of a walk land after the walk has seen its target.
+async fn resting_x() -> i64 {
+    let mut x = read_probe().expect("probe").x;
+    loop {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = read_probe().expect("probe").x;
+        if now == x {
+            return x;
+        }
+        x = now;
+    }
+}
+
 /// Whether the extension reports the cursor hidden (`None`: no status yet).
 fn cursor_hidden() -> Option<bool> {
     let status = std::fs::read_to_string(cursor_dir().join("cursor-extension-status")).ok()?;
@@ -334,6 +348,8 @@ async fn the_cursor_reappears_with_the_first_movement_after_a_return() {
             let park = dir.join("cursor-park");
             let mut hide_delays = Vec::new();
             let mut show_delays = Vec::new();
+            // where the pointer is once every motion sent so far has landed
+            let mut expected_x = resting_x().await;
             for round in 0..10 {
                 // driving the peer: heartbeat, cursor hidden
                 std::fs::write(&heartbeat, b"1").unwrap();
@@ -351,8 +367,10 @@ async fn the_cursor_reappears_with_the_first_movement_after_a_return() {
 
                 // the hand moves: 3 px every 4 ms (a mouse at moderate speed)
                 let started = std::time::Instant::now();
+                let dx = if round % 2 == 0 { 3 } else { -3 };
                 let shown = loop {
-                    motion(&mut emulation, if round % 2 == 0 { 3.0 } else { -3.0 }, 0.0).await;
+                    expected_x += dx;
+                    motion(&mut emulation, dx as f64, 0.0).await;
                     let step = std::time::Instant::now();
                     let mut visible = false;
                     while step.elapsed() < Duration::from_millis(4) {
@@ -371,6 +389,12 @@ async fn the_cursor_reappears_with_the_first_movement_after_a_return() {
                     );
                 };
                 show_delays.push(shown);
+                // A loaded Mutter applies the last motion late: in the next
+                // round it would count as the hand moving after the return.
+                wait_probe("the last motion to land", Duration::from_secs(5), |p| {
+                    p.x == expected_x
+                })
+                .await;
                 assert!(
                     !park.exists(),
                     "round {round}: the park marker was left behind"
