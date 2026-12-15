@@ -55,7 +55,9 @@ jobs:
 
   wlroots:
     # Real compositor: headless sway drives the wlroots emulation and the
-    # layer-shell capture backends end to end (tests/wlroots_headless.rs).
+    # layer-shell capture backends end to end (tests/wlroots_headless.rs), and
+    # the clipboard backends exchange copies with real applications on sway
+    # and on an X server (input-clipboard/tests/headless.rs).
     name: wlroots e2e (headless sway)
     runs-on: ubuntu-latest
     steps:
@@ -66,11 +68,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxtst-dev \
-            libwayland-dev libxkbcommon-dev sway
+            libwayland-dev libxkbcommon-dev sway wl-clipboard xvfb xclip
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
       - name: Headless sway e2e
         run: RUST_LOG=input_capture=debug scripts/sway-headless.sh --test
+      - name: X11 clipboard e2e
+        run: RUST_LOG=input_clipboard=debug scripts/x11-headless.sh --test
 
   ci:
     name: ${{ matrix.job }} (${{ matrix.os }})

@@ -130,7 +130,8 @@ log quando ela falha.
 
 [real-compositors.md](real-compositors.md): GNOME Shell e sway headless,
 isolados da sessão, rodando os backends libei, wlroots e layer-shell de
-verdade (`scripts/gnome-headless.sh --test`, `scripts/sway-headless.sh --test`).
+verdade (`scripts/gnome-headless.sh --test`, `scripts/sway-headless.sh --test`,
+`scripts/x11-headless.sh --test` para o clipboard X11).
 Use para bugs que dependem do compositor (dock, barreiras de pressão, bordas
 com vários monitores) e que o simulador não reproduz.
 

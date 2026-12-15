@@ -214,7 +214,8 @@ OS integration:
 - wlroots: `wlr-data-control` (`input-clipboard/src/wayland.rs`).
 - X11: `CLIPBOARD` selection (`input-clipboard/src/x11.rs`) with INCR support in
   both directions for large payloads; XFixes for reliable owner-change
-  notifications when available (polling fallback otherwise).
+  notifications when available (polling fallback otherwise). Files are not
+  shared on X11.
 - macOS (dormant, untested, unshipped): `NSPasteboard` with PNG and a
   TIFF-to-PNG fallback (`input-clipboard/src/macos.rs`).
 

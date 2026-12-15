@@ -47,7 +47,27 @@ x11rb::atom_manager! {
         HTML: b"text/html",
         PNG: b"image/png",
         INCR,
-        LAN_MOUSE_SELECTION,
+        SECRET: b"x-kde-passwordManagerHint",
+        SECRET_APP: b"application/x-kde-passwordManagerHint",
+        LAN_MOUSE_SELECTION_0,
+        LAN_MOUSE_SELECTION_1,
+        LAN_MOUSE_SELECTION_2,
+        LAN_MOUSE_SELECTION_3,
+    }
+}
+
+impl Atoms {
+    /// The property the `n`th conversion is answered in. The owner of an
+    /// abandoned read (a newer copy, a payload over the limit) keeps sending
+    /// its chunks; in a property of its own they never mix with the next read.
+    fn selection_property(&self, n: usize) -> Atom {
+        let properties = [
+            self.LAN_MOUSE_SELECTION_0,
+            self.LAN_MOUSE_SELECTION_1,
+            self.LAN_MOUSE_SELECTION_2,
+            self.LAN_MOUSE_SELECTION_3,
+        ];
+        properties[n % properties.len()]
     }
 }
 
@@ -125,6 +145,8 @@ impl Drop for X11Clipboard {
  * supported representation one by one. */
 struct Pending {
     awaiting_targets: bool,
+    /// Number of the running conversion, see [`Atoms::selection_property`].
+    conversion: usize,
     queue: VecDeque<(Atom, Format)>,
     snapshot: ClipboardSnapshot,
     /// Active INCR transfer for the representation currently being read.
@@ -193,6 +215,12 @@ fn run(
         .map_err(|e| format!("X11 extension query: {e}"))?
         .is_some();
     if xfixes_available {
+        // The server refuses every other XFixes request of a client that did
+        // not negotiate the version first.
+        conn.xfixes_query_version(5, 0)
+            .map_err(|e| format!("X11 XFixes version: {e}"))?
+            .reply()
+            .map_err(|e| format!("X11 XFixes version: {e}"))?;
         let mask = xfixes::SelectionEventMask::SET_SELECTION_OWNER
             | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
             | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
@@ -206,7 +234,10 @@ fn run(
 
     let mut pending: Option<Pending> = None;
     let mut serve: Option<ClipboardSnapshot> = None;
-    let mut incr_write: Option<IncrWrite> = None;
+    // Large pastes being served, one per requestor and property: a clipboard
+    // manager often reads a copy while the user pastes it.
+    let mut incr_writes: Vec<IncrWrite> = Vec::new();
+    let mut conversions = 0usize;
     let mut owning = false;
     let mut last_owner: Window = 0;
     let mut last_poll = Instant::now();
@@ -214,7 +245,7 @@ fn run(
     // Push the clipboard that was copied before the service started.
     match selection_owner(&conn, &atoms) {
         Ok(owner) if owner != 0 && owner != window => {
-            match start_read(&conn, window, &atoms, owner) {
+            match start_read(&conn, window, &atoms, &mut conversions) {
                 Ok(read) => pending = Some(read),
                 Err(e) => log::debug!("X11: could not read the initial clipboard: {e}"),
             }
@@ -227,7 +258,6 @@ fn run(
         loop {
             match commands.try_recv() {
                 Ok(Command::Write(snapshot)) => {
-                    incr_write = None;
                     if let Err(e) = set_owner(&conn, window, &atoms) {
                         log::warn!("X11: could not own the clipboard: {e}");
                     } else {
@@ -250,10 +280,12 @@ fn run(
                 Event::SelectionRequest(request) => {
                     match reply_to_request(&conn, window, &atoms, serve.as_ref(), &request) {
                         Ok(Some(transfer)) => {
-                            if incr_write.is_some() {
-                                log::debug!("X11: replacing an in-flight INCR write");
-                            }
-                            incr_write = Some(transfer);
+                            // asked again for the same property: start over
+                            incr_writes.retain(|write| {
+                                (write.requestor, write.property)
+                                    != (transfer.requestor, transfer.property)
+                            });
+                            incr_writes.push(transfer);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -263,7 +295,14 @@ fn run(
                 }
                 Event::SelectionNotify(notify) => {
                     if let Some(mut current) = pending.take() {
-                        match handle_notify(&conn, window, &atoms, &mut current, notify) {
+                        match handle_notify(
+                            &conn,
+                            window,
+                            &atoms,
+                            &mut conversions,
+                            &mut current,
+                            notify,
+                        ) {
                             Ok(NotifyOutcome::Continue) => pending = Some(current),
                             Ok(NotifyOutcome::Done) => complete_read(&current, &last, &changes),
                             Ok(NotifyOutcome::Failed) => {}
@@ -275,7 +314,16 @@ fn run(
                     if notify.window == window {
                         // INCR read: the owner writes one chunk per property
                         // change after we delete the previous chunk.
-                        if notify.state == Property::NEW_VALUE {
+                        let current_property = pending
+                            .as_ref()
+                            .map(|read| atoms.selection_property(read.conversion));
+                        if notify.state == Property::NEW_VALUE
+                            && current_property != Some(notify.atom)
+                        {
+                            // A chunk of an abandoned read: take it, so that
+                            // the owner can finish, and forget it.
+                            let _ = conn.delete_property(window, notify.atom);
+                        } else if notify.state == Property::NEW_VALUE {
                             if let Some(mut current) = pending.take() {
                                 let is_incr = current
                                     .incr
@@ -286,7 +334,13 @@ fn run(
                                     match consume_incr_chunk(&conn, window, &mut current) {
                                         Ok(IncrOutcome::Chunk) => {}
                                         Ok(IncrOutcome::Complete) => {
-                                            match advance(&conn, window, &atoms, &mut current) {
+                                            match advance(
+                                                &conn,
+                                                window,
+                                                &atoms,
+                                                &mut conversions,
+                                                &mut current,
+                                            ) {
                                                 Ok(NotifyOutcome::Continue) => {}
                                                 Ok(NotifyOutcome::Done) => {
                                                     complete_read(&current, &last, &changes);
@@ -311,28 +365,29 @@ fn run(
                                 }
                             }
                         }
-                    } else if let Some(write) = incr_write.as_mut() {
+                    } else if notify.state == Property::DELETE {
                         // INCR write: the requestor deleted the previous chunk;
                         // send the next one (or the terminating empty chunk).
-                        if write.requestor == notify.window
-                            && write.property == notify.atom
-                            && notify.state == Property::DELETE
-                        {
-                            match serve_incr_chunk(&conn, write) {
-                                Ok(true) => incr_write = None,
+                        if let Some(index) = incr_writes.iter().position(|write| {
+                            write.requestor == notify.window && write.property == notify.atom
+                        }) {
+                            match serve_incr_chunk(&conn, &mut incr_writes[index]) {
                                 Ok(false) => {}
+                                Ok(true) => {
+                                    incr_writes.swap_remove(index);
+                                }
                                 Err(e) => {
                                     log::warn!("X11: INCR clipboard write failed: {e}");
-                                    incr_write = None;
+                                    incr_writes.swap_remove(index);
                                 }
                             }
                         }
                     }
                 }
                 Event::SelectionClear(clear) if clear.owner == window => {
+                    // Pastes already being served finish with the old content.
                     owning = false;
                     serve = None;
-                    incr_write = None;
                 }
                 Event::XfixesSelectionNotify(notify) if notify.selection == atoms.CLIPBOARD => {
                     last_owner = notify.owner;
@@ -342,7 +397,7 @@ fn run(
                     } else if notify.owner != window
                         && notify.subtype == xfixes::SelectionEvent::SET_SELECTION_OWNER
                     {
-                        match start_read(&conn, window, &atoms, notify.owner) {
+                        match start_read(&conn, window, &atoms, &mut conversions) {
                             Ok(read) => pending = Some(read),
                             Err(e) => log::debug!("X11: could not read the clipboard: {e}"),
                         }
@@ -360,7 +415,7 @@ fn run(
                     Ok(owner) if owner != last_owner => {
                         last_owner = owner;
                         if owner != 0 && owner != window {
-                            match start_read(&conn, window, &atoms, owner) {
+                            match start_read(&conn, window, &atoms, &mut conversions) {
                                 Ok(read) => pending = Some(read),
                                 Err(e) => log::debug!("X11: could not read the clipboard: {e}"),
                             }
@@ -377,13 +432,7 @@ fn run(
             log::debug!("X11: clipboard read timed out");
             pending = None;
         }
-        if incr_write
-            .as_ref()
-            .is_some_and(|write| now > write.deadline)
-        {
-            log::debug!("X11: INCR clipboard write timed out");
-            incr_write = None;
-        }
+        incr_writes.retain(|write| now <= write.deadline);
 
         let _ = conn.flush();
         thread::sleep(X11_POLL_SLEEP);
@@ -429,13 +478,14 @@ fn start_read(
     conn: &x11rb::rust_connection::RustConnection,
     window: Window,
     atoms: &Atoms,
-    _owner: Window,
+    conversions: &mut usize,
 ) -> Result<Pending, String> {
+    *conversions += 1;
     conn.convert_selection(
         window,
         atoms.CLIPBOARD,
         atoms.TARGETS,
-        atoms.LAN_MOUSE_SELECTION,
+        atoms.selection_property(*conversions),
         CURRENT_TIME,
     )
     .map_err(|e| format!("convert_selection: {e}"))?
@@ -443,6 +493,7 @@ fn start_read(
     .map_err(|e| format!("convert_selection: {e}"))?;
     Ok(Pending {
         awaiting_targets: true,
+        conversion: *conversions,
         queue: VecDeque::new(),
         snapshot: ClipboardSnapshot::new(),
         incr: None,
@@ -460,10 +511,15 @@ fn handle_notify(
     conn: &x11rb::rust_connection::RustConnection,
     window: Window,
     atoms: &Atoms,
+    conversions: &mut usize,
     pending: &mut Pending,
     notify: SelectionNotifyEvent,
 ) -> Result<NotifyOutcome, String> {
     if notify.requestor != window || notify.selection != atoms.CLIPBOARD {
+        return Ok(NotifyOutcome::Continue);
+    }
+    if notify.property != 0 && notify.property != atoms.selection_property(pending.conversion) {
+        // The late answer to a read that was replaced by a newer one.
         return Ok(NotifyOutcome::Continue);
     }
     pending.deadline = Instant::now() + SELECTION_TIMEOUT;
@@ -473,6 +529,10 @@ fn handle_notify(
             return Ok(NotifyOutcome::Failed);
         }
         let targets = read_atoms(conn, window, notify.property)?;
+        if targets.contains(&atoms.SECRET) || targets.contains(&atoms.SECRET_APP) {
+            log::debug!("X11 clipboard is marked as secret, skipping");
+            return Ok(NotifyOutcome::Failed);
+        }
         if targets.contains(&atoms.UTF8_STRING) {
             pending.queue.push_back((atoms.UTF8_STRING, Format::Text));
         } else if targets.contains(&atoms.TEXT) {
@@ -481,16 +541,19 @@ fn handle_notify(
         if targets.contains(&atoms.HTML) {
             pending.queue.push_back((atoms.HTML, Format::Html));
         }
+        if targets.contains(&atoms.PNG) {
+            pending.queue.push_back((atoms.PNG, Format::Png));
+        }
         if pending.queue.is_empty() {
             return Ok(NotifyOutcome::Failed);
         }
         pending.awaiting_targets = false;
-        return advance(conn, window, atoms, pending);
+        return advance(conn, window, atoms, conversions, pending);
     }
 
     if notify.property == 0 {
         // This representation was not available; try the next one.
-        return advance(conn, window, atoms, pending);
+        return advance(conn, window, atoms, conversions, pending);
     }
     let (type_atom, bytes) = read_bytes(conn, window, notify.property)?;
     if type_atom == atoms.INCR {
@@ -505,14 +568,14 @@ fn handle_notify(
             });
             return Ok(NotifyOutcome::Continue);
         }
-        return advance(conn, window, atoms, pending);
+        return advance(conn, window, atoms, conversions, pending);
     }
     if let Some(format) = format_for_target(notify.target, atoms) {
         if !bytes.is_empty() {
             pending.snapshot.insert(format, bytes);
         }
     }
-    advance(conn, window, atoms, pending)
+    advance(conn, window, atoms, conversions, pending)
 }
 
 enum IncrOutcome {
@@ -550,26 +613,40 @@ fn consume_incr_chunk(
     }
     let incr = current.incr.as_mut().expect("checked above");
     if incr.data.len().saturating_add(bytes.len()) > MAX_X11_PAYLOAD {
-        return Err("X11 clipboard payload exceeds the size limit".into());
+        log::warn!(
+            "X11 clipboard: {} exceeds {MAX_X11_PAYLOAD} bytes, skipping that format",
+            incr.format.mime()
+        );
+        current.incr = None;
+        return Ok(IncrOutcome::Complete);
     }
     incr.data.extend_from_slice(&bytes);
     Ok(IncrOutcome::Chunk)
 }
 
-/// Read (and delete) a property in a single request. INCR chunks are always
-/// small enough for one property read.
+/// Read (and delete) a property in a single request. The owner picks the size
+/// of its INCR chunks: GTK stops at 256 KiB, `xclip` sends 1 MiB.
 fn take_property(
     conn: &x11rb::rust_connection::RustConnection,
     window: Window,
     property: Atom,
 ) -> Result<(Atom, Vec<u8>), String> {
     let reply = conn
-        .get_property(true, window, property, AtomEnum::ANY, 0, 65536)
+        .get_property(
+            true,
+            window,
+            property,
+            AtomEnum::ANY,
+            0,
+            (MAX_X11_PAYLOAD / 4) as u32,
+        )
         .map_err(|e| format!("get_property: {e}"))?
         .reply()
         .map_err(|e| format!("get_property: {e}"))?;
     if reply.bytes_after > 0 {
-        return Err("X11 INCR chunk does not fit in a single property read".into());
+        // not read whole, so the server kept it
+        let _ = conn.delete_property(window, property);
+        return Err("X11 INCR chunk exceeds the size limit".into());
     }
     Ok((reply.type_, reply.value))
 }
@@ -578,18 +655,21 @@ fn advance(
     conn: &x11rb::rust_connection::RustConnection,
     window: Window,
     atoms: &Atoms,
+    conversions: &mut usize,
     pending: &mut Pending,
 ) -> Result<NotifyOutcome, String> {
     let Some((target, _)) = pending.queue.pop_front() else {
         return Ok(NotifyOutcome::Done);
     };
     pending.incr = None;
+    *conversions += 1;
+    pending.conversion = *conversions;
     pending.deadline = Instant::now() + SELECTION_TIMEOUT;
     conn.convert_selection(
         window,
         atoms.CLIPBOARD,
         target,
-        atoms.LAN_MOUSE_SELECTION,
+        atoms.selection_property(pending.conversion),
         CURRENT_TIME,
     )
     .map_err(|e| format!("convert_selection: {e}"))?
@@ -653,7 +733,8 @@ fn read_bytes(
         .map_err(|e| format!("delete_property: {e}"))?
         .check();
     if too_large {
-        return Err("X11 clipboard payload exceeds the size limit".into());
+        log::warn!("X11 clipboard: a format exceeds {MAX_X11_PAYLOAD} bytes, skipping that format");
+        data.clear();
     }
     Ok((type_atom, data))
 }
@@ -889,12 +970,6 @@ impl Clipboard for X11Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[ignore = "requires an X11 display"]
-    fn connects_to_the_x_server() {
-        let _backend = X11Clipboard::new().expect("X11 backend");
-    }
 
     #[test]
     fn target_mapping_is_canonical() {

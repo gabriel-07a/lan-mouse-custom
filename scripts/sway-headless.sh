@@ -5,6 +5,7 @@
 # Usage:
 #   scripts/sway-headless.sh <command> [args...]
 #   scripts/sway-headless.sh --test    # build and run tests/wlroots_headless.rs
+#                                     # and the clipboard tests (wl-clipboard)
 #
 # SWAY: the sway binary (default: `sway` on PATH). It can be an unpacked
 # package, e.g. `apt-get download sway libwlroots-0.19 ...` + `dpkg-deb -x`,
@@ -16,15 +17,10 @@ sway="${SWAY:-$(command -v sway || true)}"
 [[ -x "$sway" ]] || { echo "sway is not installed (set SWAY=/path/to/sway)" >&2; exit 1; }
 
 if [[ "${1:-}" == "--test" ]]; then
-    bin="$(cd "$repo" && cargo test --test wlroots_headless --no-run \
-        --message-format=json 2>/dev/null |
-        python3 -c 'import json,sys
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "wlroots_headless":
-        print(m["executable"])' | tail -n1)"
-    [[ -n "$bin" ]] || { echo "build of the wlroots_headless test failed" >&2; exit 1; }
-    set -- "$bin" --test-threads=1 --nocapture
+    wlroots="$("$repo/scripts/test-binary.sh" lan-mouse wlroots_headless)"
+    clipboard="$("$repo/scripts/test-binary.sh" input-clipboard headless)"
+    set -- sh -c '"$1" --test-threads=1 --nocapture && "$2" --test-threads=1 --nocapture' \
+        sh "$wlroots" "$clipboard"
 fi
 [[ $# -gt 0 ]] || { echo "usage: $0 <command> [args...] | --test" >&2; exit 2; }
 

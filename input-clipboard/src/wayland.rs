@@ -5,6 +5,7 @@
 //! backend is only tried after the portal fails.
 
 use std::{
+    collections::VecDeque,
     io::Read,
     sync::{
         Arc, Mutex,
@@ -30,7 +31,8 @@ const SECRET_HINT: &str = "x-kde-passwordManagerHint";
 pub struct WaylandClipboard {
     changes: UnboundedReceiver<ClipboardSnapshot>,
     last: Arc<Mutex<Option<ClipboardSnapshot>>>,
-    last_written: Arc<Mutex<Option<[u8; 32]>>>,
+    /// hashes of our own writes the watcher has not reported yet
+    last_written: Arc<Mutex<VecDeque<[u8; 32]>>>,
     cancel: Option<wl_clipboard_rs::watch::CancelHandle>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -39,7 +41,7 @@ impl WaylandClipboard {
     pub fn new() -> Result<Self, Error> {
         let (change_tx, change_rx) = unbounded_channel();
         let last = Arc::new(Mutex::new(None));
-        let last_written: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+        let last_written: Arc<Mutex<VecDeque<[u8; 32]>>> = Default::default();
         let thread_last = last.clone();
         let thread_written = last_written.clone();
         let (ready_tx, ready_rx) =
@@ -87,7 +89,7 @@ impl Drop for WaylandClipboard {
 
 fn run_watcher(
     last: Arc<Mutex<Option<ClipboardSnapshot>>>,
-    last_written: Arc<Mutex<Option<[u8; 32]>>>,
+    last_written: Arc<Mutex<VecDeque<[u8; 32]>>>,
     changes: UnboundedSender<ClipboardSnapshot>,
     ready: StdSender<Result<wl_clipboard_rs::watch::CancelHandle, String>>,
 ) {
@@ -120,7 +122,7 @@ fn run_watcher(
                 if snapshot.is_empty() {
                     continue;
                 }
-                if *last_written.lock().expect("lock") == Some(snapshot.hash()) {
+                if take_echo(&mut last_written.lock().expect("lock"), snapshot.hash()) {
                     continue;
                 }
                 *last.lock().expect("lock") = Some(snapshot.clone());
@@ -134,6 +136,17 @@ fn run_watcher(
             }
         }
     }
+}
+
+/// Whether a change is our own write coming back. Each write comes back once:
+/// the same content seen again was copied by the user.
+fn take_echo(written: &mut VecDeque<[u8; 32]>, seen: [u8; 32]) -> bool {
+    let Some(index) = written.iter().position(|hash| *hash == seen) else {
+        return false;
+    };
+    // the compositor skips a write that was replaced at once
+    written.drain(..=index);
+    true
 }
 
 fn read_offer(
@@ -202,8 +215,6 @@ impl Clipboard for WaylandClipboard {
 
     async fn write(&mut self, snapshot: &ClipboardSnapshot) -> Result<(), Error> {
         let real_snapshot = snapshot.clone();
-        *self.last_written.lock().expect("lock") = Some(real_snapshot.hash());
-
         let mut sources = Vec::new();
         for (format, data) in snapshot.iter() {
             if format == Format::Files {
@@ -227,18 +238,30 @@ impl Clipboard for WaylandClipboard {
                 mime_type: CopyMime::Specific(format.mime().to_string()),
             });
             if format == Format::Text {
-                sources.push(MimeSource {
-                    source: Source::Bytes(data.to_vec().into_boxed_slice()),
-                    mime_type: CopyMime::Specific("text/plain".to_string()),
-                });
+                // the names older and X11 applications ask for
+                for name in ["text/plain", "UTF8_STRING", "STRING", "TEXT"] {
+                    sources.push(MimeSource {
+                        source: Source::Bytes(data.to_vec().into_boxed_slice()),
+                        mime_type: CopyMime::Specific(name.to_string()),
+                    });
+                }
             }
         }
         if sources.is_empty() {
             return Ok(());
         }
 
+        self.last_written
+            .lock()
+            .expect("lock")
+            .push_back(real_snapshot.hash());
         tokio::task::spawn_blocking(move || {
+            // Otherwise any text/* source is offered as plain text as well:
+            // received files came with a text (their URIs) and, no longer
+            // equal to what was written, were sent back to the peer.
             Options::new()
+                .omit_additional_text_mime_types(true)
+                .clone()
                 .copy_multi(sources)
                 .map_err(|e| Error::Backend(format!("wlr-data-control copy: {e}")))
         })
@@ -257,6 +280,20 @@ impl Clipboard for WaylandClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_write_hides_only_its_own_echo() {
+        let hash = |n| [n; 32];
+        let mut written = VecDeque::from([hash(1), hash(2), hash(3)]);
+        assert!(!take_echo(&mut written, hash(9)), "a copy made here");
+        assert!(take_echo(&mut written, hash(2)), "1 was replaced unseen");
+        assert!(
+            !take_echo(&mut written, hash(2)),
+            "copied again by the user"
+        );
+        assert!(take_echo(&mut written, hash(3)));
+        assert!(written.is_empty());
+    }
 
     #[test]
     fn mime_preferences_match_the_canonical_formats() {
