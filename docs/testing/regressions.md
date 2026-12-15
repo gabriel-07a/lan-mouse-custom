@@ -47,6 +47,7 @@ de hardware/portal; `todo` = teste ainda a criar na fase correspondente.
 | R-36 | No X11 uma senha copiada do gerenciador ia para o outro PC | a marca `x-kde-passwordManagerHint` só era respeitada no portal e no Wayland | `input-clipboard/tests/headless.rs::a_password_is_never_read` (L4) | coberto |
 | R-37 | No sway/KDE os arquivos recebidos voltavam ao outro PC como cópia nova | a lista de arquivos era oferecida também como texto, e o que se lia de volta não era igual ao escrito | `input-clipboard/tests/headless.rs::copied_files_travel_as_paths_on_wayland` (L4) | coberto |
 | R-38 | No sway/KDE, copiar de novo o texto que tinha vindo do outro PC era ignorado | o hash da última escrita escondia qualquer cópia igual, para sempre; agora cada escrita esconde só o próprio eco | `input-clipboard/tests/headless.rs::copying_the_peers_text_again_counts_as_a_copy` (L4) + `input-clipboard/src/wayland.rs::each_write_hides_only_its_own_echo` (L0) | coberto |
+| R-39 | Com dois cabos diretos no mesmo PC Linux, um derrubava o outro a cada 30 s | um perfil do NetworkManager só fica ativo em uma interface; agora `connection.multi-connect=multiple` | `src/wired/nm_direct.rs::two_direct_cables_stay_up_together` (L0) | coberto |
 
 ## Como adicionar uma regressão
 

@@ -58,7 +58,8 @@ earlier revisions of this document described. The actual flow is:
   before the old one is closed). This is the only IPv6 use; everything else
   is IPv4-only. On Linux, NetworkManager drops a cable without DHCP and its
   link-local address; the service then activates its own user-owned profile
-  `Lan Mouse direct cable` (IPv6 link-local only, no gateway, never
+  `Lan Mouse direct cable` (IPv6 link-local only, no gateway, may be active
+  on several cables at once, never
   auto-connected) on that device, only when the cable has carrier and no IPv4
   and either NetworkManager gave up or a peer was heard on it for 8 s without
   DHCP. NetworkManager gives each profile a different link-local address,

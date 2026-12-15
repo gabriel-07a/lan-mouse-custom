@@ -33,6 +33,8 @@ winresource = "0.1"
 
 [dev-dependencies]
 lan-mouse-test-support = { path = "lan-mouse-test-support" }
+# the paused clock of the direct-cable tests
+tokio = { version = "1.32.0", features = ["test-util"] }
 
 [dependencies]
 async-trait = "0.1.80"
