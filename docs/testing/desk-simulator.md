@@ -262,6 +262,11 @@ entram.
 | `caps_lock_on_one_pc_lights_the_other_and_back` | Caps em A acende em B (uma injeção só) e o eco não volta; depois de B para A |
 | `num_lock_syncs_both_ways_without_touching_caps_lock` | Num Lock nos dois sentidos, sem mexer no Caps |
 | `a_lock_key_typed_while_controlling_the_peer_lights_both_keyboards` | Caps digitado em A enquanto controla B: vai para B e A acompanha |
+| `a_captured_lock_key_that_also_toggles_this_pc_toggles_the_peer_once` | origem GNOME (a tecla capturada também alterna A): B alterna uma vez só (R-29) |
+| `a_lock_typed_on_the_peer_survives_leaving_and_returning` | Caps e Num trocados em B continuam iguais ao voltar para A e entrar em B de novo (R-28) |
+| `two_quick_presses_on_the_peer_cancel_out` | dois toques seguidos terminam como começaram, com origem GNOME ou não |
+| `a_lock_key_on_the_controlled_pcs_own_keyboard_reaches_the_controller` | Caps no teclado do próprio B, enquanto A o controla: A acompanha |
+| `lock_sync_works_when_the_other_pc_controls` | o mesmo com B controlando A |
 | `the_controlling_keyboard_wins_the_handoff` | estados divergentes: na passagem do mouse vale o de quem controla; passagens com estados iguais não injetam nada |
 | `num_lock_stays_local_when_its_sync_is_disabled` | `sync_num_lock = false`: o PC não aplica nem envia Num Lock, e o Caps continua sincronizando |
 
@@ -315,6 +320,7 @@ simulador e restaurei o código:
 | `src/emulation.rs`: reportar o `EdgeReturn` pela borda oposta | **não pegou, e é o esperado**: B só guarda a sessão que está dirigindo agora, e `service_core::return_targets` devolve para ela quando só existe uma |
 | `src/client.rs`: `set_config` sem recalcular `state.ips` (o bug do Connect da aba Network) | **pegou**: `a_device_added_from_the_network_page_without_a_name_connects`. Com um nome que não resolve **não** pega: a falha da resolução grava a lista DNS vazia e, de tabela, recalcula os endereços. Por isso existem os dois cenários |
 | `src/lock_sync.rs`: desligar a proteção contra eco | **não pegou no simulador, e é o esperado**: o eco chega a um PC que já está no mesmo estado e não faz nada. A proteção só importa quando os dois mudam ao mesmo tempo; o teste unitário `the_echo_of_an_applied_change_is_not_broadcast` pega |
+| `screen.rs`: o PC que captura engole a trava injetada (o bug R-28) | **pegou**: 4 cenários de `lock_scenarios.rs` falham |
 | `src/capture.rs`: `REMOTE_ENTRY_DWELL` = 0 (o receptor não ignora o jitter logo depois da entrada) | **não pegou, e é informação útil**: o guard da origem descarta o movimento para trás perto da borda, então o cursor de B nunca volta a menos de 2 px da borda dentro dos 300 ms. Com a build atual nos dois lados, a janela do receptor é proteção redundante; ela importa com uma origem antiga sem o guard (0.2.18), que o simulador não roda |
 
 ## Achado e corrigido: R-27

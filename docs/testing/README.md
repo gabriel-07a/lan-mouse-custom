@@ -120,6 +120,12 @@ clipboard em memória e manias de GNOME/Windows. Testa cruzar a borda e voltar
 e copiar/colar texto e imagem de ponta a ponta com `cargo test --lib desk_sim`.
 Use para todo bug de handoff ou clipboard que hoje só se reproduz na mão.
 
+## Caps Lock / Num Lock
+
+[keyboard-locks.md](keyboard-locks.md): o que cada camada cobre na
+sincronização das travas, o roteiro manual entre dois PCs e o que procurar no
+log quando ela falha.
+
 ## Compositores reais (headless)
 
 [real-compositors.md](real-compositors.md): GNOME Shell e sway headless,

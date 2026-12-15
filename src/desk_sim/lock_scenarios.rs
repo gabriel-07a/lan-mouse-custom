@@ -239,3 +239,134 @@ async fn num_lock_stays_local_when_its_sync_is_disabled() {
         })
         .await;
 }
+
+/// Both PCs show `on` for `bits`.
+fn assert_locks(desk: &Desk, bits: u8, on: u8, when: &str) {
+    for name in ["A", "B"] {
+        assert_eq!(
+            desk.pc(name).locks() & bits,
+            on,
+            "{name} {when}: {}",
+            desk.report()
+        );
+    }
+}
+
+/// A lock switched on while A controls B is still on after the mouse goes
+/// home and comes back. The controlling PC wins the hand-off, so if A did not
+/// follow the change, returning to B would switch it off again (the Windows
+/// hook used to swallow the key A injects to follow).
+#[tokio::test(flavor = "current_thread")]
+async fn a_lock_typed_on_the_peer_survives_leaving_and_returning() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            let desk = desk_with(|b| b).await;
+            settle(&desk).await;
+            for (key, bit) in [(KEY_CAPSLOCK, CAPS), (KEY_NUMLOCK, NUM)] {
+                for on in [bit, 0] {
+                    desk.move_mouse(1200.0, 0.0).await;
+                    desk.wait_focus("B").await;
+                    desk.key_tap_on("A", key).await;
+                    wait_locks(&desk, "B", bit, on).await;
+                    settle(&desk).await;
+                    assert_locks(&desk, bit, on, "while controlling B");
+                    let before = taps(&desk, "A") + taps(&desk, "B");
+
+                    desk.move_mouse(-1200.0, 0.0).await;
+                    desk.wait_focus("A").await;
+                    settle(&desk).await;
+                    assert_locks(&desk, bit, on, "back on A");
+
+                    desk.move_mouse(1200.0, 0.0).await;
+                    desk.wait_focus("B").await;
+                    settle(&desk).await;
+                    assert_locks(&desk, bit, on, "on B again");
+                    assert_eq!(
+                        taps(&desk, "A") + taps(&desk, "B"),
+                        before,
+                        "the hand-offs had nothing to correct"
+                    );
+
+                    desk.move_mouse(-1200.0, 0.0).await;
+                    desk.wait_focus("A").await;
+                }
+            }
+        })
+        .await;
+}
+
+/// Two quick presses end where they started, whether the controlling PC
+/// follows a captured key by itself (GNOME) or not (Windows).
+#[tokio::test(flavor = "current_thread")]
+async fn two_quick_presses_on_the_peer_cancel_out() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            for follows in [false, true] {
+                let desk = desk_with(|b| b).await;
+                desk.pc("A").state().locks_follow_captured_keys = follows;
+                settle(&desk).await;
+                desk.move_mouse(1200.0, 0.0).await;
+                desk.wait_focus("B").await;
+
+                desk.key_tap_on("A", KEY_CAPSLOCK).await;
+                desk.key_tap_on("A", KEY_CAPSLOCK).await;
+                desk.wait_until("B gets both presses", Duration::from_secs(5), |desk| {
+                    taps(desk, "B") >= 2
+                })
+                .await;
+                settle(&desk).await;
+                assert_locks(&desk, CAPS, 0, "after two presses");
+                assert_eq!(taps(&desk, "B"), 2, "only the forwarded keys");
+            }
+        })
+        .await;
+}
+
+/// Caps Lock pressed on the keyboard of the PC being controlled.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lock_key_on_the_controlled_pcs_own_keyboard_reaches_the_controller() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            let desk = desk_with(|b| b).await;
+            settle(&desk).await;
+            desk.move_mouse(1200.0, 0.0).await;
+            desk.wait_focus("B").await;
+
+            desk.key_tap_on("B", KEY_CAPSLOCK).await;
+            wait_locks(&desk, "A", CAPS, CAPS).await;
+            settle(&desk).await;
+            assert_locks(&desk, CAPS, CAPS, "after B's own key");
+            assert_eq!(taps(&desk, "A"), 1, "A followed once");
+            assert_eq!(taps(&desk, "B"), 0, "A's echo must not bounce back");
+        })
+        .await;
+}
+
+/// The same desk driven the other way: B's mouse and keyboard control A.
+#[tokio::test(flavor = "current_thread")]
+async fn lock_sync_works_when_the_other_pc_controls() {
+    init_log();
+    LocalSet::new()
+        .run_until(async {
+            let desk = desk_with(|b| b).await;
+            settle(&desk).await;
+            desk.move_mouse_on("B", -1200.0, 0.0).await;
+            desk.wait_focus_from("B", "A").await;
+
+            desk.key_tap_on("B", KEY_CAPSLOCK).await;
+            wait_locks(&desk, "A", CAPS, CAPS).await;
+            settle(&desk).await;
+            assert_locks(&desk, CAPS, CAPS, "while B controls A");
+
+            desk.move_mouse_on("B", 1200.0, 0.0).await;
+            desk.wait_focus_from("B", "B").await;
+            desk.move_mouse_on("B", -1200.0, 0.0).await;
+            desk.wait_focus_from("B", "A").await;
+            settle(&desk).await;
+            assert_locks(&desk, CAPS, CAPS, "on A again");
+        })
+        .await;
+}

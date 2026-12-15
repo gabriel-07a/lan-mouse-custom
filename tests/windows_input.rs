@@ -207,6 +207,12 @@ async fn windows_backends_initialize_and_move_cursor_and_trigger_barrier() {
                         }
                     }
                 } else {
+                    // The GitHub runners deliver hooks: skipping there would
+                    // silently drop the capture and lock sync checks above.
+                    assert!(
+                        std::env::var_os("GITHUB_ACTIONS").is_none(),
+                        "no capture begin on CI: {begin:?}"
+                    );
                     log::warn!(
                         "cursor started at {initial:?}, but desktop session blocked SendInput hook delivery"
                     );
