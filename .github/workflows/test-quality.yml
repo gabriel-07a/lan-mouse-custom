@@ -121,6 +121,11 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: fuzz
+      - name: Install dependencies
+        # input-clipboard links libxcb, also in the fuzz targets
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Fuzz proto_decode for 60 s

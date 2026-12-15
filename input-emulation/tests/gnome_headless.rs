@@ -816,9 +816,12 @@ const MUTTER_IC_PATH: &str = "/org/gnome/Mutter/InputCapture";
 const MUTTER_IC_SESSION: &str = "org.gnome.Mutter.InputCapture.Session";
 
 /// A Mutter input-capture session (what the InputCapture portal uses
-/// underneath) with one barrier on the right edge of the primary monitor,
-/// enabled. Returns the session and its EIS socket, which must stay open.
-async fn mutter_capture_right_edge(bus: &zbus::Connection) -> (OwnedObjectPath, OwnedFd) {
+/// underneath) with one barrier on a side edge of the primary monitor,
+/// enabled: the right one, or the left one when another monitor sits on the
+/// right (Mutter refuses a barrier between two monitors). Returns the session,
+/// its EIS socket, which must stay open, and the direction out of the screen
+/// (1.0 = right, -1.0 = left).
+async fn mutter_capture_side_edge(bus: &zbus::Connection) -> (OwnedObjectPath, OwnedFd, f64) {
     let reply = bus
         .call_method(
             Some(MUTTER_IC),
@@ -840,11 +843,20 @@ async fn mutter_capture_right_edge(bus: &zbus::Connection) -> (OwnedObjectPath, 
         )
     };
     let reply = call("GetZones").await.expect("GetZones");
-    let (serial, _zones): (u32, Vec<(u32, u32, i32, i32)>) =
+    let (serial, zones): (u32, Vec<(u32, u32, i32, i32)>) =
         reply.body().deserialize().expect("zones");
     let p = read_probe().expect("probe");
-    let right = (p.mx + p.width) as i32;
-    let barrier = (right, p.my as i32, right, (p.my + p.height - 1) as i32);
+    let (left, right) = (p.mx as i32, (p.mx + p.width) as i32);
+    let (top, bottom) = (p.my as i32, (p.my + p.height - 1) as i32);
+    let right_taken = zones
+        .iter()
+        .any(|&(_, height, x, y)| x == right && y <= bottom && y + height as i32 > top);
+    let (edge, outward) = if right_taken {
+        (left, -1.0)
+    } else {
+        (right, 1.0)
+    };
+    let barrier = (edge, top, edge, bottom);
     bus.call_method(
         Some(MUTTER_IC),
         session.as_str(),
@@ -859,14 +871,15 @@ async fn mutter_capture_right_edge(bus: &zbus::Connection) -> (OwnedObjectPath, 
         .expect("InputCapture ConnectToEIS");
     let fd: zvariant::OwnedFd = reply.body().deserialize().expect("capture EIS fd");
     call("Enable").await.expect("Enable");
-    (session, fd.into())
+    (session, fd.into(), outward)
 }
 
-/// Push right until the capture barrier activates.
+/// Push in `direction` until the capture barrier activates.
 async fn push_until_activated(
     bus: &zbus::Connection,
     session: &OwnedObjectPath,
     emulation: &mut InputEmulation,
+    direction: f64,
 ) {
     use futures::StreamExt;
     let rule = zbus::MatchRule::builder()
@@ -882,7 +895,7 @@ async fn push_until_activated(
         .await
         .expect("match Activated");
     for _ in 0..100 {
-        motion(emulation, 20.0, 0.0).await;
+        motion(emulation, 20.0 * direction, 0.0).await;
         if tokio::time::timeout(Duration::from_millis(30), activated.next())
             .await
             .is_ok()
@@ -913,7 +926,7 @@ async fn a_drag_reaching_the_capture_barrier_still_reports_its_button() {
             wait_devices(&mut emulation).await;
             let p = read_probe().expect("probe");
             walk_to(&mut emulation, p.mx + p.width / 2, p.my + p.height / 2).await;
-            let (capture, _capture_fd) = mutter_capture_right_edge(&bus).await;
+            let (capture, _capture_fd, outward) = mutter_capture_side_edge(&bus).await;
 
             emulation
                 .consume(
@@ -926,7 +939,7 @@ async fn a_drag_reaching_the_capture_barrier_still_reports_its_button() {
                 )
                 .await
                 .expect("press");
-            push_until_activated(&bus, &capture, &mut emulation).await;
+            push_until_activated(&bus, &capture, &mut emulation, outward).await;
             let held = buttons_held(&bus).await.expect("ButtonsHeld") & 0x1f00;
             eprintln!("buttons held at activation: {held:#x}");
 
@@ -964,7 +977,7 @@ async fn a_drag_reaching_the_capture_barrier_still_reports_its_button() {
                 )
                 .await
                 .expect("release");
-            // off the right edge: the next test nudges the pointer right
+            // off the edge: the next test nudges the pointer right
             walk_to(&mut emulation, p.mx + p.width / 2, p.my + p.height / 2).await;
             emulation.terminate().await;
             assert_eq!(held, 1 << 8, "the drag's left button is down at activation");
