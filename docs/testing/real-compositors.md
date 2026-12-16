@@ -8,7 +8,7 @@ então `cargo test` continua hermético.
 
 | Script | Compositor | Testa | CI |
 |---|---|---|---|
-| `scripts/gnome-headless.sh --test` | GNOME Shell headless, modo Ubuntu (dock com auto-hide) | backend libei com um socket EIS pedido direto ao Mutter (`org.gnome.Mutter.RemoteDesktop`, sem diálogo do portal): controle remoto empurrando o ponteiro contra a borda inferior tem que abrir o dock; modificadores não ficam presos quando o peer some nem ao cruzar a barreira de captura com um deles pressionado | semanal (`test-quality.yml`, não bloqueante até ter base verde no GNOME do runner) |
+| `scripts/gnome-headless.sh --test` | GNOME Shell headless, modo Ubuntu (dock com auto-hide) | backend libei com um socket EIS pedido direto ao Mutter (`org.gnome.Mutter.RemoteDesktop`, sem diálogo do portal): controle remoto empurrando o ponteiro contra a borda inferior tem que abrir o dock; modificadores não ficam presos quando o peer some nem ao cruzar a barreira de captura com um deles pressionado; clipboard do portal (abaixo) | semanal (`test-quality.yml`, não bloqueante até ter base verde no GNOME do runner) |
 | `scripts/sway-headless.sh --test` | sway headless (wlroots) | emulação wlroots (ponteiro virtual) leva o cursor até a borda; a captura layer-shell tem que começar e repassar o movimento, as teclas e os cliques em ordem; digitar em um PC sem teclado próprio; clipboard `wlr-data-control` com `wl-copy`/`wl-paste` | todo push (`rust.yml`) |
 | `scripts/x11-headless.sh --test` | Xvfb (servidor X11) | clipboard X11 com o `xclip` como o outro aplicativo; teclas e botões que o servidor considera pressionados, e tudo solto quando o peer some | todo push (`rust.yml`) |
 | `tests/windows_input.rs` | desktop do runner Windows | `SendInput`, hooks de captura, visibilidade do cursor; modificadores, AltGr, botões e roda antes, durante e depois de uma captura, e nada preso ao fechar ou quando o peer some | todo push |
@@ -93,3 +93,18 @@ Variáveis: `GUI_SIZES` (padrão `1920x1080 1366x768 1024x700`), `GUI_PAGES`
 `GUI_LANGUAGE` (`en` / `pt-br`). A extensão de teste fotografa a tela quando
 `$LAN_MOUSE_TEST_PROBE.shot` aparece com o caminho do PNG.
 
+No GNOME (`input-clipboard/tests/gnome_headless.rs`) o backend do portal fala
+com um `org.freedesktop.portal.Desktop` de mentira, que repassa tudo ao
+clipboard do Mutter; uma segunda sessão do Mutter é o outro aplicativo. Assim
+não há diálogo de permissão, e quem guarda e entrega as cópias é o GNOME.
+
+## O programa instalado e a rede
+
+| Teste | O que é real | Como roda |
+|---|---|---|
+| `tests/real_program.rs` | o processo `lan-mouse daemon`, todos os comandos `lan-mouse cli` e o `doctor`, e os avisos de suspender e desligar por um `logind` de mentira em um D-Bus próprio | `cargo test --test real_program` |
+| `tests/real_network.rs` | dois PCs em redes próprias (network namespaces): a busca na rede inteira, e o cabo direto assumindo e devolvendo a conexão | `sudo scripts/netns.sh --test`, todo push (`rust.yml`) |
+
+Cada PC (`tests/real_pc/mod.rs`) tem pastas próprias, entrada `dummy`, sem
+tela, sem D-Bus de sessão e sem `nmcli`: nada alcança a sessão nem a rede de
+quem roda.

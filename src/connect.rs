@@ -1373,7 +1373,6 @@ async fn connect_to_handle(
         }
 
         log::info!("client ({handle}) connecting ... (ordered addresses: {addrs:?})");
-        let expected = ctx.client_manager.fingerprint(handle);
         // Dial without the DTLS verifier callback even when a pin exists: the
         // callback behaves differently across DTLS stacks (Windows can
         // complete or time out a mismatched handshake), and recovering from a
@@ -1391,6 +1390,9 @@ async fn connect_to_handle(
             Some(seen.clone()),
         )
         .await?;
+        // Read the pin only now: one set while this dial was under way counts,
+        // and must not be replaced by the trust on first use below.
+        let expected = ctx.client_manager.fingerprint(handle);
         verify_connected_peer(ctx, handle, &conn, expected.as_deref()).await?;
         log::info!("client ({handle}) connected @ {addr}");
 

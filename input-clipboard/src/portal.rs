@@ -8,7 +8,7 @@
 //! which is why the actual work happens in a background task.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     env, fs, io,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
@@ -83,6 +83,10 @@ pub struct PortalClipboard {
     session: Session<RemoteDesktop>,
     shared: Rc<RefCell<Option<ClipboardSnapshot>>>,
     last_mimes: Rc<RefCell<Vec<String>>>,
+    /// Whether a password manager marked the clipboard as secret. `None`
+    /// until the first owner change: the portal does not announce what was
+    /// copied before the session started.
+    secret: Rc<Cell<Option<bool>>>,
     changes: UnboundedReceiver<ClipboardSnapshot>,
     task: JoinHandle<()>,
     _remote_desktop: RemoteDesktop,
@@ -164,6 +168,8 @@ impl PortalClipboard {
         let (tx, changes) = unbounded_channel();
         let task_shared = shared.clone();
         let task_mimes = last_mimes.clone();
+        let secret = Rc::new(Cell::new(None));
+        let task_secret = secret.clone();
         let task_clipboard = clipboard.clone();
         let task = tokio::task::spawn_local(async move {
             let owner_changes = match task_clipboard
@@ -201,7 +207,9 @@ impl PortalClipboard {
                             if event.session_is_owner() == Some(true) {
                                 log::trace!("portal clipboard owner is us, re-reading");
                             }
-                            if event.mime_types().iter().any(|mime| is_secret_mime(mime)) {
+                            let is_secret = event.mime_types().iter().any(|mime| is_secret_mime(mime));
+                            task_secret.set(Some(is_secret));
+                            if is_secret {
                                 log::debug!("portal clipboard is marked as secret, skipping");
                                 task_mimes.borrow_mut().clear();
                                 continue;
@@ -249,6 +257,7 @@ impl PortalClipboard {
             session,
             shared,
             last_mimes,
+            secret,
             changes,
             task,
             _remote_desktop: remote_desktop,
@@ -271,6 +280,14 @@ impl Clipboard for PortalClipboard {
     async fn read(&mut self) -> Result<ClipboardSnapshot, Error> {
         // The backend is driven by the portal's owner-change signal; a direct
         // read is used when a peer connects, to push the current clipboard.
+        let secret = match self.secret.get() {
+            Some(secret) => secret,
+            None => holds_secret_hint(&self.clipboard, &self.session).await,
+        };
+        if secret {
+            log::debug!("portal clipboard is marked as secret, not reading it");
+            return Ok(ClipboardSnapshot::default());
+        }
         let mimes = self.last_mimes.borrow().clone();
         Ok(read_selection(&self.clipboard, &self.session, &mimes)
             .await
@@ -442,9 +459,30 @@ async fn serve_transfer(
 }
 
 /// KDE and some password managers advertise this hint next to a secret.
+const SECRET_MIMES: [&str; 2] = [
+    "x-kde-passwordManagerHint",
+    "application/x-kde-passwordManagerHint",
+];
+
 fn is_secret_mime(mime: &str) -> bool {
-    mime.eq_ignore_ascii_case("x-kde-passwordManagerHint")
-        || mime.eq_ignore_ascii_case("application/x-kde-passwordManagerHint")
+    SECRET_MIMES
+        .iter()
+        .any(|secret| mime.eq_ignore_ascii_case(secret))
+}
+
+/// Ask the clipboard itself for the hint, when its formats are not known.
+async fn holds_secret_hint(clipboard: &AshpdClipboard, session: &Session<RemoteDesktop>) -> bool {
+    for mime in SECRET_MIMES {
+        let read = tokio::time::timeout(MIME_TIMEOUT, async {
+            let fd = clipboard.selection_read(session, mime).await.ok()?;
+            read_fd(fd.into(), MAX_MIME_BYTES).await.ok()
+        })
+        .await;
+        if matches!(read, Ok(Some(hint)) if !hint.is_empty()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn format_for_mime(mime: &str) -> Option<Format> {
@@ -501,7 +539,7 @@ fn item_for_mime(format: Format, mime: &str, bytes: Vec<u8>) -> Option<Vec<u8>> 
 /// drop the copy silently. The pipe is read asynchronously instead, so the
 /// caller's timeout bounds the wait and cancels it cleanly.
 async fn read_fd(fd: OwnedFd, limit: usize) -> Result<Vec<u8>, Error> {
-    let pipe = pipe::Receiver::from_owned_fd_unchecked(fd)
+    let pipe = pipe::Receiver::from_owned_fd(fd)
         .map_err(|e| Error::Backend(format!("clipboard pipe setup failed: {e}")))?;
     let mut out = Vec::new();
     // Read one byte past the limit to distinguish "exactly the limit" from
@@ -520,11 +558,13 @@ async fn read_fd(fd: OwnedFd, limit: usize) -> Result<Vec<u8>, Error> {
 
 /// Write a whole payload to a selection pipe.
 ///
-/// Same non-blocking pipe as [`read_fd`]: a blocking `write_all` fails with
-/// `EAGAIN` as soon as the payload exceeds the pipe buffer (64 KiB) and the
-/// pasting application has not drained it yet, which truncated large pastes.
+/// Asynchronous like [`read_fd`], as a payload larger than the pipe buffer
+/// (64 KiB) waits for the pasting application. Mutter hands out this end in
+/// blocking mode, so it has to be made non-blocking here: a blocking write
+/// stops the whole service, mouse included, until the application has read
+/// everything.
 async fn write_fd(fd: OwnedFd, bytes: Vec<u8>) -> Result<(), Error> {
-    let mut pipe = pipe::Sender::from_owned_fd_unchecked(fd)
+    let mut pipe = pipe::Sender::from_owned_fd(fd)
         .map_err(|e| Error::Backend(format!("clipboard pipe setup failed: {e}")))?;
     pipe.write_all(&bytes)
         .await

@@ -59,6 +59,8 @@ mod random_walk;
 #[cfg(test)]
 mod scenarios;
 #[cfg(test)]
+mod settings_scenarios;
+#[cfg(test)]
 mod suspend_scenarios;
 #[cfg(test)]
 mod switch_scenarios;

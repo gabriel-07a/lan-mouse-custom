@@ -1438,6 +1438,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd",
  "async-trait",
+ "env_logger",
  "futures",
  "lan-mouse-proto",
  "log",
@@ -1451,6 +1452,7 @@ dependencies = [
  "windows",
  "wl-clipboard-rs",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

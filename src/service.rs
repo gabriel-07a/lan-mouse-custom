@@ -1031,15 +1031,19 @@ impl Service {
                 self.notify_frontend(FrontendEvent::DragAcross(policy));
             }
             FrontendRequest::UpdateFingerprint(handle, fingerprint) => {
-                let fingerprint = fingerprint.and_then(|fp| {
-                    let normalized = crypto::normalize_fingerprint(&fp);
-                    if normalized.is_none() {
-                        self.notify_frontend(FrontendEvent::Error(format!(
-                            "invalid fingerprint: {fp}"
-                        )));
-                    }
-                    normalized
-                });
+                let fingerprint = match fingerprint {
+                    None => None,
+                    Some(fp) => match crypto::normalize_fingerprint(&fp) {
+                        Some(normalized) => Some(normalized),
+                        None => {
+                            // Keep the pin: clearing it here would let any
+                            // certificate in after a typo.
+                            return self.notify_frontend(FrontendEvent::Error(format!(
+                                "invalid fingerprint: {fp}"
+                            )));
+                        }
+                    },
+                };
                 if self.client_manager.set_fingerprint(handle, fingerprint) {
                     self.broadcast_client(handle);
                     self.save_config();

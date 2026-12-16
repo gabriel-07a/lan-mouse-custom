@@ -838,15 +838,15 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
             let on = state == OnOff::On;
             tx.request(FrontendRequest::SetWindowsPointerAcceleration(on))
                 .await?;
-            loop {
-                if let FrontendEvent::WindowsPointerAcceleration(now) = next_event(&mut rx).await? {
-                    println!(
-                        "Windows pointer acceleration: {}",
-                        if now { "on" } else { "off" }
-                    );
-                    break;
-                }
-            }
+            // the service greets every frontend with the old setting first
+            while !matches!(
+                next_event(&mut rx).await?,
+                FrontendEvent::WindowsPointerAcceleration(now) if now == on
+            ) {}
+            println!(
+                "Windows pointer acceleration: {}",
+                if on { "on" } else { "off" }
+            );
         }
         CliSubcommand::DragAcross { policy } => {
             let policy = match policy {
@@ -854,12 +854,12 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 DragPolicy::Cross => lan_mouse_ipc::DragAcross::Cross,
             };
             tx.request(FrontendRequest::SetDragAcross(policy)).await?;
-            loop {
-                if let FrontendEvent::DragAcross(now) = next_event(&mut rx).await? {
-                    println!("drag across the edge: {now:?}");
-                    break;
-                }
-            }
+            // the service greets every frontend with the old setting first
+            while !matches!(
+                next_event(&mut rx).await?,
+                FrontendEvent::DragAcross(now) if now == policy
+            ) {}
+            println!("drag across the edge: {policy:?}");
         }
         CliSubcommand::SetAbsoluteSensitivity { percent } => {
             let percent = validate_sensitivity(percent)?;

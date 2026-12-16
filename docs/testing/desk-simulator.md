@@ -9,6 +9,8 @@ Código: [`src/desk_sim/`](../../src/desk_sim/). Cenários:
 - [`scenarios.rs`](../../src/desk_sim/scenarios.rs): handoff básico;
 - [`os_scenarios.rs`](../../src/desk_sim/os_scenarios.rs): handoff com as
   manias de GNOME e Windows;
+- [`settings_scenarios.rs`](../../src/desk_sim/settings_scenarios.rs): o que se
+  muda na janela (porta, endereço, permissões, clipboard) chegando ao serviço;
 - [`clipboard_scenarios.rs`](../../src/desk_sim/clipboard_scenarios.rs):
   copiar e colar texto, imagem e cópias com vários formatos.
 

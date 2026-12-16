@@ -28,15 +28,10 @@ size="${GNOME_HEADLESS_SIZE:-1280x800}"
 
 if [[ "${1:-}" == "--test" ]]; then
     # Build on the host environment (cargo needs the real HOME), run inside.
-    bin="$(cd "$repo" && cargo test -p input-emulation --test gnome_headless --no-run \
-        --message-format=json 2>/dev/null |
-        python3 -c 'import json,sys
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "gnome_headless":
-        print(m["executable"])' | tail -n1)"
-    [[ -n "$bin" ]] || { echo "build of the gnome_headless test failed" >&2; exit 1; }
-    set -- "$bin" --test-threads=1 --nocapture
+    input="$("$repo/scripts/test-binary.sh" input-emulation gnome_headless)"
+    clipboard="$("$repo/scripts/test-binary.sh" input-clipboard gnome_headless)"
+    set -- sh -c '"$1" --test-threads=1 --nocapture && "$2" --test-threads=1 --nocapture' \
+        sh "$input" "$clipboard"
 fi
 [[ $# -gt 0 ]] || { echo "usage: $0 <command> [args...] | --test" >&2; exit 2; }
 

@@ -19,7 +19,8 @@ Related docs: [docs/qa/clipboard.md](../qa/clipboard.md) (GNOME portal
 | Sync state machine (offer/chunk/ack/cancel, retransmission, echo suppression, limits) | `tests/qa_clipboard_atomicity.rs`, `input-clipboard` unit tests | any host, `cargo test` |
 | Local change → DTLS → listener → `write()` end to end, in memory | `tests/qa_clipboard_atomicity.rs` (harness mirrors `src/clipboard.rs` glue) | any host |
 | Real DTLS/UDP loopback with clipboard frames | `src/clipboard.rs` test `clipboard_frames_traverse_dtls_in_both_directions` | any host |
-| Literal OS clipboard (Wayland portal, X11, Windows API), secure desktop, RDP, UAC, Wi-Fi/VPN | **this matrix, manual** | real machines |
+| Real GNOME clipboard behind a stand-in portal, and the real X11 and wlroots clipboards, against other applications | `input-clipboard/tests/{gnome_headless,headless}.rs`, see [real-compositors.md](real-compositors.md) | `scripts/{gnome,x11,sway}-headless.sh --test` |
+| The real portal's permission dialog, real applications on Windows, secure desktop, RDP, UAC, Wi-Fi/VPN | **this matrix, manual** | real machines |
 | Two full app instances on one Linux host | `scripts/qa-two-instances.sh` (input pipeline; clipboard needs a display) | Linux desktop |
 
 Commands for the automated layer:

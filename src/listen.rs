@@ -481,7 +481,7 @@ impl LanMouseListener {
                                     // listener dropped all new connections.
                                     let handshake = tokio::time::timeout(
                                         SERVER_HANDSHAKE_TIMEOUT,
-                                        DTLSConn::new(conn, cfg, false, None),
+                                        DTLSConn::new(Arc::new(Lossy(conn)), cfg, false, None),
                                     )
                                     .await
                                     .unwrap_or_else(|_| {
@@ -966,6 +966,56 @@ async fn listen_at(
     }
     .listen(addr)
     .await
+}
+
+/// An accepted transport on which a datagram that cannot be sent is a lost
+/// one, as on any UDP path.
+///
+/// `DTLSConn::close` gives up when its goodbye cannot be sent, as after a
+/// cable was pulled: its reader then lives on and keeps the listener's socket
+/// open, so the address could never be bound again once the cable was back.
+struct Lossy(Arc<dyn Conn + Send + Sync>);
+
+#[async_trait::async_trait]
+impl Conn for Lossy {
+    async fn connect(&self, addr: SocketAddr) -> Result<(), Error> {
+        self.0.connect(addr).await
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> Result<usize, Error> {
+        self.0.recv(buf).await
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr), Error> {
+        self.0.recv_from(buf).await
+    }
+
+    async fn send(&self, buf: &[u8]) -> Result<usize, Error> {
+        if let Err(e) = self.0.send(buf).await {
+            log::trace!("datagram to {:?} lost: {e}", self.0.remote_addr());
+        }
+        Ok(buf.len())
+    }
+
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> Result<usize, Error> {
+        self.0.send_to(buf, target).await
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr, Error> {
+        self.0.local_addr()
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.0.remote_addr()
+    }
+
+    async fn close(&self) -> Result<(), Error> {
+        self.0.close().await
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
 }
 
 /// Prefix of the "a person asked to connect" notice, see [`ConnectIntents`].

@@ -75,6 +75,11 @@ jobs:
         run: RUST_LOG=input_capture=debug scripts/sway-headless.sh --test
       - name: X11 clipboard and input e2e
         run: RUST_LOG=input_clipboard=debug scripts/x11-headless.sh --test
+      # Two PCs in network namespaces: finding each other, the direct cable
+      - name: Virtual network e2e
+        run: |
+          bin="$(scripts/netns.sh --build)"
+          sudo scripts/netns.sh --run "$bin"
 
   ci:
     name: ${{ matrix.job }} (${{ matrix.os }})
