@@ -78,7 +78,11 @@ impl Desk {
         let physically_held: std::collections::HashSet<u32> = self
             .pcs
             .iter()
-            .flat_map(|pc| pc.state().physical_buttons.clone())
+            .flat_map(|pc| {
+                let state = pc.state();
+                let held = state.physical_buttons.union(&state.physical_keys);
+                held.copied().collect::<Vec<_>>()
+            })
             .collect();
         let mut stuck = Vec::new();
         for pc in &self.pcs {
@@ -92,8 +96,14 @@ impl Desk {
             if !held.is_empty() {
                 stuck.push(format!("{}: buttons {held:?} stuck", pc.name));
             }
-            if !state.app_keys.is_empty() {
-                stuck.push(format!("{}: keys {:?} stuck", pc.name, state.app_keys));
+            let held: Vec<u32> = state
+                .app_keys
+                .iter()
+                .copied()
+                .filter(|key| !physically_held.contains(key))
+                .collect();
+            if !held.is_empty() {
+                stuck.push(format!("{}: keys {held:?} stuck", pc.name));
             }
         }
         stuck

@@ -159,4 +159,58 @@ mod tests {
         repeats.clear();
         assert_eq!(repeats.next_due(), None);
     }
+
+    /// Random typing and clicking while the network keeps dropping everything
+    /// for up to 20 ms: the other PC never lets go of a key that is down here
+    /// and, once the keyboard rests, holds nothing that is up here.
+    #[test]
+    fn random_typing_through_bursts_of_loss_ends_with_everything_up() {
+        use std::collections::HashSet;
+        for seed in 0..500u64 {
+            let mut random = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                random = random
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (random >> 33) % n
+            };
+            let start = Instant::now();
+            let mut repeats = ReleaseRepeats::default();
+            let (mut here, mut there) = (HashSet::new(), HashSet::new());
+            let mut lossy_until = 0;
+            let mut clean_until = 0;
+            for now in 0..2000 {
+                if now >= clean_until && below(40) == 0 {
+                    lossy_until = now + 1 + below(20);
+                    clean_until = lossy_until + 60;
+                }
+                let delivered = now >= lossy_until;
+                for event in repeats.take_due(start + ms(now)) {
+                    let Some((Input::Key(code), false)) = input(&event) else {
+                        panic!("seed {seed}: repeated {event:?}");
+                    };
+                    assert!(!here.contains(&code), "seed {seed}: {code} let go early");
+                    if delivered {
+                        there.remove(&code);
+                    }
+                }
+                // the keyboard rests for the last 300 ms
+                if now < 1700 && below(6) == 0 {
+                    let code = 30 + below(4) as u32;
+                    let down = here.insert(code);
+                    if !down {
+                        here.remove(&code);
+                    }
+                    repeats.note(&key(code, u8::from(down)), start + ms(now));
+                    if delivered && down {
+                        there.insert(code);
+                    } else if delivered {
+                        there.remove(&code);
+                    }
+                }
+            }
+            let stuck: Vec<_> = there.difference(&here).collect();
+            assert!(stuck.is_empty(), "seed {seed}: {stuck:?} stayed down");
+        }
+    }
 }

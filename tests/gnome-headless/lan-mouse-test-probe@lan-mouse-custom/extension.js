@@ -1,5 +1,5 @@
 // Test-only probe for scripts/gnome-headless.sh: every 20 ms it writes the
-// pointer position, the primary monitor's geometry and the Ubuntu Dock state to
+// pointer position, the held modifiers and buttons, the primary monitor's geometry and the Ubuntu Dock state to
 // $LAN_MOUSE_TEST_PROBE (JSON, replaced atomically), so a test outside the
 // shell can tell what the user would have seen.
 import GLib from 'gi://GLib';
@@ -101,13 +101,13 @@ export default class TestProbe extends Extension {
 
     _write() {
         this._maybeScreenshot();
-        const [x, y] = global.get_pointer();
+        const [x, y, mods] = global.get_pointer();
         const monitor = Main.layoutManager.primaryMonitor;
         const dock = this._dockState();
         if (dock === 1 || dock === 2)
             this._dockShownEver = true;
         const state = {
-            x, y,
+            x, y, mods,
             mx: monitor?.x ?? 0,
             my: monitor?.y ?? 0,
             width: monitor?.width ?? 0,

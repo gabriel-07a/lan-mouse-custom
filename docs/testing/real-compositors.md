@@ -8,10 +8,10 @@ então `cargo test` continua hermético.
 
 | Script | Compositor | Testa | CI |
 |---|---|---|---|
-| `scripts/gnome-headless.sh --test` | GNOME Shell headless, modo Ubuntu (dock com auto-hide) | backend libei com um socket EIS pedido direto ao Mutter (`org.gnome.Mutter.RemoteDesktop`, sem diálogo do portal): controle remoto empurrando o ponteiro contra a borda inferior tem que abrir o dock | semanal (`test-quality.yml`, não bloqueante até ter base verde no GNOME do runner) |
-| `scripts/sway-headless.sh --test` | sway headless (wlroots) | emulação wlroots (ponteiro virtual) leva o cursor até a borda; a captura layer-shell tem que começar e repassar o movimento; clipboard `wlr-data-control` com `wl-copy`/`wl-paste` | todo push (`rust.yml`) |
-| `scripts/x11-headless.sh --test` | Xvfb (servidor X11) | clipboard X11 com o `xclip` como o outro aplicativo | todo push (`rust.yml`) |
-| `tests/windows_input.rs` | desktop do runner Windows | `SendInput`, hooks de captura, visibilidade do cursor | todo push |
+| `scripts/gnome-headless.sh --test` | GNOME Shell headless, modo Ubuntu (dock com auto-hide) | backend libei com um socket EIS pedido direto ao Mutter (`org.gnome.Mutter.RemoteDesktop`, sem diálogo do portal): controle remoto empurrando o ponteiro contra a borda inferior tem que abrir o dock; modificadores não ficam presos quando o peer some nem ao cruzar a barreira de captura com um deles pressionado | semanal (`test-quality.yml`, não bloqueante até ter base verde no GNOME do runner) |
+| `scripts/sway-headless.sh --test` | sway headless (wlroots) | emulação wlroots (ponteiro virtual) leva o cursor até a borda; a captura layer-shell tem que começar e repassar o movimento, as teclas e os cliques em ordem; digitar em um PC sem teclado próprio; clipboard `wlr-data-control` com `wl-copy`/`wl-paste` | todo push (`rust.yml`) |
+| `scripts/x11-headless.sh --test` | Xvfb (servidor X11) | clipboard X11 com o `xclip` como o outro aplicativo; teclas e botões que o servidor considera pressionados, e tudo solto quando o peer some | todo push (`rust.yml`) |
+| `tests/windows_input.rs` | desktop do runner Windows | `SendInput`, hooks de captura, visibilidade do cursor; modificadores, AltGr, botões e roda antes, durante e depois de uma captura, e nada preso ao fechar ou quando o peer some | todo push |
 
 ## GNOME
 

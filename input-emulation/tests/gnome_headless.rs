@@ -34,6 +34,8 @@ fn probe_path() -> Option<PathBuf> {
 struct Probe {
     x: i64,
     y: i64,
+    /// modifiers and buttons the shell has down (`Clutter.ModifierType`)
+    mods: i64,
     /// primary monitor (the one with the dock): origin and size
     mx: i64,
     my: i64,
@@ -55,6 +57,7 @@ fn read_probe() -> Option<Probe> {
     Some(Probe {
         x: field("x")?,
         y: field("y")?,
+        mods: field("mods")?,
         mx: field("mx")?,
         my: field("my")?,
         width: field("width")?,
@@ -1011,6 +1014,115 @@ async fn a_drag_reaching_the_capture_barrier_still_reports_its_button() {
             emulation.terminate().await;
             assert_eq!(held, 1 << 8, "the drag's left button is down at activation");
             stop(&bus, &rd).await;
+        })
+        .await;
+}
+
+/// Ctrl, Shift and Alt, and the bit each one sets in `Clutter.ModifierType`.
+const MODIFIERS: [(u32, i64); 3] = [(29, 1 << 2), (42, 1 << 0), (56, 1 << 3)];
+
+async fn key(emulation: &mut InputEmulation, key: u32, state: u8) {
+    let event = Event::Keyboard(input_event::KeyboardEvent::Key {
+        time: 0,
+        key,
+        state,
+    });
+    emulation.consume(event, 0).await.expect("key");
+}
+
+/// The peer that drives this PC disappears with Ctrl, Shift and
+/// Alt held: GNOME itself must have them all up again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_that_disappears_leaves_no_modifier_down_in_gnome() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, session, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+            let mask = MODIFIERS.iter().map(|(_, bit)| bit).sum::<i64>();
+            for &(code, _) in &MODIFIERS {
+                key(&mut emulation, code, 1).await;
+            }
+            wait_probe("the modifiers down", Duration::from_secs(3), |p| {
+                p.mods & mask == mask
+            })
+            .await;
+            emulation.destroy(0).await;
+            wait_probe("the modifiers up again", Duration::from_secs(3), |p| {
+                p.mods & mask == 0
+            })
+            .await;
+            stop(&bus, &session).await;
+        })
+        .await;
+}
+
+/// A modifier held while the pointer crosses the capture barrier and let go
+/// while the other PC is driven: GNOME must not keep it down.
+#[tokio::test(flavor = "current_thread")]
+async fn a_modifier_held_across_the_capture_barrier_comes_up_in_gnome() {
+    if probe_path().is_none() {
+        eprintln!("skipped: run through scripts/gnome-headless.sh --test");
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (bus, rd, fd) = mutter_eis().await;
+            let mut emulation = InputEmulation::libei_with_eis_fd(fd)
+                .await
+                .expect("libei on EIS");
+            emulation.create(0).await;
+            wait_devices(&mut emulation).await;
+            let p = read_probe().expect("probe");
+            let (x, y) = (p.mx + p.width / 2, p.my + p.height / 2);
+            walk_to(&mut emulation, x, y).await;
+            let (capture, _capture_fd, outward) = mutter_capture_side_edge(&bus).await;
+            let mut failures = Vec::new();
+            for &(code, bit) in &MODIFIERS {
+                key(&mut emulation, code, 1).await;
+                wait_probe("the modifier down", Duration::from_secs(3), |p| {
+                    p.mods & bit != 0
+                })
+                .await;
+                push_until_activated(&bus, &capture, &mut emulation, outward).await;
+                key(&mut emulation, code, 0).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let options: HashMap<&str, zvariant::Value> = HashMap::new();
+                bus.call_method(
+                    Some(MUTTER_IC),
+                    capture.as_str(),
+                    Some(MUTTER_IC_SESSION),
+                    "Release",
+                    &(options,),
+                )
+                .await
+                .expect("InputCapture Release");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if read_probe().expect("probe").mods & bit != 0 {
+                    failures.push(code);
+                }
+                walk_to(&mut emulation, x, y).await;
+            }
+            for method in ["Disable", "Close"] {
+                let _ = bus
+                    .call_method(
+                        Some(MUTTER_IC),
+                        capture.as_str(),
+                        Some(MUTTER_IC_SESSION),
+                        method,
+                        &(),
+                    )
+                    .await;
+            }
+            stop(&bus, &rd).await;
+            assert!(failures.is_empty(), "keys {failures:?} stayed down");
         })
         .await;
 }

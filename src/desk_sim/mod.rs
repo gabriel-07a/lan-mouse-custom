@@ -43,6 +43,8 @@ mod frontend_scenarios;
 #[cfg(test)]
 mod handoff_suite;
 #[cfg(test)]
+mod input_scenarios;
+#[cfg(test)]
 mod lock_scenarios;
 #[cfg(test)]
 mod network_scenarios;
@@ -695,6 +697,13 @@ impl Desk {
     /// `name` (Linux `BTN_*` code).
     pub(crate) async fn button_on(&self, name: &str, button: u32, state: u32) {
         lock(&self.pc(name).screen).local_button(button, state);
+        tokio::task::yield_now().await;
+    }
+
+    /// The user presses (1) or releases (0) `key` on the keyboard attached to
+    /// `name` (Linux key code).
+    pub(crate) async fn key_on(&self, name: &str, key: u32, state: u8) {
+        lock(&self.pc(name).screen).key_event(key, state);
         tokio::task::yield_now().await;
     }
 

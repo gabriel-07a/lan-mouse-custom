@@ -4,7 +4,7 @@
 #
 # Usage:
 #   scripts/x11-headless.sh <command> [args...]
-#   scripts/x11-headless.sh --test    # build and run the clipboard tests
+#   scripts/x11-headless.sh --test    # build and run the clipboard and input tests
 #
 # XVFB: the Xvfb binary (default: `Xvfb` on PATH). XCLIP_DIR: directory of
 # the xclip binary, when it is not installed. Both can come from an unpacked
@@ -20,7 +20,9 @@ if [[ "${1:-}" == "--test" ]]; then
     PATH="$path" command -v xclip >/dev/null ||
         { echo "xclip is not installed (set XCLIP_DIR)" >&2; exit 1; }
     bin="$("$repo/scripts/test-binary.sh" input-clipboard headless)"
-    set -- "$bin" --test-threads=1 --nocapture
+    input="$("$repo/scripts/test-binary.sh" input-emulation x11_headless)"
+    set -- sh -c '"$1" --test-threads=1 --nocapture && "$2" --test-threads=1 --nocapture' \
+        sh "$bin" "$input"
 fi
 [[ $# -gt 0 ]] || { echo "usage: $0 <command> [args...] | --test" >&2; exit 2; }
 

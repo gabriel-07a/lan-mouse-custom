@@ -1,6 +1,7 @@
 //! Random use of a two-PC desk by two people at once: each PC's own mouse and
-//! keyboard do random things (move, cross, come back, click, drag, type, use
-//! the home hotkey, pause), interleaved, from a seed. After every action the
+//! keyboard do random things (move, cross, come back, click, drag, type, hold a
+//! key down through whatever comes next, use the home hotkey, pause),
+//! interleaved, from a seed. After every action the
 //! desk must settle into a sane state, and at the end nothing may be left
 //! pressed:
 //!
@@ -21,6 +22,9 @@ use super::{Desk, Focus, Personality, metrics::outward};
 
 const BTN_LEFT: u32 = 0x110;
 const KEY_A: u32 = 30;
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_LEFTALT: u32 = 56;
 const KEY_RIGHTALT: u32 = 100;
 const KEY_RIGHTSHIFT: u32 = 54;
 const KEY_0: u32 = 11;
@@ -59,6 +63,10 @@ enum Action {
     Drag(&'static str),
     Type(&'static str),
     HotkeyHome(&'static str),
+    /// press a key and keep it down while the next actions happen
+    HoldKey(&'static str, u32),
+    /// let go of every key held so far
+    LetGo(&'static str),
     Pause(u64),
 }
 
@@ -76,7 +84,7 @@ fn actions(seed: u64, steps: usize, two_hands: bool) -> Vec<Action> {
             } else {
                 "A"
             };
-            match rng.below(10) {
+            match rng.below(14) {
                 0 | 1 => Action::Move(pc, rng.signed(500.0), rng.signed(300.0)),
                 2 | 3 => Action::Cross(pc),
                 4 => Action::ComeBack(pc),
@@ -84,6 +92,11 @@ fn actions(seed: u64, steps: usize, two_hands: bool) -> Vec<Action> {
                 6 => Action::Drag(pc),
                 7 => Action::Type(pc),
                 8 => Action::HotkeyHome(pc),
+                9 | 10 => {
+                    let keys = [KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_LEFTALT, KEY_A];
+                    Action::HoldKey(pc, keys[rng.below(4) as usize])
+                }
+                11 | 12 => Action::LetGo(pc),
                 _ => Action::Pause(rng.below(120)),
             }
         })
@@ -129,6 +142,9 @@ pub(crate) fn run(
             )
             .await;
         }
+        for pc in ["A", "B"] {
+            play(&desk, side, Action::LetGo(pc)).await;
+        }
         // the releases of the last action may still be on their way
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !desk.stuck_inputs().is_empty() && std::time::Instant::now() < deadline {
@@ -173,6 +189,13 @@ async fn play(desk: &Desk, side: Position, action: Action) {
         Action::HotkeyHome(pc) => {
             desk.key_chord_on(pc, &[KEY_RIGHTALT, KEY_RIGHTSHIFT, KEY_0])
                 .await;
+        }
+        Action::HoldKey(pc, key) => desk.key_on(pc, key, 1).await,
+        Action::LetGo(pc) => {
+            let held: Vec<u32> = desk.pc(pc).state().physical_keys.iter().copied().collect();
+            for key in held {
+                desk.key_on(pc, key, 0).await;
+            }
         }
         Action::Pause(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
     }

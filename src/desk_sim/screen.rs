@@ -269,8 +269,14 @@ pub(crate) struct ScreenState {
     /// buttons the app under this PC's cursor believes are down (pressed by
     /// the local mouse or injected by a peer, not released yet)
     pub(crate) app_buttons: HashSet<u32>,
-    /// keys the app on this PC believes are down (injected by a peer)
+    /// keys the user physically holds on this PC's keyboard
+    pub(crate) physical_keys: HashSet<u32>,
+    /// keys the app on this PC believes are down (typed here or injected by a
+    /// peer, not released yet)
     pub(crate) app_keys: HashSet<u32>,
+    /// keys this PC's own keyboard pressed before a capture began: the OS saw
+    /// them go down, so it must see them come up
+    local_keys: HashSet<u32>,
     /// mouse buttons the emulation injected and has not released: the OS
     /// counts them as held like the physical ones (Windows key state, the
     /// GNOME cursor extension)
@@ -333,7 +339,9 @@ impl ScreenState {
             lock_reads: 0,
             physical_buttons: HashSet::new(),
             app_buttons: HashSet::new(),
+            physical_keys: HashSet::new(),
             app_keys: HashSet::new(),
+            local_keys: HashSet::new(),
             injected_buttons: HashSet::new(),
             edge_return_held: false,
             log: Vec::new(),
@@ -513,13 +521,41 @@ impl ScreenState {
         self.send_capture(edge, CaptureEvent::BeginAt(along));
     }
 
-    /// The user presses and releases `key` on this PC's keyboard. While a
-    /// local capture is active the key goes to the peer and the local OS
-    /// never sees it (the real grab); otherwise a lock key toggles the local
-    /// lock.
-    /// One key event typed on this PC's keyboard (1 = down, 0 = up); goes to
-    /// the capture while it is captured, like a real grab.
+    /// The user turns the wheel of the mouse attached to this PC (while it is
+    /// captured; the app under the local cursor is not modelled).
+    pub(crate) fn local_wheel(&mut self, axis: u8, value: i32) {
+        if let Some(edge) = self.captured {
+            let event = PointerEvent::AxisDiscrete120 { axis, value };
+            self.send_capture(edge, CaptureEvent::Input(Event::Pointer(event)));
+        }
+    }
+
+    /// The user lets go of `key` where no program can see it (the Windows
+    /// lock screen, Ctrl+Alt+Del): the capture never hears of it.
+    pub(crate) fn key_up_unseen(&mut self, key: u32) {
+        self.physical_keys.remove(&key);
+        if self.local_keys.remove(&key) {
+            self.app_keys.remove(&key);
+        }
+    }
+
+    /// One key event typed on this PC's keyboard (1 = down, 0 = up). While it
+    /// is captured it goes to the peer and not to the local apps, like a real
+    /// grab. The one exception is the release of a key that went down before
+    /// the capture: the local OS gets it too, or the key stays down there
+    /// (`tests/windows_input.rs` checks that the real hook does this).
     pub(crate) fn key_event(&mut self, key: u32, state: u8) {
+        if state == 0 {
+            self.physical_keys.remove(&key);
+        } else {
+            self.physical_keys.insert(key);
+        }
+        if state == 0 && self.local_keys.remove(&key) {
+            self.app_keys.remove(&key);
+        } else if state != 0 && self.captured.is_none() {
+            self.local_keys.insert(key);
+            self.app_keys.insert(key);
+        }
         if let Some(edge) = self.captured {
             self.send_capture(
                 edge,
@@ -532,6 +568,10 @@ impl ScreenState {
         }
     }
 
+    /// The user presses and releases `key` on this PC's keyboard. While a
+    /// local capture is active the key goes to the peer and the local OS
+    /// never sees it (the real grab); otherwise a lock key toggles the local
+    /// lock.
     pub(crate) fn key_tap(&mut self, key: u32) {
         if let Some(edge) = self.captured {
             for state in [1, 0] {

@@ -250,6 +250,28 @@ dois serviços intercalados.
 | `the_receiver_refuses_an_image_over_its_limit` | o receptor recusa uma imagem acima do próprio limite, mantém o que tinha, e a cópia seguinte passa normalmente |
 | `the_sender_does_not_offer_an_image_over_its_limit` | o emissor nem oferece uma imagem acima do próprio limite, e a cópia seguinte passa normalmente |
 
+### Teclado e mouse (`input_scenarios.rs`)
+
+Regra: aconteça o que acontecer com uma tecla ou um botão pressionado, nada
+fica preso em nenhum dos PCs, e o que é digitado ou clicado chega uma vez,
+completo e em ordem. São 16 cenários em 4 pares de SO (GNOME → Windows,
+Windows → GNOME, Windows → Windows, GNOME → sway):
+
+- cada um dos 8 modificadores seguro ao cruzar e solto no outro PC, e o
+  contrário (pressionado lá, solto em casa);
+- cada botão do mouse, duplo clique, roda, repetição de tecla, digitação
+  rápida com atalhos no meio;
+- tudo seguro quando: uma rajada de perda engole as solturas, a rede cai, um
+  dos programas fecha, o link é desligado, o atalho de voltar ou o de soltar é
+  usado, ou a soltura acontece onde ninguém vê (Ctrl+Alt+Del).
+
+`ScreenState::app_keys` guarda as teclas que os apps do PC acreditam estar
+pressionadas, digitadas ali ou injetadas; `Desk::stuck_inputs` compara com o
+que alguém segura de fato. O `random_walk.rs` também segura teclas durante as
+travessias. A regra de que a soltura de uma tecla pressionada antes da captura
+chega ao SO local é um contrato do simulador: quem prova que o hook real a
+cumpre é `tests/windows_input.rs`.
+
 ### Caps Lock / Num Lock (`lock_scenarios.rs`)
 
 Cada PC guarda o estado das travas como o SO: a tecla local alterna, e a tecla
@@ -339,6 +361,9 @@ simulador e restaurei o código:
 | `src/emulation.rs`: reportar o `EdgeReturn` pela borda oposta | **não pegou, e é o esperado**: B só guarda a sessão que está dirigindo agora, e `service_core::return_targets` devolve para ela quando só existe uma |
 | `src/client.rs`: `set_config` sem recalcular `state.ips` (o bug do Connect da aba Network) | **pegou**: `a_device_added_from_the_network_page_without_a_name_connects`. Com um nome que não resolve **não** pega: a falha da resolução grava a lista DNS vazia e, de tabela, recalcula os endereços. Por isso existem os dois cenários |
 | `src/lock_sync.rs`: desligar a proteção contra eco | **não pegou no simulador, e é o esperado**: o eco chega a um PC que já está no mesmo estado e não faz nada. A proteção só importa quando os dois mudam ao mesmo tempo; o teste unitário `the_echo_of_an_applied_change_is_not_broadcast` pega |
+| `screen.rs`: a soltura de uma tecla pressionada antes da captura é engolida (o bug R-42) | **pegou**: 4 cenários de `input_scenarios.rs` e 3 passeios de `random_walk.rs` falham |
+| `release_keys` deixa de soltar as teclas, ou os botões | **pegou**: cenários de `input_scenarios.rs` falham nos 4 pares |
+| Sem as repetições de soltura (`release_repeat.rs`) | **pegou**: `releases_lost_in_a_burst_still_arrive` falha nos 4 pares |
 | `screen.rs`: o PC que captura engole a trava injetada (o bug R-28) | **pegou**: 4 cenários de `lock_scenarios.rs` falham |
 | `src/capture.rs`: `REMOTE_ENTRY_DWELL` = 0 (o receptor não ignora o jitter logo depois da entrada) | **não pegou, e é informação útil**: o guard da origem descarta o movimento para trás perto da borda, então o cursor de B nunca volta a menos de 2 px da borda dentro dos 300 ms. Com a build atual nos dois lados, a janela do receptor é proteção redundante; ela importa com uma origem antiga sem o guard (0.2.18), que o simulador não roda |
 

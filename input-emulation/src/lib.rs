@@ -1095,6 +1095,64 @@ mod tests {
         }
     }
 
+    /// Whatever two peers send, in whatever order, with releases that never
+    /// had a press and presses that are never released: the OS never gets a
+    /// release of something that is up, and once both peers are gone nothing
+    /// is down.
+    #[tokio::test]
+    async fn random_input_never_leaves_anything_down() {
+        for seed in 0..300u64 {
+            let mut random = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut below = |n: u64| {
+                random = random
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (random >> 33) % n
+            };
+            let (mut emulation, events) = recording(seed % 2 == 0, false);
+            for _ in 0..200 {
+                // the peers type on keys of their own: two keyboards holding
+                // the same key is one key to the OS
+                let peer = below(2);
+                let code = 29 + peer as u32 * 100 + below(4) as u32;
+                let down = below(2);
+                let event = match below(10) {
+                    0..=4 => key(code, down as u8),
+                    5..=7 => button(code, down as u32),
+                    8 => {
+                        emulation.create(peer).await;
+                        continue;
+                    }
+                    _ => {
+                        emulation.destroy(peer).await;
+                        continue;
+                    }
+                };
+                emulation.consume(event, peer).await.expect("consume");
+            }
+            emulation.terminate().await;
+
+            let mut down = HashSet::new();
+            for event in recorded(&events) {
+                let (input, pressed) = match event {
+                    Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
+                        (("key", key), state != 0)
+                    }
+                    Event::Pointer(PointerEvent::Button { button, state, .. }) => {
+                        (("button", button), state != 0)
+                    }
+                    _ => continue,
+                };
+                if pressed {
+                    down.insert(input);
+                } else {
+                    assert!(down.remove(&input), "seed {seed}: {input:?} was not down");
+                }
+            }
+            assert!(down.is_empty(), "seed {seed}: {down:?} stayed down");
+        }
+    }
+
     #[tokio::test]
     async fn destroy_drops_pressed_key_and_button_state() {
         let (mut emulation, _events) = recording(false, false);

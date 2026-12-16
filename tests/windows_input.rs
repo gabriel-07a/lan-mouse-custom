@@ -594,3 +594,320 @@ async fn the_peer_gets_the_motion_windows_makes_of_the_mouse() {
         })
         .await;
 }
+
+/// A capture on the left edge and an injector that plays the user's own
+/// keyboard and mouse.
+struct Rig {
+    emulation: InputEmulation,
+    capture: InputCapture,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let mut emulation = InputEmulation::new(Some(EmulationBackend::Windows))
+            .await
+            .expect("emulation");
+        emulation.create(0).await;
+        let mut capture = InputCapture::new(Some(CaptureBackend::Windows))
+            .await
+            .expect("capture");
+        capture.create(0, Position::Left).await.expect("left");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Self { emulation, capture }
+    }
+
+    /// Start driving the peer, like the "go to" hotkey.
+    async fn begin(&mut self) {
+        assert!(
+            self.capture.begin(0),
+            "the Windows capture can start on request"
+        );
+        let begun = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = self.capture.next().await {
+                if event.is_ok_and(|(_, event)| event.is_begin()) {
+                    return;
+                }
+            }
+        });
+        begun.await.expect("the capture did not start");
+    }
+
+    async fn send(&mut self, event: Event) {
+        self.emulation
+            .consume_untracked(event, 0)
+            .await
+            .expect("inject");
+    }
+
+    async fn key(&mut self, key: u32, state: u8) {
+        self.send(key_event(key, state)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    /// The keys, buttons and wheel steps the peer gets.
+    async fn captured(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(300), self.capture.next()).await
+        {
+            match event.expect("capture").1 {
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { .. })) => {}
+                CaptureEvent::Input(event) => events.push(event),
+                _ => {}
+            }
+        }
+        events
+    }
+
+    async fn end(mut self) {
+        self.capture.terminate().await.expect("terminate capture");
+        self.emulation.terminate().await;
+    }
+}
+
+fn key_event(key: u32, state: u8) -> Event {
+    Event::Keyboard(KeyboardEvent::Key {
+        time: 0,
+        key,
+        state,
+    })
+}
+
+fn button_event(button: u32, state: u32) -> Event {
+    Event::Pointer(PointerEvent::Button {
+        time: 0,
+        button,
+        state,
+    })
+}
+
+/// Linux key and Windows virtual key of every modifier.
+const MODIFIERS: [(scancode::Linux, u16); 8] = [
+    (scancode::Linux::KeyLeftCtrl, 0xA2),
+    (scancode::Linux::KeyRightCtrl, 0xA3),
+    (scancode::Linux::KeyLeftShift, 0xA0),
+    (scancode::Linux::KeyRightShift, 0xA1),
+    (scancode::Linux::KeyLeftAlt, 0xA4),
+    (scancode::Linux::KeyRightalt, 0xA5),
+    (scancode::Linux::KeyLeftMeta, 0x5B),
+    (scancode::Linux::KeyRightmeta, 0x5C),
+];
+
+/// The virtual keys of `keys` and the mouse buttons that Windows has down.
+fn anything_down() -> Vec<u16> {
+    // left, right, middle, X1, X2
+    let buttons = [0x01, 0x02, 0x04, 0x05, 0x06];
+    MODIFIERS
+        .iter()
+        .map(|&(_, vk)| vk)
+        .chain(buttons)
+        .filter(|&vk| windows_has_down(vk))
+        .collect()
+}
+
+/// Every modifier, held while crossing to the peer and let go there.
+#[tokio::test(flavor = "current_thread")]
+async fn every_modifier_held_across_the_edge_comes_up_on_both_pcs() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut rig = Rig::new().await;
+            let mut failures = Vec::new();
+            for (key, vk) in MODIFIERS {
+                let code = key as u32;
+                rig.key(code, 1).await;
+                let before = windows_has_down(vk);
+                rig.begin().await;
+                rig.key(code, 0).await;
+                let after = windows_has_down(vk);
+                let captured = rig.captured().await;
+                rig.capture.release().await.expect("release");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                // whatever happened, the next key starts with this one up
+                rig.key(code, 0).await;
+                if !before || after || captured.last() != Some(&key_event(code, 0)) {
+                    failures.push(format!(
+                        "{key:?}: down before {before}, after {after}, peer got {captured:?}"
+                    ));
+                }
+            }
+            let down = anything_down();
+            rig.end().await;
+            assert!(failures.is_empty(), "{failures:#?}");
+            assert!(down.is_empty(), "still down: {down:x?}");
+        })
+        .await;
+}
+
+/// One key event the way a keyboard driver reports it: virtual key and scan
+/// code both given.
+fn raw_key(vk: u16, scan: u16, up: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_RMENU,
+    };
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if vk == VK_RMENU.0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// On layouts with AltGr, Windows presses a left Ctrl of its own (scan code
+/// 0x21D, which no keyboard has) along with the right Alt. Both must come up
+/// here when AltGr is let go while driving the peer.
+#[tokio::test(flavor = "current_thread")]
+async fn altgr_held_across_the_edge_leaves_no_hidden_ctrl_behind() {
+    const LCONTROL: u16 = 0xA2;
+    const RMENU: u16 = 0xA5;
+    const HIDDEN_CTRL: u16 = 0x21D;
+    let pause = || tokio::time::sleep(Duration::from_millis(50));
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut rig = Rig::new().await;
+            raw_key(LCONTROL, HIDDEN_CTRL, false);
+            raw_key(RMENU, 0x38, false);
+            pause().await;
+            let before = (windows_has_down(LCONTROL), windows_has_down(RMENU));
+            rig.begin().await;
+            raw_key(LCONTROL, HIDDEN_CTRL, true);
+            raw_key(RMENU, 0x38, true);
+            pause().await;
+            let after = (windows_has_down(LCONTROL), windows_has_down(RMENU));
+            rig.capture.release().await.expect("release");
+            pause().await;
+            raw_key(LCONTROL, HIDDEN_CTRL, true);
+            raw_key(RMENU, 0x38, true);
+            pause().await;
+            rig.end().await;
+            assert_eq!(before, (true, true), "AltGr did not reach Windows");
+            assert_eq!(after, (false, false), "(Ctrl, AltGr) stayed pressed");
+        })
+        .await;
+}
+
+/// What is typed, clicked and scrolled while driving the peer reaches the
+/// peer once, in order, and nothing of it reaches this PC.
+#[tokio::test(flavor = "current_thread")]
+async fn input_during_a_capture_goes_to_the_peer_only_and_in_order() {
+    use input_event::{BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+    const CTRL: u32 = scancode::Linux::KeyLeftCtrl as u32;
+    const KEY_C: u32 = scancode::Linux::KeyC as u32;
+    let wheel = |value| Event::Pointer(PointerEvent::AxisDiscrete120 { axis: 0, value });
+    let mut input = Vec::new();
+    for button in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_BACK, BTN_FORWARD] {
+        input.extend([key_event(CTRL, 1), button_event(button, 1)]);
+        input.extend([button_event(button, 0), key_event(CTRL, 0)]);
+        input.extend([wheel(120), wheel(-120)]);
+        input.extend([key_event(CTRL, 1), key_event(KEY_C, 1)]);
+        input.extend([key_event(KEY_C, 0), key_event(CTRL, 0)]);
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut rig = Rig::new().await;
+            rig.begin().await;
+            let mut leaked = Vec::new();
+            for &event in &input {
+                rig.send(event).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                leaked.extend(anything_down());
+            }
+            let captured = rig.captured().await;
+            rig.capture.release().await.expect("release");
+            rig.end().await;
+            assert_eq!(captured, input);
+            assert!(leaked.is_empty(), "reached this PC: {leaked:x?}");
+        })
+        .await;
+}
+
+/// Pressed while driving the peer, let go back home: Windows only sees the
+/// release, which must be harmless.
+#[tokio::test(flavor = "current_thread")]
+async fn input_held_while_the_capture_ends_is_not_down_on_this_pc() {
+    const CTRL: u32 = scancode::Linux::KeyLeftCtrl as u32;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut rig = Rig::new().await;
+            rig.begin().await;
+            rig.key(CTRL, 1).await;
+            rig.send(button_event(input_event::BTN_BACK, 1)).await;
+            rig.captured().await;
+            rig.capture.release().await.expect("release");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let at_home = anything_down();
+            rig.send(button_event(input_event::BTN_BACK, 0)).await;
+            rig.key(CTRL, 0).await;
+            let after = anything_down();
+            rig.end().await;
+            // the injector repeats a held key like a keyboard, so Ctrl itself
+            // may be down again at home until it is let go
+            assert!(!at_home.contains(&0x05), "the button reached this PC");
+            assert!(after.is_empty(), "still down: {after:x?}");
+        })
+        .await;
+}
+
+/// Lan Mouse quits while it drives the peer and Ctrl is held from before.
+#[tokio::test(flavor = "current_thread")]
+async fn quitting_during_a_capture_leaves_nothing_down() {
+    const CTRL: u32 = scancode::Linux::KeyLeftCtrl as u32;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut rig = Rig::new().await;
+            rig.key(CTRL, 1).await;
+            rig.begin().await;
+            rig.capture.terminate().await.expect("terminate");
+            rig.key(CTRL, 0).await;
+            let down = anything_down();
+            rig.emulation.terminate().await;
+            assert!(down.is_empty(), "still down: {down:x?}");
+        })
+        .await;
+}
+
+/// The peer that drives this PC disappears with every modifier and a button
+/// held: Windows itself must have them all up again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_peer_that_disappears_leaves_nothing_down_on_windows() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut emulation = InputEmulation::new(Some(EmulationBackend::Windows))
+                .await
+                .expect("emulation");
+            emulation.create(0).await;
+            for (key, _) in MODIFIERS {
+                let event = key_event(key as u32, 1);
+                emulation.consume(event, 0).await.expect("press");
+            }
+            let event = button_event(input_event::BTN_BACK, 1);
+            emulation.consume(event, 0).await.expect("press");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let held = anything_down();
+            emulation.destroy(0).await;
+            // longer than the key repeat delay: a repeat that goes on would
+            // press the key again
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let after = anything_down();
+            emulation.terminate().await;
+            assert_eq!(held.len(), MODIFIERS.len() + 1, "pressed: {held:x?}");
+            assert!(after.is_empty(), "still down: {after:x?}");
+        })
+        .await;
+}
