@@ -320,6 +320,13 @@ mod windows_power {
         }
     }
 
+    /// The call Windows makes to the subscription.
+    #[cfg(test)]
+    pub(super) fn notify_for_test(tx: &mpsc::Sender<SleepNotice>, kind: u32) {
+        // SAFETY: `tx` is what `register` passes as the context.
+        unsafe { on_power_event(std::ptr::from_ref(tx).cast(), kind, std::ptr::null()) };
+    }
+
     /// Runs on a system thread. Blocks (bounded) until the service closed
     /// its links, because Windows suspends as soon as this returns.
     unsafe extern "system" fn on_power_event(
@@ -525,5 +532,127 @@ mod tests {
             slept_for(Duration::from_secs(61), Duration::from_secs(61)),
             Some(Duration::from_secs(60))
         );
+    }
+
+    /// Runs the OS's call on a thread of its own, as Windows does, while this
+    /// one answers like the service. Returns what arrived and how long the
+    /// call held the OS back.
+    #[cfg(windows)]
+    fn answer(
+        rx: &mut SleepEvents,
+        call: impl FnOnce() + Send + 'static,
+    ) -> (Option<SleepNotice>, Duration) {
+        let start = Instant::now();
+        let os = std::thread::spawn(move || {
+            call();
+            start.elapsed()
+        });
+        let notice = loop {
+            match rx.try_recv() {
+                Ok(notice) => break Some(notice),
+                Err(_) if os.is_finished() => break None,
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let notice = notice.map(|notice| match notice {
+            SleepNotice::GoingToSleep(event) => {
+                // the links take a moment to close, and the OS waits for it
+                std::thread::sleep(Duration::from_millis(300));
+                event.done();
+                SleepNotice::GoingToSleep(GoingToSleep::new().0)
+            }
+            SleepNotice::ShuttingDown(event) => {
+                std::thread::sleep(Duration::from_millis(300));
+                event.done();
+                SleepNotice::ShuttingDown(GoingToSleep::new().0)
+            }
+            other => other,
+        });
+        (notice, os.join().expect("the call"))
+    }
+
+    /// Windows accepts the subscription, and a suspend waits for the links to
+    /// close, but not for a service that hangs.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_suspend_waits_for_the_links_to_close() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+        };
+
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(windows_power::register(tx.clone()), "not subscribed");
+
+        let notify = move |kind| windows_power::notify_for_test(&tx, kind);
+        let suspend = notify.clone();
+        let (notice, held) = answer(&mut rx, move || suspend(PBT_APMSUSPEND));
+        assert!(matches!(notice, Some(SleepNotice::GoingToSleep(_))));
+        assert!(held >= Duration::from_millis(300), "too early: {held:?}");
+        assert!(held < Duration::from_secs(2), "too long: {held:?}");
+
+        for kind in [PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND] {
+            let wake = notify.clone();
+            let (notice, _) = answer(&mut rx, move || wake(kind));
+            assert!(notice.is_none(), "waking is no suspend");
+        }
+
+        // nobody answers
+        let start = Instant::now();
+        notify(PBT_APMSUSPEND);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The real messages Windows sends at the end of a session, to the real
+    /// window: asking never blocks the shutdown, a cancelled one changes
+    /// nothing, and a certain one waits for the links to close.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_shutdown_waits_for_the_links_to_close() {
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{
+                    FindWindowW, SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+                },
+            },
+            core::w,
+        };
+
+        fn send(message: u32, ending: bool) -> isize {
+            // SAFETY: a window of this process, found by its class.
+            unsafe {
+                let window = FindWindowW(w!("lan-mouse-session-window-class"), None)
+                    .expect("the hidden window");
+                SendMessageW(
+                    window,
+                    message,
+                    Some(WPARAM(usize::from(ending))),
+                    Some(LPARAM(0)),
+                )
+                .0
+            }
+        }
+
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(windows_session::watch(tx), "not watching");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: no pointers but the static class name.
+        while unsafe { FindWindowW(w!("lan-mouse-session-window-class"), None) }.is_err() {
+            assert!(Instant::now() < deadline, "the window never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let (notice, _) = answer(&mut rx, || {
+            assert_eq!(send(WM_QUERYENDSESSION, true), 1, "blocks the shutdown");
+            send(WM_ENDSESSION, false);
+        });
+        assert!(notice.is_none(), "a cancelled shutdown disconnected");
+
+        let (notice, held) = answer(&mut rx, || {
+            send(WM_ENDSESSION, true);
+        });
+        assert!(matches!(notice, Some(SleepNotice::ShuttingDown(_))));
+        assert!(held >= Duration::from_millis(300), "too early: {held:?}");
+        assert!(held < Duration::from_secs(4), "too long: {held:?}");
     }
 }

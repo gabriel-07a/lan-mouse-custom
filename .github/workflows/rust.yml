@@ -203,6 +203,8 @@ jobs:
         shell: msys2 {0}
         env:
           CARGO_TERM_COLOR: never
+          # tests that replace what is copied on the machine
+          LAN_MOUSE_TEST_CLIPBOARD: "1"
         run: |
           set +e
           cargo test --workspace -- --test-threads=1 2>&1 | tee test.log
