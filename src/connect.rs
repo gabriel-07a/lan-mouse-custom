@@ -124,6 +124,9 @@ struct ConnCtx {
     latency: Rc<RefCell<HashMap<ClientHandle, LinkMeters>>>,
     /// handles whose live transport is being moved to another path
     migrating: Rc<RefCell<HashSet<ClientHandle>>>,
+    /// dials in a row that ran out of time after the peer had presented its
+    /// certificate (see [`is_refusal`])
+    unfinished: Rc<RefCell<HashMap<ClientHandle, u32>>>,
     /// when a move onto the cable last failed, per handle
     cable_failed_at: Rc<RefCell<HashMap<ClientHandle, Instant>>>,
     /// whether the [`path_watcher`] task is running
@@ -385,6 +388,7 @@ impl LanMouseConnection {
             grace: Duration::from_millis(connect_grace_ms),
             latency: Default::default(),
             migrating: Default::default(),
+            unfinished: Default::default(),
             cable_failed_at: Default::default(),
             path_watch: Default::default(),
             intent_sent: Default::default(),
@@ -1008,6 +1012,25 @@ fn pairing_code_after_refusal(
     Some(crypto::sas_code(own, presented))
 }
 
+/// Dials in a row that may run out of time, with the peer there, before it
+/// counts as a refusal.
+const MAX_UNFINISHED_DIALS: u32 = 3;
+
+/// Whether a dial that failed after the peer presented its certificate was
+/// refused by it. A refusal comes as a DTLS alert. Running out of time is
+/// first of all a slow link or a busy PC (waking up, weak Wi-Fi): taken as a
+/// refusal it turned the link off until someone pressed Connect. An alert can
+/// get lost too, so time running out again and again counts after all.
+///
+/// `unfinished` counts those dials in a row.
+fn is_refusal(error: &LanMouseConnectionError, unfinished: &mut u32) -> bool {
+    if !matches!(error, LanMouseConnectionError::Timeout) {
+        return true;
+    }
+    *unfinished += 1;
+    *unfinished >= MAX_UNFINISHED_DIALS
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PinDecision {
     Match,
@@ -1451,6 +1474,7 @@ async fn connect_to_handle(
     let mut code = match &result {
         Ok(()) => {
             ctx.client_manager.set_last_error(handle, None);
+            ctx.unfinished.borrow_mut().remove(&handle);
             None
         }
         Err(error) => {
@@ -1473,7 +1497,23 @@ async fn connect_to_handle(
             )
         }
     };
-    if code.is_some() && !ctx.client_manager.user_connect_recent(handle) {
+    let refused = match &result {
+        Err(error) if code.is_some() => {
+            let mut unfinished = ctx.unfinished.borrow_mut();
+            let refused = is_refusal(error, unfinished.entry(handle).or_default());
+            if refused {
+                unfinished.remove(&handle);
+            }
+            refused
+        }
+        _ => false,
+    };
+    if !refused && !ctx.client_manager.user_connect_recent(handle) {
+        // Nobody asked to connect, so the other PC shows no request that a
+        // code could be compared with.
+        code = None;
+    }
+    if refused && !ctx.client_manager.user_connect_recent(handle) {
         // The other PC refused this one, and nobody here asked to connect
         // (a background reconnect): it shows no request then (see
         // `listen::ConnectIntents`), so retrying could never succeed and a
@@ -1984,6 +2024,18 @@ async fn receive_loop(ctx: ConnCtx, handle: ClientHandle, active: ActiveConnecti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_alert_or_repeated_timeouts_are_a_refusal() {
+        let timeout = LanMouseConnectionError::Timeout;
+        let alert = LanMouseConnectionError::Dtls(webrtc_dtls::Error::ErrVerifyDataMismatch);
+        let mut unfinished = 0;
+        assert!(is_refusal(&alert, &mut unfinished));
+        assert_eq!(unfinished, 0);
+        assert!(!is_refusal(&timeout, &mut unfinished));
+        assert!(!is_refusal(&timeout, &mut unfinished));
+        assert!(is_refusal(&timeout, &mut unfinished));
+    }
 
     #[test]
     fn watchdog_closes_only_after_a_peer_that_answered_goes_quiet() {

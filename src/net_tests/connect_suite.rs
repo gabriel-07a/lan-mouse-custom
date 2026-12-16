@@ -2,14 +2,16 @@
 //! and what the listener can send back.
 
 use std::{
-    collections::HashSet,
+    cell::Cell,
+    collections::{HashMap, HashSet, hash_map::Entry},
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    rc::Rc,
     time::Duration,
 };
 
 use lan_mouse_ipc::Position as IpcPosition;
 use lan_mouse_proto::{Position, ProtoEvent};
-use tokio::task::LocalSet;
+use tokio::{net::UdpSocket, task::LocalSet};
 
 use super::{LanMouseConnection, LanMouseConnectionError, connect_first};
 use crate::{
@@ -120,6 +122,101 @@ fn input_never_reaches_an_impostor_on_the_saved_address() {
             "an event reached a machine with the wrong certificate"
         );
         impostor.listener.terminate().await;
+    });
+}
+
+/// Whether a datagram has the certificate message of a DTLS handshake. One
+/// datagram can hold several records: a 13 byte header (the first byte is
+/// the type, 22 for a handshake; the last two the length), then the message,
+/// which starts with its own type (11 for the certificate).
+fn carries_certificate(mut datagram: &[u8]) -> bool {
+    while datagram.len() > 13 {
+        if datagram[0] == 22 && datagram[13] == 11 {
+            return true;
+        }
+        let length = usize::from(u16::from_be_bytes([datagram[11], datagram[12]]));
+        datagram = datagram.get(13 + length..).unwrap_or_default();
+    }
+    false
+}
+
+/// The link gets stuck in the middle of a handshake: the other PC has shown
+/// its certificate, then nothing gets through for a moment (weak Wi-Fi, a PC
+/// waking up). That is not a refusal: the link comes up by itself instead of
+/// turning off until someone presses Connect.
+#[test]
+fn a_handshake_that_ran_out_of_time_is_not_a_refusal() {
+    run(async {
+        let me = cert("slow-me");
+        let mut l = ListenerSetup::default()
+            .authorize(&me)
+            .start(cert("slow-listener"))
+            .await;
+        // a relay that goes silent once the certificate went through
+        let front = UdpSocket::bind(loopback(0)).await.expect("relay");
+        let port = front.local_addr().expect("relay").port();
+        let listener = loopback(l.port);
+        let stuck = Rc::new(Cell::new(false));
+        let healed = Rc::new(Cell::new(false));
+        let (stuck_relay, healed_relay) = (stuck.clone(), healed.clone());
+        tokio::task::spawn_local(async move {
+            let front = Rc::new(front);
+            let mut backs: HashMap<SocketAddr, Rc<UdpSocket>> = HashMap::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, dialer)) = front.recv_from(&mut buf).await else {
+                    continue;
+                };
+                if let Entry::Vacant(entry) = backs.entry(dialer) {
+                    let back = Rc::new(UdpSocket::bind(loopback(0)).await.expect("relay"));
+                    back.connect(listener).await.expect("relay");
+                    entry.insert(back.clone());
+                    let (front, stuck, healed) =
+                        (front.clone(), stuck_relay.clone(), healed_relay.clone());
+                    tokio::task::spawn_local(async move {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = back.recv(&mut buf).await {
+                            if stuck.get() && !healed.get() {
+                                continue;
+                            }
+                            let _ = front.send_to(&buf[..n], dialer).await;
+                            stuck.set(stuck.get() || carries_certificate(&buf[..n]));
+                        }
+                    });
+                }
+                if !stuck_relay.get() || healed_relay.get() {
+                    let _ = backs[&dialer].send(&buf[..n]).await;
+                }
+            }
+        });
+
+        let (manager, handle) = client_for(port, None);
+        let conn = LanMouseConnection::new(me, manager.clone(), 100);
+        conn.ensure_connected(handle);
+        let failed = async {
+            while manager
+                .get_state(handle)
+                .is_none_or(|(_, state)| state.last_error.is_none())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, failed)
+            .await
+            .expect("the first dial fails");
+        assert!(stuck.get(), "the dial failed before the certificate");
+        let (_, state) = manager.get_state(handle).expect("client");
+        assert!(state.active, "turned off: {:?}", state.last_error);
+        assert_eq!(state.pairing_code, None, "there is no request to compare");
+
+        healed.set(true);
+        l.expect(
+            "the link comes up by itself",
+            Duration::from_secs(10),
+            |e| matches!(e, ListenEvent::Accept { .. }).then_some(()),
+        )
+        .await;
+        l.listener.terminate().await;
     });
 }
 
