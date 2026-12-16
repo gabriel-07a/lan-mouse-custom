@@ -59,6 +59,7 @@ de hardware/portal; `todo` = teste ainda a criar na fase correspondente.
 | R-48 | `lan-mouse cli drag-across` e `windows-acceleration` mudavam o ajuste, mas imprimiam o valor antigo | o serviço cumprimenta cada janela com o valor atual, e o comando tomava isso como resposta | `tests/real_program.rs::settings_are_changed_from_the_terminal` (L4) | coberto |
 | R-49 | Imagem copiada no Windows chegava ao outro PC deslocada, com três pixels estranhos no começo | o `CF_DIBV5` que o Windows monta a partir do bitmap de outro programa repete as máscaras de cor depois do cabeçalho, e elas eram lidas como pixels | `input-clipboard/src/dib.rs::masks_repeated_after_a_v5_header_are_not_pixels` (L0) + `input-clipboard/tests/windows_clipboard.rs` (Windows real, CI) | coberto |
 | R-50 | Na janela, o nome de um PC não aceitava espaço, acento nem letra maiúscula | era usado o nome da tecla em vez do texto que ela produz | `lan-mouse-gpui/src/window_tests.rs::a_device_is_renamed_with_spaces_capitals_and_accents` | coberto |
+| R-51 | No Windows, tudo que o outro PC mandava para a área de transferência era relido como uma cópia nova deste PC | o número de sequência usado para reconhecer a própria escrita era lido antes de fechar o clipboard, e fechar o muda | `input-clipboard/tests/windows_clipboard.rs::what_the_peer_sent_is_not_a_copy_of_this_pc` (Windows real, CI) | coberto |
 
 ## Como adicionar uma regressão
 

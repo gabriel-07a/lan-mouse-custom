@@ -239,7 +239,7 @@ impl Clipboard for WindowsClipboard {
     }
 
     async fn write(&mut self, snapshot: &ClipboardSnapshot) -> Result<(), Error> {
-        let _guard = self.open().await?;
+        let guard = self.open().await?;
         unsafe { EmptyClipboard() }
             .map_err(|e| Error::Backend(format!("EmptyClipboard failed: {e}")))?;
 
@@ -281,6 +281,10 @@ impl Clipboard for WindowsClipboard {
             }
         }
 
+        // Closing adds the formats Windows derives from ours (ANSI text, a
+        // bitmap) and counts as one more change: taken before it, the number
+        // never matched and everything the peer sent came back as a new copy.
+        drop(guard);
         self.own_sequence = unsafe { GetClipboardSequenceNumber() };
         Ok(())
     }

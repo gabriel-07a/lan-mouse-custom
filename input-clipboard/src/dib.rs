@@ -417,7 +417,7 @@ mod tests {
         let masks = [0x00ff_0000u32, 0xff00, 0xff]
             .map(u32::to_le_bytes)
             .concat();
-        let mut dib = vec![0; 124];
+        let mut dib = [0; 124];
         dib[0] = 124;
         dib[4] = 2; // width
         dib[8] = 1; // height

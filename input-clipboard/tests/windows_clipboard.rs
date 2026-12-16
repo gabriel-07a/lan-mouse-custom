@@ -200,7 +200,11 @@ fn formatted_text_crosses_both_ways() {
             (Format::Html, fragment.clone().into_bytes()),
         ]);
         clipboard.write(&snapshot).await.expect("write");
-        let pasted = app.run("$clip::GetText('Html')");
+        // .NET Framework takes the UTF-8 of this format for the ANSI code page
+        let pasted = app.run(
+            "$bytes = [Text.Encoding]::Default.GetBytes($clip::GetText('Html'))\n\
+             [Text.Encoding]::UTF8.GetString($bytes)",
+        );
         assert!(pasted.contains(&fragment), "{pasted}");
         assert_eq!(app.paste_text(), "from the peer");
     });
@@ -323,7 +327,8 @@ fn another_program_holding_the_clipboard_only_delays_the_copy() {
                  [DllImport(\"user32.dll\")] public static extern bool OpenClipboard(IntPtr w);\
                  [DllImport(\"user32.dll\")] public static extern bool CloseClipboard();'\n\
                  $clip::SetText('held {hold_ms}')\n\
-                 while (-not $user::OpenClipboard([IntPtr]::Zero)) {{ Start-Sleep -Milliseconds 5 }}\n\
+                 $window = New-Object Windows.Forms.Form\n\
+                 while (-not $user::OpenClipboard($window.Handle)) {{ Start-Sleep -Milliseconds 5 }}\n\
                  [IO.File]::WriteAllText(\"$PWD\\open\", '')\n\
                  Start-Sleep -Milliseconds {hold_ms}\n\
                  [void]$user::CloseClipboard()"
