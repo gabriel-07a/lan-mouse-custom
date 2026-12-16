@@ -12,6 +12,7 @@ então `cargo test` continua hermético.
 | `scripts/sway-headless.sh --test` | sway headless (wlroots) | emulação wlroots (ponteiro virtual) leva o cursor até a borda; a captura layer-shell tem que começar e repassar o movimento, as teclas e os cliques em ordem; digitar em um PC sem teclado próprio; clipboard `wlr-data-control` com `wl-copy`/`wl-paste` | todo push (`rust.yml`) |
 | `scripts/x11-headless.sh --test` | Xvfb (servidor X11) | clipboard X11 com o `xclip` como o outro aplicativo; teclas e botões que o servidor considera pressionados, e tudo solto quando o peer some | todo push (`rust.yml`) |
 | `tests/windows_input.rs` | desktop do runner Windows | `SendInput`, hooks de captura, visibilidade do cursor; modificadores, AltGr, botões e roda antes, durante e depois de uma captura, e nada preso ao fechar ou quando o peer some | todo push |
+| `input-clipboard/tests/windows_clipboard.rs` | desktop do runner Windows | clipboard do Windows com o PowerShell (.NET) como o outro aplicativo: texto, HTML, imagem, arquivos, senha marcada, cópia grande, clipboard preso por outro programa. Só roda com `LAN_MOUSE_TEST_CLIPBOARD=1`, porque troca o que está copiado | todo push |
 
 ## GNOME
 

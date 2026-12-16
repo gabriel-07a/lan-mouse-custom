@@ -55,13 +55,7 @@ impl Language {
     }
 
     fn path() -> Option<PathBuf> {
-        #[cfg(windows)]
-        let base = std::env::var_os("APPDATA").map(PathBuf::from);
-        #[cfg(not(windows))]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        base.map(|base| base.join("lan-mouse").join("frontend-language"))
+        crate::preference_path("frontend-language")
     }
 
     /// Translate a fixed English UI string.

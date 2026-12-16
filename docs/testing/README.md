@@ -41,7 +41,9 @@ fakes em testes novos; primeiro estenda o crate de suporte.
 - Mudança em trait/backend → teste de contrato reutilizável.
 - Bug corrigido → teste de regressão em `docs/testing/regressions.md` e teste
   automatizado na camada mais baixa que reproduz o bug.
-- Fluxo de UI → teste de estado puro (sem GPU) quando possível.
+- Fluxo de UI → teste de estado puro (sem GPU) quando possível; botões, campos
+  e posição das coisas na janela → `lan-mouse-gpui/src/window_tests.rs`, que abre
+  a janela sem tela, clica e digita.
 
 ## Determinismo (obrigatório)
 

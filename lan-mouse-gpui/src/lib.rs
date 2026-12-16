@@ -7,6 +7,8 @@ mod i18n;
 mod screen_layout;
 mod update;
 mod update_view;
+#[cfg(test)]
+mod window_tests;
 
 use gpui::{
     App, Application, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent,
@@ -395,17 +397,47 @@ fn is_cable_addr(addr: &std::net::SocketAddr) -> bool {
     }
 }
 
-/// Where the "cable tip was hidden" marker lives (next to the UI language).
-fn cable_tip_marker() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
+/// A frontend-only preference: a file of this name next to the configuration.
+fn preference_path(name: &str) -> Option<std::path::PathBuf> {
+    // the tests never read or change the choices of whoever runs them
+    #[cfg(test)]
+    let base = Some(std::env::temp_dir().join(format!("lan-mouse-gpui-{}", std::process::id())));
+    #[cfg(all(windows, not(test)))]
     let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, test)))]
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
         });
-    base.map(|base| base.join("lan-mouse").join("frontend-cable-tip-hidden"))
+    base.map(|base| base.join("lan-mouse").join(name))
+}
+
+/// The name an element has for `window_tests`; never asked for elsewhere.
+fn test_name(id: &str) -> String {
+    #[cfg(test)]
+    let id = window_tests::in_this_frame(id);
+    id.to_string()
+}
+
+/// The text a key press types: the character of the keyboard layout, with
+/// its case and accents. `key` alone is the name of the key ("space", or "a"
+/// also with Shift held).
+fn typed_text(keystroke: &gpui::Keystroke) -> Option<&str> {
+    if keystroke.modifiers.control && !keystroke.modifiers.alt || keystroke.modifiers.platform {
+        return None;
+    }
+    let text = match &keystroke.key_char {
+        Some(text) => text.as_str(),
+        None if keystroke.key.chars().count() == 1 => keystroke.key.as_str(),
+        None => return None,
+    };
+    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
+}
+
+/// Where the "cable tip was hidden" marker lives (next to the UI language).
+fn cable_tip_marker() -> Option<std::path::PathBuf> {
+    preference_path("frontend-cable-tip-hidden")
 }
 
 fn cable_tip_hidden() -> bool {
@@ -1233,7 +1265,12 @@ impl Dashboard {
         // On GNOME Wayland the cursor can only be hidden by the bundled Shell
         // extension. Install/enable it on first run and tell the user that one
         // logout/login is required for the Shell to load it.
-        let mut cursor_extension = cursor_extension::detect();
+        // (The tests must not touch the GNOME of whoever runs them.)
+        let mut cursor_extension = if cfg!(test) {
+            Default::default()
+        } else {
+            cursor_extension::detect()
+        };
         if cursor_extension.needed && (!cursor_extension.enabled || cursor_extension.hint.is_some())
         {
             match cursor_extension::install() {
@@ -1855,15 +1892,13 @@ impl Dashboard {
                     dialog.value_mut().pop();
                 }
             }
-            key if key.len() == 1
-                && !event.keystroke.modifiers.control
-                && !event.keystroke.modifiers.platform =>
-            {
-                if let Some(dialog) = self.settings_dialog.as_mut() {
-                    dialog.value_mut().push_str(key);
+            _ => {
+                if let (Some(dialog), Some(text)) =
+                    (self.settings_dialog.as_mut(), typed_text(&event.keystroke))
+                {
+                    dialog.value_mut().push_str(text);
                 }
             }
-            _ => {}
         }
         cx.notify();
     }
@@ -1934,15 +1969,13 @@ impl Dashboard {
                     dialog.value_mut().pop();
                 }
             }
-            key if key.len() == 1
-                && !event.keystroke.modifiers.control
-                && !event.keystroke.modifiers.platform =>
-            {
-                if let Some(dialog) = self.add_dialog.as_mut() {
-                    dialog.value_mut().push_str(key);
+            _ => {
+                if let (Some(dialog), Some(text)) =
+                    (self.add_dialog.as_mut(), typed_text(&event.keystroke))
+                {
+                    dialog.value_mut().push_str(text);
                 }
             }
-            _ => {}
         }
         cx.notify();
     }
@@ -2125,6 +2158,14 @@ impl Dashboard {
     ) -> impl IntoElement + use<> {
         let selected = self.page == page;
         div()
+            .debug_selector(|| {
+                let page = match page {
+                    Page::Devices => "devices",
+                    Page::Network => "network",
+                    Page::Settings => "settings",
+                };
+                test_name(&format!("page-{page}"))
+            })
             .id(SharedString::from(label))
             .flex()
             .items_center()
@@ -2488,6 +2529,7 @@ impl Dashboard {
                     .child(
                         div().flex().items_center().gap_2().child(
                             div()
+                                .debug_selector(|| test_name(&format!("toggle-{primary}")))
                                 .id(SharedString::from(format!("toggle-{primary}")))
                                 .flex_shrink_0()
                                 .px_3()
@@ -2514,6 +2556,7 @@ impl Dashboard {
                         .when(go_to_offered, |row| {
                             row.child(
                                 div()
+                                    .debug_selector(|| test_name(&format!("go-{primary}")))
                                     .id(SharedString::from(format!("go-{primary}")))
                                     .flex_shrink_0()
                                     .px_3()
@@ -2705,7 +2748,7 @@ impl Dashboard {
                     .items_center()
                     .gap_2()
                     .child(self.action_button(
-                        "layout-client",
+                        format!("layout-client-{primary}"),
                         self.tr("Screens"),
                         0x1d2430,
                         TEXT,
@@ -2723,7 +2766,7 @@ impl Dashboard {
                         },
                     ))
                     .child(self.action_button(
-                        "edit-client",
+                        format!("edit-client-{primary}"),
                         self.tr("Edit"),
                         0x1d2430,
                         TEXT,
@@ -2743,7 +2786,7 @@ impl Dashboard {
                             },
                         ))
                         .child(self.action_button(
-                            "sensitivity-down",
+                            format!("sensitivity-down-{primary}"),
                             "-",
                             0x1d222a,
                             TEXT,
@@ -2753,7 +2796,7 @@ impl Dashboard {
                             },
                         ))
                         .child(self.action_button(
-                            "sensitivity-up",
+                            format!("sensitivity-up-{primary}"),
                             "+",
                             0x1d222a,
                             TEXT,
@@ -2764,7 +2807,7 @@ impl Dashboard {
                         ))
                     })
                     .child(self.action_button(
-                        "delete-client",
+                        format!("delete-client-{primary}"),
                         self.tr("Remove"),
                         0x3a2020,
                         RED,
@@ -3045,6 +3088,8 @@ const CONTENT_MAX_WIDTH: f32 = 1040.0;
 
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        window_tests::next_frame();
         let rem_size = px(16.0);
         if window.rem_size() != rem_size {
             window.set_rem_size(rem_size);
@@ -3134,6 +3179,7 @@ impl Render for Dashboard {
                                     .when(self.page == Page::Devices, |this| {
                                         this.child(
                                             div()
+                                                .debug_selector(|| test_name("add-device"))
                                                 .id("add-device")
                                                 .px_3()
                                                 .py_2()
@@ -3152,6 +3198,7 @@ impl Render for Dashboard {
                                     .when(self.page == Page::Network, |this| {
                                         this.child(
                                             div()
+                                                .debug_selector(|| test_name("scan-network"))
                                                 .id("scan-network-header")
                                                 .px_3()
                                                 .py_2()
@@ -3226,6 +3273,7 @@ impl Dashboard {
             .border_color(rgb(BORDER))
             .child(
                 div()
+                    .debug_selector(|| test_name("titlebar"))
                     .id("titlebar-drag")
                     .flex()
                     .flex_grow()
@@ -3283,6 +3331,7 @@ impl Dashboard {
                     )
                     .child(
                         div()
+                            .debug_selector(|| test_name("window-close"))
                             .id("window-close")
                             .w(px(36.0))
                             .h(px(34.0))
@@ -3311,8 +3360,10 @@ impl Dashboard {
         cx: &mut Context<Self>,
         handler: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        let id = id.into();
         div()
-            .id(id.into())
+            .debug_selector(|| test_name(&id))
+            .id(id)
             .px_3()
             .py_2()
             .rounded_md()
@@ -3368,6 +3419,7 @@ impl Dashboard {
         for (idx, (label, value)) in fields.clone().into_iter().enumerate() {
             let active = dialog.field as usize == idx;
             let row = div()
+                .debug_selector(|| test_name(&format!("settings-field-{idx}")))
                 .id(SharedString::from(format!("settings-field-{idx}")))
                 .flex()
                 .flex_col()
@@ -3582,6 +3634,7 @@ impl Dashboard {
             )
             .child(
                 div()
+                    .debug_selector(|| test_name(id))
                     .id(id)
                     .w_full()
                     .max_w(px(420.0))
@@ -3781,7 +3834,7 @@ impl Dashboard {
                         // per-direction presets stay in the device permissions
                         // panel for later adjustments.
                         .child(self.action_button(
-                            "approve-pending",
+                            format!("approve-{}", request.fingerprint),
                             if cert_changed {
                                 self.tr("Trust new certificate")
                             } else {
@@ -3793,7 +3846,7 @@ impl Dashboard {
                             move |this, _, _, _| this.approve_pending(approve_fp.clone()),
                         ))
                         .child(self.action_button(
-                            "deny-pending",
+                            format!("deny-{}", request.fingerprint),
                             self.tr("Deny"),
                             0x3a2020,
                             RED,
@@ -4676,7 +4729,7 @@ impl Dashboard {
                         .flex_wrap()
                         .gap_2()
                         .child(self.action_button(
-                            "policy-none",
+                            format!("block-{}", device.fingerprint),
                             self.tr("Block"),
                             0x3a2020,
                             RED,
@@ -4690,7 +4743,7 @@ impl Dashboard {
                             },
                         ))
                         .child(self.action_button(
-                            "rename-device",
+                            format!("rename-{}", device.fingerprint),
                             self.tr("Rename"),
                             0x1d2430,
                             TEXT,
@@ -4701,7 +4754,7 @@ impl Dashboard {
                             },
                         ))
                         .child(self.action_button(
-                            "revoke-device",
+                            format!("revoke-{}", device.fingerprint),
                             self.tr("Revoke"),
                             0x3a2020,
                             RED,

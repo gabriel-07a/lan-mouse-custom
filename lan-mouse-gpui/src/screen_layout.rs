@@ -481,6 +481,7 @@ impl Dashboard {
 
         let mode_button = |id: &'static str, label: &'static str, selected: bool, literal: bool| {
             div()
+                .debug_selector(|| crate::test_name(id))
                 .id(id)
                 .px_3()
                 .py_1p5()

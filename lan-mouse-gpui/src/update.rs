@@ -182,9 +182,45 @@ fn get(url: &str, timeout: Duration, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Where releases are listed and downloaded from.
+struct Source {
+    api: String,
+    /// prefix every download must have
+    downloads: String,
+}
+
+impl Source {
+    fn github() -> Self {
+        Self {
+            api: "https://api.github.com".into(),
+            downloads: "https://github.com".into(),
+        }
+    }
+
+    /// The tests run against a server of their own, see `tests::serve`.
+    #[cfg(test)]
+    fn current() -> Self {
+        tests::source()
+    }
+
+    #[cfg(not(test))]
+    fn current() -> Self {
+        Self::github()
+    }
+
+    /// Only files of this project's releases are downloaded.
+    fn trusts(&self, url: &str) -> bool {
+        url.starts_with(&format!("{}/{REPO}/releases/download/", self.downloads))
+    }
+}
+
 /// The releases of the project, newest first (drafts left out).
 pub(crate) fn fetch_releases() -> Result<Vec<Release>, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page={PAGE_SIZE}");
+    fetch_releases_from(&Source::current())
+}
+
+fn fetch_releases_from(source: &Source) -> Result<Vec<Release>, String> {
+    let url = format!("{}/repos/{REPO}/releases?per_page={PAGE_SIZE}", source.api);
     let body = get(&url, Duration::from_secs(30), MAX_JSON)?;
     let releases: Vec<ApiRelease> =
         serde_json::from_slice(&body).map_err(|e| format!("unexpected answer: {e}"))?;
@@ -256,11 +292,6 @@ fn installer_asset(release: &Release) -> Option<&Asset> {
     })
 }
 
-/// Only files of this project's releases are downloaded.
-fn trusted(url: &str) -> bool {
-    url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
-}
-
 /// Download the installer of `release`, check it and open it. Returns the
 /// file that was opened.
 pub(crate) fn install(release: &Release) -> Result<PathBuf, String> {
@@ -270,7 +301,8 @@ pub(crate) fn install(release: &Release) -> Result<PathBuf, String> {
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt")
         .ok_or("this release has no checksums")?;
-    if !trusted(&asset.url) || !trusted(&sums.url) {
+    let source = Source::current();
+    if !source.trusts(&asset.url) || !source.trusts(&sums.url) {
         return Err("the download is not from the project's releases".into());
     }
     if asset.size > MAX_DOWNLOAD {
@@ -298,7 +330,7 @@ pub(crate) fn install(release: &Release) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn open_installer(path: &std::path::Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -315,12 +347,20 @@ fn open_installer(path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn open_installer(path: &std::path::Path) -> Result<(), String> {
     open(&path.to_string_lossy())
 }
 
 /// Open a file or address with the system's default program.
+#[cfg(test)]
+pub(crate) fn open(target: &str) -> Result<(), String> {
+    tests::OPENED.with_borrow_mut(|opened| opened.push(target.to_string()));
+    Ok(())
+}
+
+/// Open a file or address with the system's default program.
+#[cfg(not(test))]
 pub(crate) fn open(target: &str) -> Result<(), String> {
     #[cfg(windows)]
     let mut command = {
@@ -360,18 +400,190 @@ pub(crate) fn save_test_versions(on: bool) {
 }
 
 fn settings_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(PathBuf::from);
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    base.map(|base| base.join("lan-mouse").join("frontend-update-channel"))
+    crate::preference_path("frontend-update-channel")
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::{
+        cell::RefCell,
+        io::{BufRead, BufReader, Write},
+    };
+
     use super::*;
+
+    thread_local! {
+        /// What `open` would have opened.
+        pub(crate) static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// Address of the server standing in for GitHub; nobody by default.
+        static SERVER: RefCell<String> = RefCell::new("http://127.0.0.1:9".into());
+    }
+
+    pub(super) fn source() -> Source {
+        let server = SERVER.with_borrow(Clone::clone);
+        Source {
+            api: server.clone(),
+            downloads: server,
+        }
+    }
+
+    /// A stand-in GitHub for this test's thread: `(path, status, body)`. A
+    /// body shorter than announced is sent when `cut` is set. Returns its
+    /// address.
+    fn serve(pages: Vec<(String, u16, Vec<u8>)>, cut: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = format!("http://{}", listener.local_addr().expect("address"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.expect("connection"));
+                let mut request = String::new();
+                stream.read_line(&mut request).expect("request");
+                let mut line = String::new();
+                while stream.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let path = path.split('?').next().unwrap_or_default();
+                let (status, body) = pages
+                    .iter()
+                    .find(|(page, ..)| page == path)
+                    .map_or((404, &[][..]), |(_, status, body)| (*status, body));
+                let mut stream = stream.into_inner();
+                let sent = if cut { &body[..body.len() / 2] } else { body };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(sent);
+            }
+        });
+        SERVER.set(address.clone());
+        address
+    }
+
+    const INSTALLER: &str = if cfg!(windows) {
+        "lan-mouse-custom-setup-x86_64.exe"
+    } else {
+        "lan-mouse-custom_9.0.0_amd64.deb"
+    };
+
+    fn download(name: &str) -> String {
+        format!("/{REPO}/releases/download/v9.0.0/{name}")
+    }
+
+    /// Release v9.0.0 on a stand-in GitHub with this installer and
+    /// checksums file, as the API lists it.
+    fn publish(installer: &[u8], sums: String, cut: bool) -> Result<Release, String> {
+        let pages = vec![
+            (download(INSTALLER), 200, installer.to_vec()),
+            (download("SHA256SUMS.txt"), 200, sums.into_bytes()),
+        ];
+        let downloads = serve(pages, cut);
+        let asset = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": format!("{downloads}{}", download(name)),
+                "size": installer.len(),
+            })
+        };
+        let entry = |tag: &str, draft: bool| {
+            serde_json::json!({
+                "tag_name": tag, "prerelease": false, "draft": draft,
+                "published_at": "2026-12-01T10:00:00Z", "html_url": format!("page of {tag}"),
+                "assets": [asset(INSTALLER), asset("SHA256SUMS.txt")],
+            })
+        };
+        let list = serde_json::json!([entry("v9.9.9", true), entry("v9.0.0", false)]);
+        let api = serve(
+            vec![(
+                format!("/repos/{REPO}/releases"),
+                200,
+                list.to_string().into_bytes(),
+            )],
+            false,
+        );
+        let releases = fetch_releases_from(&Source {
+            api,
+            downloads: downloads.clone(),
+        })?;
+        SERVER.set(downloads);
+        choose(&releases, &build(), false).ok_or("nothing offered".into())
+    }
+
+    fn sums_of(installer: &[u8]) -> String {
+        let hash: String = Sha256::digest(installer)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("{}  other.zip\n{hash}  {INSTALLER}\n", "0".repeat(64))
+    }
+
+    /// The whole way: the list, the newest official release (a draft is not
+    /// one), its installer whole on disk, and opened.
+    #[test]
+    fn an_update_is_found_downloaded_checked_and_opened() {
+        let installer = vec![7u8; 300_000];
+        let release = publish(&installer, sums_of(&installer), false).expect("offer");
+        assert_eq!(release.tag, "v9.0.0");
+        let path = install(&release).expect("installed");
+        assert_eq!(std::fs::read(&path).expect("the file"), installer);
+        assert_eq!(OPENED.take(), [path.to_string_lossy()]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Whatever is wrong with the download, nothing is opened.
+    #[test]
+    fn a_bad_download_is_never_opened() {
+        let good = vec![7u8; 300_000];
+        let cases = [
+            (sums_of(b"another file"), false, "does not match"),
+            (String::new(), false, "missing from the checksums"),
+            (sums_of(&good), true, ""),
+        ];
+        for (sums, cut, why) in cases {
+            let release = publish(&good, sums, cut).expect("offer");
+            let error = install(&release).expect_err("installed");
+            assert!(error.contains(why), "{error}");
+        }
+
+        let mut release = publish(&good, sums_of(&good), false).expect("offer");
+        let mut elsewhere = release.clone();
+        elsewhere.assets[0].url = "https://example.com/setup".into();
+        let error = install(&elsewhere).expect_err("installed");
+        assert!(error.contains("not from the project"), "{error}");
+
+        let mut huge = release.clone();
+        huge.assets[0].size = MAX_DOWNLOAD + 1;
+        assert!(install(&huge).is_err());
+
+        release.assets.pop();
+        assert!(
+            install(&release)
+                .expect_err("installed")
+                .contains("checksums")
+        );
+        release.assets.clear();
+        assert!(
+            install(&release)
+                .expect_err("installed")
+                .contains("no installer")
+        );
+        assert!(OPENED.take().is_empty());
+    }
+
+    /// GitHub out of reach, refusing (rate limit) or answering nonsense is an
+    /// error to show, not "you are on the newest version".
+    #[test]
+    fn a_failed_check_is_an_error() {
+        let page = format!("/repos/{REPO}/releases");
+        for (status, body) in [(403, "[]"), (500, ""), (200, "<html>"), (200, "{}")] {
+            serve(vec![(page.clone(), status, body.into())], false);
+            assert!(fetch_releases().is_err(), "{status} {body}");
+        }
+        SERVER.set("http://127.0.0.1:9".into());
+        assert!(fetch_releases().is_err());
+    }
 
     fn build() -> Build {
         Build {
@@ -455,7 +667,7 @@ mod tests {
     #[test]
     #[ignore]
     fn fetches_the_real_releases() {
-        let releases = fetch_releases().expect("GitHub answers");
+        let releases = fetch_releases_from(&Source::github()).expect("GitHub answers");
         for r in &releases {
             println!(
                 "{} prerelease={} published={} installer={:?}",
@@ -478,13 +690,12 @@ mod tests {
 
     #[test]
     fn only_this_projects_release_files_are_trusted() {
-        assert!(trusted(
+        let github = Source::github();
+        assert!(github.trusts(
             "https://github.com/gabriel-07a/lan-mouse-custom/releases/download/v0.2.23/x.exe"
         ));
-        assert!(!trusted(
-            "https://github.com/someone/else/releases/download/v1/x.exe"
-        ));
-        assert!(!trusted(
+        assert!(!github.trusts("https://github.com/someone/else/releases/download/v1/x.exe"));
+        assert!(!github.trusts(
             "http://github.com/gabriel-07a/lan-mouse-custom/releases/download/v0.2.23/x.exe"
         ));
     }
