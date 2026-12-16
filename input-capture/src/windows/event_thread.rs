@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_NUMLOCK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL, VK_NUMLOCK};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT,
     RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE,
@@ -1215,12 +1215,18 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     }
 
     /* convert to key event */
-    let Some(key_event) = to_key_event(wparam, lparam) else {
-        return LRESULT(1);
-    };
+    if let Some(key_event) = to_key_event(wparam, lparam) {
+        if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
+            log::warn!("e: {e}");
+        }
+    }
 
-    if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
-        log::warn!("e: {e}");
+    // A key that went down before the capture began (Ctrl held while crossing
+    // the edge, the Ctrl that Windows adds to AltGr): Windows has it down and
+    // must see it come up, or it stays pressed on this machine. Keys pressed
+    // during the capture never reached Windows, so it does not have them down.
+    if is_key_release(wparam.0 as u32) && windows_has_down(keyboard_low_level.vkCode) {
+        return unsafe { CallNextHookEx(None, ncode, wparam, lparam) };
     }
 
     /* don't pass event to applications */
@@ -1493,6 +1499,16 @@ fn update_clients(request: ClientUpdate) {
             }
         }
     }
+}
+
+fn is_key_release(message: u32) -> bool {
+    matches!(message, WM_KEYUP | WM_SYSKEYUP)
+}
+
+/// Whether Windows has the key down. Inside the hook this does not include the
+/// event being handled.
+fn windows_has_down(vk_code: u32) -> bool {
+    (unsafe { GetAsyncKeyState(vk_code as i32) } as u16) & 0x8000 != 0
 }
 
 /// Whether a hooked key is a lock key lan-mouse itself injected.

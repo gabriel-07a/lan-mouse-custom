@@ -314,6 +314,90 @@ async fn an_injected_caps_lock_toggles_this_pc_while_it_drives_a_peer() {
         .await;
 }
 
+/// Whether Windows has the key down (virtual key code).
+fn windows_has_down(key: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    (unsafe { GetAsyncKeyState(i32::from(key)) } as u16) & 0x8000 != 0
+}
+
+/// Ctrl is held while the pointer crosses to the peer and let go over there:
+/// Windows saw it go down, so it must see it come up too, or Ctrl stays
+/// pressed on this PC. What is typed during the capture stays away from it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_held_across_the_edge_does_not_stay_down_on_this_pc() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_B, VK_LCONTROL};
+    const CTRL: u32 = scancode::Linux::KeyLeftCtrl as u32;
+    const KEY_B: u32 = scancode::Linux::KeyB as u32;
+    async fn key(emulation: &mut InputEmulation, key: u32, state: u8) {
+        let event = Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key,
+            state,
+        });
+        emulation.consume_untracked(event, 0).await.expect("key");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut emulation = InputEmulation::new(Some(EmulationBackend::Windows))
+                .await
+                .expect("emulation");
+            emulation.create(0).await;
+            let mut capture = InputCapture::new(Some(CaptureBackend::Windows))
+                .await
+                .expect("capture");
+            capture.create(0, Position::Left).await.expect("left");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            key(&mut emulation, CTRL, 1).await;
+            let held_before = windows_has_down(VK_LCONTROL.0);
+            assert!(capture.begin(0), "the Windows capture can start on request");
+            let begun = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(event) = capture.next().await {
+                    if event.is_ok_and(|(_, event)| event.is_begin()) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await;
+            key(&mut emulation, CTRL, 0).await;
+            let held_after = windows_has_down(VK_LCONTROL.0);
+            key(&mut emulation, KEY_B, 1).await;
+            let leaked = windows_has_down(VK_B.0);
+            key(&mut emulation, KEY_B, 0).await;
+
+            let mut captured = Vec::new();
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(300), capture.next()).await
+            {
+                if let Ok((
+                    _,
+                    CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })),
+                )) = event
+                {
+                    captured.push((key, state));
+                }
+            }
+            capture.release().await.expect("release");
+            capture.terminate().await.expect("terminate capture");
+            // whatever the outcome, the next tests start with Ctrl up
+            key(&mut emulation, CTRL, 0).await;
+            emulation.terminate().await;
+
+            assert_eq!(begun, Ok(true), "the capture did not start");
+            assert!(held_before, "the injected Ctrl did not reach Windows");
+            assert!(!held_after, "Ctrl stayed pressed on this PC");
+            assert!(!leaked, "a key typed for the peer reached this PC");
+            assert_eq!(
+                captured,
+                [(CTRL, 0), (KEY_B, 1), (KEY_B, 0)],
+                "the peer gets all of it"
+            );
+        })
+        .await;
+}
+
 /// Note a measurement where a CI run shows it (the job summary on GitHub
 /// Actions; stderr otherwise, which the harness only prints on failure).
 fn report(line: &str) {
