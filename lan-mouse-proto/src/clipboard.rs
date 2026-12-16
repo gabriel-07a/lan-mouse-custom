@@ -327,6 +327,36 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
 
+    /// What the log says about a frame, never its contents.
+    #[test]
+    fn frames_are_described_without_their_contents() {
+        let chunk = ClipboardFrame::Chunk {
+            serial: 7,
+            mime: MIME_TEXT,
+            offset: 2,
+            total: 9,
+            data: b"secret".to_vec(),
+        };
+        assert_eq!(
+            chunk.to_string(),
+            "ClipboardChunk(serial=7, mime=1, 2/9, 6 bytes)"
+        );
+        assert_eq!(
+            offer().to_string(),
+            "ClipboardOffer(serial=7, items=3, hash=abab..)"
+        );
+        assert_eq!(
+            ClipboardFrame::Cancel { serial: 7 }.to_string(),
+            "ClipboardCancel(serial=7)"
+        );
+    }
+
+    /// Receivers size their buffers with it.
+    #[test]
+    fn the_largest_frame_is_a_full_chunk_with_its_header() {
+        assert_eq!(MAX_CLIPBOARD_FRAME, 1040);
+    }
+
     fn offer() -> ClipboardFrame {
         ClipboardFrame::Offer {
             serial: 7,

@@ -895,6 +895,25 @@ encode_impl!(encode_f64, f64);
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_log_byte_starts_a_log_frame() {
+        assert!(log_frames::is_log_frame(0xC0));
+        for other in [0, crate::clipboard::FRAME_OFFER, 0xBF, 0xC1, 0xFF] {
+            assert!(!log_frames::is_log_frame(other), "{other:#x}");
+        }
+    }
+
+    #[test]
+    fn app_versions_are_read_and_shown() {
+        let version = AppVersion::new(1, 20, 3);
+        assert_eq!(AppVersion::parse("1.20.3"), Some(version));
+        assert_eq!(AppVersion::parse("1.20.3-beta.1"), Some(version));
+        assert_eq!(version.to_string(), "1.20.3");
+        for malformed in ["", "1", "1.2", "1.2.x", "v1.2.3", "1.2.70000"] {
+            assert_eq!(AppVersion::parse(malformed), None, "{malformed:?}");
+        }
+    }
+
     fn encode(event: ProtoEvent) -> Vec<u8> {
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
         buf[..len].to_vec()
