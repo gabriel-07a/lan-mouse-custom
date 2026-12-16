@@ -230,15 +230,23 @@ fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), Error> {
     } else {
         12 // red, green and blue masks
     };
-    let pixel_offset = header_size + masks_size + palette_entries * 4;
-    if pixel_offset > dib.len() {
-        return Err(Error::Backend("DIB pixel data out of bounds".into()));
-    }
-    let pixels = &dib[pixel_offset..];
     let stride = (width as usize * bit_count as usize).div_ceil(32) * 4;
     let image_size = stride
         .checked_mul(height as usize)
         .ok_or_else(|| Error::Backend("DIB is too large".into()))?;
+    let mut pixel_offset = header_size + masks_size + palette_entries * 4;
+    if pixel_offset > dib.len() {
+        return Err(Error::Backend("DIB pixel data out of bounds".into()));
+    }
+    // The CF_DIBV5 Windows makes itself out of another application's bitmap
+    // has the masks a second time, between the header and the pixels.
+    if masks_in_header
+        && dib.len() - pixel_offset >= image_size + 12
+        && dib[pixel_offset..pixel_offset + 12] == dib[40..52]
+    {
+        pixel_offset += 12;
+    }
+    let pixels = &dib[pixel_offset..];
     if pixels.len() < image_size {
         return Err(Error::Backend("truncated DIB pixel data".into()));
     }
@@ -401,6 +409,29 @@ mod tests {
         assert_eq!(rgba[4..8], [0, 255, 0, 255]);
         assert_eq!(rgba[8..12], [0, 0, 255, 255]);
         assert_eq!(rgba[12..16], [255, 255, 255, 255]);
+    }
+
+    /// As Windows hands over an image another program copied as a bitmap.
+    #[test]
+    fn masks_repeated_after_a_v5_header_are_not_pixels() {
+        let masks = [0x00ff_0000u32, 0xff00, 0xff]
+            .map(u32::to_le_bytes)
+            .concat();
+        let mut dib = vec![0; 124];
+        dib[0] = 124;
+        dib[4] = 2; // width
+        dib[8] = 1; // height
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[16] = BI_BITFIELDS as u8;
+        dib[40..52].copy_from_slice(&masks);
+        let pixels = [10, 20, 30, 0, 40, 50, 60, 0]; // BGRX
+        let expected = vec![30, 20, 10, 255, 60, 50, 40, 255];
+
+        let plain = [&dib[..], &pixels].concat();
+        assert_eq!(dib_to_rgba(&plain).expect("dib").2, expected);
+        let repeated = [&dib[..], &masks, &pixels].concat();
+        assert_eq!(dib_to_rgba(&repeated).expect("dib").2, expected);
     }
 
     #[test]

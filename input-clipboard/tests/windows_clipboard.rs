@@ -6,7 +6,6 @@
 #![cfg(windows)]
 
 use std::{
-    future::Future,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -75,29 +74,24 @@ impl App {
 /// Only one listener fits in a process, and there is one clipboard.
 static CLIPBOARD: Mutex<Option<WindowsClipboard>> = Mutex::new(None);
 
-fn with_windows<F: Future<Output = WindowsClipboard>>(
-    name: &str,
-    test: impl FnOnce(WindowsClipboard, App) -> F,
-) {
+fn with_windows(name: &str, test: impl AsyncFnOnce(&mut WindowsClipboard, App)) {
     if std::env::var_os("LAN_MOUSE_TEST_CLIPBOARD").is_none() {
         eprintln!("skipped: set LAN_MOUSE_TEST_CLIPBOARD=1 (replaces what is copied)");
         return;
     }
-    let mut shared = CLIPBOARD.lock().expect("an earlier test failed");
+    let mut shared = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("lan-mouse-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("dir");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");
-    let mut clipboard = shared
-        .take()
-        .unwrap_or_else(|| WindowsClipboard::new().expect("clipboard"));
+    let clipboard = shared.get_or_insert_with(|| WindowsClipboard::new().expect("clipboard"));
     let app = App { dir: dir.clone() };
-    *shared = Some(runtime.block_on(async {
-        silence(&mut clipboard).await;
+    runtime.block_on(async {
+        silence(clipboard).await;
         test(clipboard, app).await
-    }));
+    });
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -143,15 +137,14 @@ fn copied(text: &str) -> ClipboardSnapshot {
 
 #[test]
 fn text_crosses_both_ways_with_its_accents_and_lines() {
-    with_windows("text", |mut clipboard, app| async move {
+    with_windows("text", async |clipboard, app| {
         app.copy_text(&format!("{ACCENTS}\r\nline 2\r\n\r\n"));
         let lines = format!("{ACCENTS}\nline 2\n\n");
-        assert_eq!(text(&next(&mut clipboard).await), Some(lines.as_str()));
+        assert_eq!(text(&next(clipboard).await), Some(lines.as_str()));
 
         let from_peer = format!("de volta: {ACCENTS}\nfim");
         clipboard.write(&copied(&from_peer)).await.expect("write");
         assert_eq!(app.paste_text(), from_peer.replace('\n', "\r\n"));
-        clipboard
     });
 }
 
@@ -159,25 +152,24 @@ fn text_crosses_both_ways_with_its_accents_and_lines() {
 /// one does.
 #[test]
 fn what_the_peer_sent_is_not_a_copy_of_this_pc() {
-    with_windows("echo", |mut clipboard, app| async move {
+    with_windows("echo", async |clipboard, app| {
         for round in 0..5 {
             let snapshot = ClipboardSnapshot::from_items([
                 (Format::Text, format!("peer {round}").into_bytes()),
                 (Format::Html, format!("<b>peer {round}</b>").into_bytes()),
             ]);
             clipboard.write(&snapshot).await.expect("write");
-            let echo = silence(&mut clipboard).await;
+            let echo = silence(clipboard).await;
             assert!(echo.is_empty(), "round {round}: {echo:?}");
         }
         app.copy_text("mine");
-        assert_eq!(text(&next(&mut clipboard).await), Some("mine"));
-        clipboard
+        assert_eq!(text(&next(clipboard).await), Some("mine"));
     });
 }
 
 #[test]
 fn formatted_text_crosses_both_ways() {
-    with_windows("html", |mut clipboard, app| async move {
+    with_windows("html", async |clipboard, app| {
         // As a browser does: byte offsets into the UTF-8 text.
         let fragment = format!("<b>{ACCENTS}</b>");
         let before = "<html><body><!--StartFragment-->";
@@ -198,7 +190,7 @@ fn formatted_text_crosses_both_ways() {
              $data.SetData('HTML Format', $html)\n\
              $clip::SetDataObject($data, $true)",
         );
-        let snapshot = next(&mut clipboard).await;
+        let snapshot = next(clipboard).await;
         assert_eq!(text(&snapshot), Some("plain"));
         let html = snapshot.get(Format::Html).expect("HTML");
         assert_eq!(String::from_utf8_lossy(html), fragment);
@@ -211,20 +203,19 @@ fn formatted_text_crosses_both_ways() {
         let pasted = app.run("$clip::GetText('Html')");
         assert!(pasted.contains(&fragment), "{pasted}");
         assert_eq!(app.paste_text(), "from the peer");
-        clipboard
     });
 }
 
 #[test]
 fn an_image_crosses_both_ways_with_its_colors() {
-    with_windows("image", |mut clipboard, app| async move {
+    with_windows("image", async |clipboard, app| {
         app.run(
             "$image = New-Object Drawing.Bitmap 3, 2\n\
              foreach ($x in 0..2) { foreach ($y in 0..1) {\n\
                $image.SetPixel($x, $y, [Drawing.Color]::FromArgb(255, 80 * $x, 200 * $y, 9)) } }\n\
              $clip::SetImage($image)",
         );
-        let snapshot = next(&mut clipboard).await;
+        let snapshot = next(clipboard).await;
         let png = snapshot.get(Format::Png).expect("an image");
         let (width, height, rgba) = dib::png_to_rgba(png).expect("PNG");
         assert_eq!((width, height), (3, 2));
@@ -248,13 +239,12 @@ fn an_image_crosses_both_ways_with_its_colors() {
             .map(|p| format!("{} {} {}", p[0], p[1], p[2]))
             .collect();
         assert_eq!(pixels.trim(), expected.join(","));
-        clipboard
     });
 }
 
 #[test]
 fn copied_files_cross_both_ways() {
-    with_windows("files", |mut clipboard, app| async move {
+    with_windows("files", async |clipboard, app| {
         let names = ["um arquivo.txt", "ação.txt"];
         let paths: Vec<PathBuf> = names.iter().map(|name| app.path(name)).collect();
         for path in &paths {
@@ -265,7 +255,7 @@ fn copied_files_cross_both_ways() {
              foreach ($n in 'um arquivo.txt', 'ação.txt') { [void]$list.Add(\"$PWD\\$n\") }\n\
              $clip::SetFileDropList($list)",
         );
-        let snapshot = next(&mut clipboard).await;
+        let snapshot = next(clipboard).await;
         let item = snapshot.get(Format::Files).expect("files");
         let got = files::local_paths(item);
         assert_eq!(got.len(), 2, "{got:?}");
@@ -278,23 +268,21 @@ fn copied_files_cross_both_ways() {
         clipboard.write(&one).await.expect("write");
         let pasted = app.run("$clip::GetFileDropList()");
         assert_eq!(pasted.trim(), paths[1].to_str().expect("UTF-8"));
-        clipboard
     });
 }
 
 #[test]
 fn a_large_text_crosses_whole() {
-    with_windows("large", |mut clipboard, app| async move {
+    with_windows("large", async |clipboard, app| {
         let long: String = (0..60_000)
             .map(|n| format!("linha {n} é longa\n"))
             .collect();
         app.copy_text(&long.replace('\n', "\r\n"));
-        assert!(text(&next(&mut clipboard).await) == Some(long.as_str()));
+        assert!(text(&next(clipboard).await) == Some(long.as_str()));
 
         let back = format!("{long}fim");
         clipboard.write(&copied(&back)).await.expect("write");
         assert!(app.paste_text() == back.replace('\n', "\r\n"));
-        clipboard
     });
 }
 
@@ -302,7 +290,7 @@ fn a_large_text_crosses_whole() {
 /// a change nor when a PC connects later and gets what is copied.
 #[test]
 fn a_password_is_never_shared() {
-    with_windows("password", |mut clipboard, app| async move {
+    with_windows("password", async |clipboard, app| {
         for mark in [
             "'ExcludeClipboardContentFromMonitorProcessing', (New-Object IO.MemoryStream(,[byte[]](1)))",
             "'CanIncludeInClipboardHistory', (New-Object IO.MemoryStream(,[byte[]](0,0,0,0)))",
@@ -311,15 +299,14 @@ fn a_password_is_never_shared() {
             app.run(&format!(
                 "$data.SetText('hunter2')\n$data.SetData({mark})\n$clip::SetDataObject($data, $true)"
             ));
-            for change in silence(&mut clipboard).await {
+            for change in silence(clipboard).await {
                 assert!(change.is_empty(), "{mark}: {change:?}");
             }
             let now = clipboard.read().await.expect("read");
             assert!(now.is_empty(), "{mark}: {now:?}");
             app.copy_text("no secret");
-            assert_eq!(text(&next(&mut clipboard).await), Some("no secret"));
+            assert_eq!(text(&next(clipboard).await), Some("no secret"));
         }
-        clipboard
     });
 }
 
@@ -327,7 +314,7 @@ fn a_password_is_never_shared() {
 /// only delays it, and one that keeps it longer does not break later copies.
 #[test]
 fn another_program_holding_the_clipboard_only_delays_the_copy() {
-    with_windows("held", |mut clipboard, app| async move {
+    with_windows("held", async |clipboard, app| {
         for (hold_ms, arrives) in [(500, true), (3000, false)] {
             let open = app.path("open");
             let _ = std::fs::remove_file(&open);
@@ -348,7 +335,7 @@ fn another_program_holding_the_clipboard_only_delays_the_copy() {
             }
             if arrives {
                 let expected = format!("held {hold_ms}");
-                assert_eq!(text(&next(&mut clipboard).await), Some(expected.as_str()));
+                assert_eq!(text(&next(clipboard).await), Some(expected.as_str()));
             } else {
                 let start = Instant::now();
                 assert!(clipboard.write(&copied("peer")).await.is_err());
@@ -356,11 +343,10 @@ fn another_program_holding_the_clipboard_only_delays_the_copy() {
             }
             assert!(holder.wait().expect("wait").success());
         }
-        silence(&mut clipboard).await;
+        silence(clipboard).await;
         app.copy_text("after");
-        assert_eq!(text(&next(&mut clipboard).await), Some("after"));
+        assert_eq!(text(&next(clipboard).await), Some("after"));
         clipboard.write(&copied("peer")).await.expect("write");
         assert_eq!(app.paste_text(), "peer");
-        clipboard
     });
 }
