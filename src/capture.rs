@@ -645,6 +645,8 @@ struct CaptureTask {
     drag_released: std::collections::HashSet<u32>,
     /// an edge whose barrier is away while a drag holds at it
     held_drag: Option<(CaptureHandle, Position)>,
+    /// key and button releases to send to the peer again
+    release_repeats: crate::release_repeat::ReleaseRepeats,
     /// Whether a local take-back request was already surfaced for the current
     /// remote-driving session. The service retries a `request_handoff` until
     /// the peer confirms, so one request per session is enough; repeated
@@ -710,6 +712,7 @@ impl CaptureTask {
             drag_across: Default::default(),
             drag_released: Default::default(),
             held_drag: None,
+            release_repeats: Default::default(),
             enter_only_take_back_sent: false,
             grace: parts.grace,
             disconnected_since: None,
@@ -1162,6 +1165,9 @@ impl CaptureTask {
         stats_interval.tick().await;
 
         loop {
+            let release_due = self.release_repeats.next_due();
+            let release_pending = release_due.is_some();
+            let release_due = release_due.unwrap_or_else(Instant::now);
             tokio::select! {
                 _ = stats_interval.tick() => {
                     let (events_in, batches_out) = self.coalescer.counters();
@@ -1196,6 +1202,9 @@ impl CaptureTask {
                             self.release_capture(capture, None).await?;
                         }
                     }
+                },
+                _ = tokio::time::sleep_until(release_due.into()), if release_pending => {
+                    self.repeat_releases().await;
                 },
                 _ = drag_poll.tick(), if self.held_drag.is_some() => {
                     self.resume_held_drag(capture).await?;
@@ -1773,6 +1782,7 @@ impl CaptureTask {
         let guarded_receiver = self
             .conn
             .peer_supports(handle, lan_mouse_proto::capabilities::ENTRY_GUARDED);
+        self.release_repeats.clear();
         self.outgoing.begin(
             handle,
             event.begin_along(),
@@ -2046,8 +2056,11 @@ impl CaptureTask {
         // retransmit it once. Peers that deduplicate retransmissions (the same
         // builds that acknowledge `Enter`) drop the duplicate, so the second
         // datagram has no side effect; older peers would inject it twice.
-        let redundant_release =
-            is_release_event(&event) && self.conn.peer_supports_enter_ack(handle);
+        let dedupes = self.conn.peer_supports_enter_ack(handle);
+        let redundant_release = is_release_event(&event) && dedupes;
+        if let (ProtoEvent::Input(input), true) = (&event, dedupes) {
+            self.release_repeats.note(input, Instant::now());
+        }
         match self.conn.send_with_grace(event, handle, budget).await {
             Ok(()) => {
                 if is_begin {
@@ -2279,6 +2292,20 @@ impl CaptureTask {
         Ok(())
     }
 
+    /// Send the releases that are due again (see [`crate::release_repeat`]).
+    async fn repeat_releases(&mut self) {
+        let due = self.release_repeats.take_due(Instant::now());
+        let Some(handle) = self.outgoing.active() else {
+            self.release_repeats.clear();
+            return;
+        };
+        for event in due {
+            if let Err(e) = self.conn.send_now(ProtoEvent::Input(event), handle).await {
+                log::debug!("could not repeat a release to client {handle}: {e}");
+            }
+        }
+    }
+
     async fn release_capture(
         &mut self,
         capture: &mut InputCapture,
@@ -2311,6 +2338,7 @@ impl CaptureTask {
         // into another release.
         self.flush_motion_now().await;
         self.disconnected_since = None;
+        self.release_repeats.clear();
         let ended = self.outgoing.end();
 
         // If we have an active client, notify them we're leaving

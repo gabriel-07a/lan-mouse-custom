@@ -8,7 +8,7 @@ use std::time::Duration;
 use input_capture::Position;
 use tokio::task::LocalSet;
 
-use super::{Desk, Focus, Personality, metrics::outward, relay::Impairment};
+use super::{Desk, Focus, Personality, lock, metrics::outward, relay::Impairment};
 
 const KEY_A: u32 = 30;
 const BTN_LEFT: u32 = 0x110;
@@ -184,6 +184,62 @@ fn a_dropped_network_reconnects_by_itself() {
         desk.approach_edge("A", Position::Right, 0.5).await;
         desk.move_mouse_on("A", 60.0, 0.0).await;
         desk.wait_focus("B").await;
+    }));
+}
+
+/// A Wi-Fi hiccup of a few milliseconds swallows everything sent in it, also
+/// the two copies of a button release. The drag must still end over there:
+/// otherwise it holds the pointer at the edge and the person is stuck on the
+/// other PC until the next click.
+#[test]
+fn a_release_lost_in_a_burst_does_not_trap_the_pointer() {
+    let _ = env_logger::builder()
+        .is_test(true)
+        .parse_env(env_logger::Env::new().filter("LAN_MOUSE_LOG_LEVEL"))
+        .try_init();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(LocalSet::new().run_until(async {
+        let desk = Desk::builder()
+            .pc("A", 1536, 960)
+            .pc("B", 2560, 1440)
+            .place("B", Position::Right, "A")
+            .place("A", Position::Left, "B")
+            .personality("A", Personality::gnome())
+            .personality("B", Personality::windows())
+            .impaired(Impairment {
+                loss: 0.0,
+                jitter: Duration::ZERO,
+                duplicate: 0.0,
+            })
+            .start()
+            .await;
+        desk.approach_edge("A", Position::Right, 0.5).await;
+        desk.move_mouse_on("A", 200.0, 0.0).await;
+        desk.wait_focus("B").await;
+        desk.button_on("A", BTN_LEFT, 1).await;
+        lock(&desk.pc("A").screen).key_event(KEY_A, 1);
+        desk.wait_until("the drag runs on B", Duration::from_secs(5), |d| {
+            let state = d.pc("B").state();
+            state.app_buttons.contains(&BTN_LEFT) && state.app_keys.contains(&KEY_A)
+        })
+        .await;
+
+        desk.network_down(true);
+        desk.button_on("A", BTN_LEFT, 0).await;
+        lock(&desk.pc("A").screen).key_event(KEY_A, 0);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        desk.network_down(false);
+
+        desk.wait_until("B let go of both", Duration::from_secs(1), |d| {
+            let state = d.pc("B").state();
+            state.app_buttons.is_empty() && state.app_keys.is_empty()
+        })
+        .await;
+        desk.move_mouse_on("A", -900.0, 0.0).await;
+        desk.wait_focus("A").await;
     }));
 }
 

@@ -963,8 +963,6 @@ fn position_name(side: Position) -> &'static str {
     }
 }
 
-/// A free loopback UDP port. The listener binds it a moment later; the tiny
-/// race is acceptable for the simulator (the listener has no port-0 API).
 /// A UDP port for a simulated service, free right now.
 ///
 /// The port is only bound later by the service, so a port the OS handed out
@@ -977,7 +975,9 @@ fn free_udp_port() -> u16 {
     const FIRST: u16 = 20_000;
     const SPAN: u16 = 12_000;
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let start = (std::process::id() % u32::from(SPAN)) as u16;
+    // Test runners start one process per test: neighbouring pids must not
+    // try the same ports at the same moment.
+    let start = (u64::from(std::process::id()) * 61 % u64::from(SPAN)) as u16;
     for _ in 0..SPAN {
         let offset = start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % SPAN;
         let port = FIRST + offset;

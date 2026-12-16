@@ -33,6 +33,7 @@ mod net_tuning;
 #[cfg(test)]
 mod qa;
 mod recovery;
+mod release_repeat;
 mod reset;
 mod rotating_log;
 pub mod service;
