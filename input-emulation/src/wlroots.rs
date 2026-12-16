@@ -4,14 +4,15 @@ use super::{Emulation, error::WlrootsEmulationCreationError};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use std::collections::HashMap;
-use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::os::fd::{AsFd, FromRawFd as _, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wayland_client::WEnum;
 use wayland_client::backend::WaylandError;
 
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_keyboard::{self, KeymapFormat, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
@@ -98,15 +99,37 @@ impl WlrootsEmulation {
             emulate.queue.roundtrip(&mut emulate.state)?;
         }
         if emulate.state.keymap.is_none() {
-            log::warn!(
-                "compositor did not send a keyboard keymap; keyboard emulation may not work"
-            );
+            // No keyboard is attached to this PC. A key or modifier event on a
+            // virtual keyboard without a keymap is a protocol error, which ends
+            // the whole connection, the pointer included.
+            log::info!("the compositor has no keyboard, using a US keymap for the emulated one");
+            emulate.state.keymap = Some(default_keymap()?);
         }
         // let fd = unsafe { &File::from_raw_fd(emulate.state.keymap.unwrap().1.as_raw_fd()) };
         // let mmap = unsafe { MmapOptions::new().map_copy(fd).unwrap() };
         // log::debug!("{:?}", &mmap[..100]);
         Ok(emulate)
     }
+}
+
+/// A US keymap in the form `wl_keyboard.keymap` has: format, file, size.
+fn default_keymap() -> io::Result<(u32, OwnedFd, u32)> {
+    // the compositor resolves the includes (xkeyboard-config)
+    const KEYMAP: &[u8] = b"xkb_keymap {
+        xkb_keycodes { include \"evdev+aliases(qwerty)\" };
+        xkb_types { include \"complete\" };
+        xkb_compat { include \"complete\" };
+        xkb_symbols { include \"pc+us+inet(evdev)\" };
+    };\0";
+    let fd = unsafe { libc::memfd_create(c"lan-mouse-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: just created, and owned by nobody else
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(KEYMAP)?;
+    let format = u32::from(KeymapFormat::XkbV1);
+    Ok((format, file.into(), KEYMAP.len() as u32))
 }
 
 impl State {
@@ -120,8 +143,6 @@ impl State {
                 // TODO: use server side keymap
                 if let Some((format, fd, size)) = self.keymap.as_ref() {
                     keyboard.keymap(*format, fd.as_fd(), *size);
-                } else {
-                    log::warn!("compositor did not send a keymap; keyboard emulation may not work");
                 }
                 self.keyboard = Some(keyboard.clone());
                 keyboard
@@ -333,7 +354,10 @@ impl Dispatch<WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_keyboard::Event::Keymap { format, fd, size } = event {
-            state.keymap = Some((u32::from(format), fd, size));
+            // "no keymap" (a seat without a keyboard) is no use here
+            if format == WEnum::Value(KeymapFormat::XkbV1) {
+                state.keymap = Some((u32::from(format), fd, size));
+            }
         }
     }
 }
