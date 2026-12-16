@@ -1,7 +1,7 @@
 # Cobertura — baseline e ratchet
 
-Medido em 2026-12-15 (commit `aebed63`, job "coverage (Linux)") com
-`scripts/coverage.sh`: **83,7%** das linhas. O simulador e os testes em `src/`
+Medido em 2026-12-16, localmente, com
+`scripts/coverage.sh`: **86,6%** das linhas. O simulador e os testes em `src/`
 entram na conta. O mínimo exigido pelo CI está em `.github/coverage-floor`.
 
 ## Módulos (lines)
@@ -17,11 +17,11 @@ entram na conta. O mínimo exigido pelo CI está em `.github/coverage-floor`.
 | `src/capture.rs` | 92,7% | task principal |
 | `src/wired/nm_direct.rs` | 91,7% | cabo direto, com um NetworkManager de mentira |
 | `src/emulation.rs` | 88,8% | task principal |
-| `src/service.rs` | 77,4% | orquestração, pelo simulador de mesa |
-| `src/discovery.rs` | 69,1% | falta a descoberta pelo cabo em uma rede real |
-| `src/doctor.rs` | 40,0% | diagnóstico do sistema |
-| `lan-mouse-cli/src/lib.rs` | 33,7% | comandos CLI |
-| `input-clipboard/src/portal.rs` | 53,3% | clipboard no GNOME |
+| `src/service.rs` | 82,6% | orquestração, pelo simulador de mesa |
+| `src/discovery.rs` | 79,8% | a busca na rede e o cabo rodam em `scripts/netns.sh`, fora desta conta |
+| `src/doctor.rs` | 86,0% | diagnóstico do sistema |
+| `lan-mouse-cli/src/lib.rs` | 85,6% | comandos CLI |
+| `input-clipboard/src/portal.rs` | 56,6% | clipboard no GNOME; o resto roda no GNOME headless, fora desta conta |
 | `input-clipboard/src/{x11,wayland}.rs` | 3% / 16% | rodam no job headless, fora desta conta |
 | `input-capture/src/{libei,layer_shell}.rs` | 39% / 7% | idem, em parte ([real-compositors.md](real-compositors.md)) |
 
