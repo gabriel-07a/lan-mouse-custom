@@ -356,8 +356,14 @@ the first input received from a peer.
 Each crossing coordinate on the wire (`EnterAt` / `LeaveAt` `along`) is a
 fraction of the *sender's* desktop edge (its bounding box over all monitors:
 0.0 = top/left, 1.0 = bottom/right). Passed through unchanged, leaving at the
-middle of one desktop enters at the middle of the other: the **proportional**
-mapping, the default.
+middle of one desktop enters at the middle of the other.
+
+- **Proportional mapping** (the default): once both layouts are known, the
+  capture maps the stretch of its edge covered by the monitors flush with that
+  side onto the peer's facing stretch, instead of passing the fraction through.
+  Bounding-box fractions alone would leave part of a desktop unreachable when
+  the facing monitor is shorter than the box (e.g. a 768 px monitor next to a
+  taller second monitor). Without both layouts the fraction passes through.
 
 - **Layout exchange**: peers that advertise `DISPLAY_LAYOUT` send their
   monitors every 3 s as `Display { generation, index, count, x, y, width,
@@ -374,7 +380,7 @@ mapping, the default.
   capture converts its own fraction to the peer's before sending `EnterAt`
   and the peer's `LeaveAt` fraction back to its own, so the peer needs no
   knowledge of the mapping. A crossing beyond the shared stretch enters at its
-  nearest end. Without both layouts the mapping falls back to proportional.
+  nearest end. Without both layouts the fraction passes through unchanged.
 - **Complementary placements**: when the user sets a position or mapping
   (`UpdatePosition` / `UpdateEdgeMapping`), the client is stamped with
   `placement_changed_at` (Unix ms) and the PC sends `Placement { pos,

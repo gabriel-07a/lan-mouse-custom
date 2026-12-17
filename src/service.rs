@@ -2217,7 +2217,7 @@ impl Service {
         let Some((config, state)) = self.client_manager.get_state(handle) else {
             return;
         };
-        let map = crate::edge_map::LiteralEdge::new(
+        let map = crate::edge_map::EdgeMap::new(
             config.edge_mapping,
             config.pos,
             &self.local_displays,

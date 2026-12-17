@@ -1,4 +1,4 @@
-//! Screen layout shared between peers and the literal edge mapping.
+//! Screen layout shared between peers and the edge mapping.
 //!
 //! Every crossing coordinate on the wire (`EnterAt` / `LeaveAt` `along`) is a
 //! fraction of the *sender's* desktop edge: 0.0 = top/left end of its bounding
@@ -6,7 +6,9 @@
 //! desktop enters at the middle of the other (the proportional mapping).
 //!
 //! The literal mapping places the peer's desktop pixel for pixel next to
-//! this one, at an offset the user picks in the screen layout. The capture
+//! this one, at an offset the user picks in the screen layout. Once both
+//! layouts are known, the proportional mapping spans the monitors that face
+//! each other rather than the whole bounding boxes. The capture
 //! side converts its own fraction into the peer's before sending `EnterAt`,
 //! and the peer's `LeaveAt` fraction back into its own, so the peer needs no
 //! knowledge of the mapping (and legacy peers keep working).
@@ -47,32 +49,75 @@ fn edge_length(displays: &[DisplayRect], pos: Position) -> Option<f64> {
     (length > 0).then_some(length as f64)
 }
 
-/// Pixel-for-pixel conversion between this desktop's edge fraction and the
-/// peer's.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LiteralEdge {
-    local_len: f64,
-    peer_len: f64,
-    offset: f64,
+/// The stretch of the desktop edge facing `pos` that monitors really cover,
+/// from the start of the bounding box: the monitors flush with that side of
+/// the box (the ones a crossing leaves or enters through), from the first
+/// one's start to the last one's end.
+fn facing_span(displays: &[DisplayRect], pos: Position) -> Option<(f64, f64)> {
+    let (left, top, width, height) = bounding_box(displays)?;
+    let (right, bottom) = (left + width, top + height);
+    let mut span: Option<(i64, i64)> = None;
+    for d in displays.iter().filter(|d| d.width > 0 && d.height > 0) {
+        let (x, y) = (i64::from(d.x), i64::from(d.y));
+        let (w, h) = (i64::from(d.width), i64::from(d.height));
+        let (touches, lo, hi) = match pos {
+            Position::Left => (x == left, y - top, y + h - top),
+            Position::Right => (x + w == right, y - top, y + h - top),
+            Position::Top => (y == top, x - left, x + w - left),
+            Position::Bottom => (y + h == bottom, x - left, x + w - left),
+        };
+        if touches {
+            span = Some(span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+        }
+    }
+    span.filter(|(lo, hi)| hi > lo)
+        .map(|(lo, hi)| (lo as f64, hi as f64))
 }
 
-impl LiteralEdge {
-    /// The conversion for a peer at `pos`, or `None` when the mapping is
-    /// proportional or a layout is unknown (the fraction then passes through
-    /// unchanged).
+/// Conversion between this desktop's edge fraction and the peer's.
+///
+/// Positions along the edge are pixels from the start of each bounding box
+/// (the basis of the fractions on the wire); the peer's pixel is
+/// `scale * ours + shift`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EdgeMap {
+    local_len: f64,
+    peer_len: f64,
+    scale: f64,
+    shift: f64,
+}
+
+impl EdgeMap {
+    /// The conversion for a peer at `pos`, or `None` when a layout is
+    /// unknown (the fraction then passes through unchanged).
+    ///
+    /// Literal: pixel for pixel, the peer's edge starting `offset` pixels
+    /// along ours. Proportional: the stretch of our edge that faces the peer
+    /// spans the whole stretch of its edge that faces us. Fractions of the
+    /// bounding boxes alone would not do: next to a taller monitor, only the
+    /// part of a desktop's box that is really screen is reachable.
     pub(crate) fn new(
         mapping: EdgeMapping,
         pos: Position,
         local: &[DisplayRect],
         peer: &[DisplayRect],
     ) -> Option<Self> {
-        let EdgeMapping::Literal { offset } = mapping else {
-            return None;
+        let local_len = edge_length(local, pos)?;
+        let peer_len = edge_length(peer, pos)?;
+        let (scale, shift) = match mapping {
+            EdgeMapping::Literal { offset } => (1.0, -f64::from(offset)),
+            EdgeMapping::Proportional => {
+                let (local_lo, local_hi) = facing_span(local, pos)?;
+                let (peer_lo, peer_hi) = facing_span(peer, pos.opposite())?;
+                let scale = (peer_hi - peer_lo) / (local_hi - local_lo);
+                (scale, peer_lo - scale * local_lo)
+            }
         };
         Some(Self {
-            local_len: edge_length(local, pos)?,
-            peer_len: edge_length(peer, pos)?,
-            offset: f64::from(offset),
+            local_len,
+            peer_len,
+            scale,
+            shift,
         })
     }
 
@@ -80,12 +125,12 @@ impl LiteralEdge {
     /// stretch enters at its nearest end.
     pub(crate) fn toward_peer(&self, along: f32) -> f32 {
         let pixel = f64::from(along.clamp(0.0, 1.0)) * self.local_len;
-        ((pixel - self.offset) / self.peer_len).clamp(0.0, 1.0) as f32
+        ((self.scale * pixel + self.shift) / self.peer_len).clamp(0.0, 1.0) as f32
     }
 
     /// The peer's exit fraction as ours.
     pub(crate) fn back_from_peer(&self, along: f32) -> f32 {
-        let pixel = self.offset + f64::from(along.clamp(0.0, 1.0)) * self.peer_len;
+        let pixel = (f64::from(along.clamp(0.0, 1.0)) * self.peer_len - self.shift) / self.scale;
         (pixel / self.local_len).clamp(0.0, 1.0) as f32
     }
 }
@@ -272,15 +317,49 @@ mod tests {
     }
 
     #[test]
-    fn proportional_or_unknown_layouts_pass_the_fraction_through() {
+    fn unknown_layouts_pass_the_fraction_through() {
         let desk = [rect(0, 0, 1920, 1080)];
-        assert_eq!(
-            LiteralEdge::new(EdgeMapping::Proportional, Position::Right, &desk, &desk),
-            None
-        );
-        let literal = EdgeMapping::Literal { offset: 0 };
-        assert_eq!(LiteralEdge::new(literal, Position::Right, &desk, &[]), None);
-        assert_eq!(LiteralEdge::new(literal, Position::Right, &[], &desk), None);
+        for mapping in [
+            EdgeMapping::Proportional,
+            EdgeMapping::Literal { offset: 0 },
+        ] {
+            assert_eq!(EdgeMap::new(mapping, Position::Right, &desk, &[]), None);
+            assert_eq!(EdgeMap::new(mapping, Position::Right, &[], &desk), None);
+        }
+    }
+
+    #[test]
+    fn proportional_mapping_of_whole_edges_keeps_the_fraction() {
+        let local = [rect(0, 0, 1536, 960)];
+        let peer = [rect(0, 0, 1920, 1080)];
+        let map = EdgeMap::new(EdgeMapping::Proportional, Position::Right, &local, &peer).unwrap();
+        for along in [0.0, 0.25, 0.5, 0.9, 1.0] {
+            assert!((map.toward_peer(along) - along).abs() < 1e-5);
+            assert!((map.back_from_peer(along) - along).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn proportional_mapping_spans_the_monitors_that_face_each_other() {
+        // A laptop with, to its right, a PC whose 768 px tall monitor faces
+        // it and whose 1080 px tall second monitor starts 150 px higher.
+        let local = [rect(0, 0, 1536, 960)];
+        let peer = [rect(0, 0, 1366, 768), rect(1366, -150, 1920, 1080)];
+        let map = EdgeMap::new(EdgeMapping::Proportional, Position::Right, &local, &peer).unwrap();
+        // The peer's box is 1080 tall from y -150; its facing monitor spans
+        // fractions 150/1080 to 918/1080, and our whole edge maps onto it.
+        let (top, bottom) = (150.0 / 1080.0, 918.0 / 1080.0);
+        assert!((map.toward_peer(0.0) - top).abs() < 1e-5);
+        assert!((map.toward_peer(1.0) - bottom).abs() < 1e-5);
+        assert!((map.toward_peer(0.5) - (top + bottom) / 2.0).abs() < 1e-5);
+        // Leaving the facing monitor at its ends comes back at our ends.
+        assert!(map.back_from_peer(top).abs() < 1e-5);
+        assert!((map.back_from_peer(bottom) - 1.0).abs() < 1e-5);
+        assert!((map.back_from_peer(0.5) - (0.5 - top) / (bottom - top)).abs() < 1e-4);
+        // Seen from the peer: its facing monitor spans our whole edge.
+        let back = EdgeMap::new(EdgeMapping::Proportional, Position::Left, &peer, &local).unwrap();
+        assert!(back.toward_peer(top).abs() < 1e-5);
+        assert!((back.toward_peer(bottom) - 1.0).abs() < 1e-5);
     }
 
     #[test]
@@ -289,7 +368,7 @@ mod tests {
         // 200 px below ours.
         let local = [rect(0, 0, 2560, 1440)];
         let peer = [rect(0, 0, 1920, 1080)];
-        let map = LiteralEdge::new(
+        let map = EdgeMap::new(
             EdgeMapping::Literal { offset: 200 },
             Position::Right,
             &local,
@@ -313,7 +392,7 @@ mod tests {
         // our left end.
         let local = [rect(0, 0, 1920, 1080)];
         let peer = [rect(-1920, 0, 1920, 1080), rect(0, 0, 1920, 1080)];
-        let map = LiteralEdge::new(
+        let map = EdgeMap::new(
             EdgeMapping::Literal { offset: -960 },
             Position::Bottom,
             &local,
@@ -382,8 +461,8 @@ mod tests {
         // The two literal maps describe the same pixels from both sides.
         let a = [rect(0, 0, 2560, 1440)];
         let b = [rect(0, 0, 1920, 1080)];
-        let from_a = LiteralEdge::new(placement.mapping, Position::Left, &a, &b).unwrap();
-        let from_b = LiteralEdge::new(mirrored.mapping, Position::Right, &b, &a).unwrap();
+        let from_a = EdgeMap::new(placement.mapping, Position::Left, &a, &b).unwrap();
+        let from_b = EdgeMap::new(mirrored.mapping, Position::Right, &b, &a).unwrap();
         let entering_b = from_a.toward_peer(900.0 / 1440.0);
         assert!((entering_b - 700.0 / 1080.0).abs() < 1e-4);
         assert!((from_b.toward_peer(entering_b) - 900.0 / 1440.0).abs() < 1e-4);

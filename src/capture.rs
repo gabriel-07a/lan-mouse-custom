@@ -238,9 +238,9 @@ enum CaptureRequest {
     /// send extension events (monitor layout, placement) to the client when
     /// it advertised the capability bit
     SendEvents(CaptureHandle, u32, Vec<ProtoEvent>),
-    /// pixel-for-pixel crossing conversion for the client (`None` =
-    /// proportional)
-    SetEdgeMap(CaptureHandle, Option<crate::edge_map::LiteralEdge>),
+    /// crossing conversion for the client (`None` = layouts unknown: the
+    /// fraction passes through)
+    SetEdgeMap(CaptureHandle, Option<crate::edge_map::EdgeMap>),
     /// do not forward lock keys until the given instant (a lock key was just
     /// injected locally)
     SuppressLockKeys(Instant),
@@ -405,12 +405,12 @@ impl Capture {
             .unwrap_or_default();
     }
 
-    /// Convert crossing coordinates for `handle` pixel for pixel (`None`:
-    /// pass them through, the proportional mapping).
+    /// Convert crossing coordinates for `handle` (`None`: the layouts are
+    /// unknown, pass them through).
     pub(crate) fn set_edge_map(
         &self,
         handle: CaptureHandle,
-        map: Option<crate::edge_map::LiteralEdge>,
+        map: Option<crate::edge_map::EdgeMap>,
     ) {
         self.request_tx
             .send(CaptureRequest::SetEdgeMap(handle, map))
@@ -624,8 +624,8 @@ struct CaptureTask {
     handoff_window: Option<ControllerWindow>,
     /// per-client motion scale (1.0 = unchanged)
     sensitivity: HashMap<CaptureHandle, f64>,
-    /// literal crossing conversions; clients without one are proportional
-    edge_maps: HashMap<CaptureHandle, crate::edge_map::LiteralEdge>,
+    /// crossing conversions; clients without one pass the fraction through
+    edge_maps: HashMap<CaptureHandle, crate::edge_map::EdgeMap>,
     /// capabilities allowed in the outgoing direction, per client
     outgoing_caps: HashMap<CaptureHandle, lan_mouse_ipc::Capabilities>,
     /// lock keys are not forwarded before this instant (see
@@ -979,7 +979,7 @@ impl CaptureTask {
         }
     }
 
-    fn set_edge_map(&mut self, handle: CaptureHandle, map: Option<crate::edge_map::LiteralEdge>) {
+    fn set_edge_map(&mut self, handle: CaptureHandle, map: Option<crate::edge_map::EdgeMap>) {
         match map {
             Some(map) => self.edge_maps.insert(handle, map),
             None => self.edge_maps.remove(&handle),
@@ -2748,7 +2748,7 @@ mod capture_handle_tests {
             height,
         };
         // 1440 px tall here, a 1080 px tall peer whose top is 200 px lower.
-        let map = crate::edge_map::LiteralEdge::new(
+        let map = crate::edge_map::EdgeMap::new(
             EdgeMapping::Literal { offset: 200 },
             lan_mouse_ipc::Position::Right,
             &[rect(2560, 1440)],
@@ -2764,7 +2764,7 @@ mod capture_handle_tests {
             ProtoEvent::EnterAt { along, .. } => assert!((along - 0.5).abs() < 1e-4, "{along}"),
             other => panic!("expected EnterAt, got {other:?}"),
         }
-        // Back to proportional: the fraction goes out unchanged.
+        // No map (a layout unknown): the fraction goes out unchanged.
         task.set_edge_map(handle, None);
         match task.enter_event(handle, ProtoPosition::Left) {
             ProtoEvent::EnterAt { along, .. } => assert_eq!(along, 740.0 / 1440.0),

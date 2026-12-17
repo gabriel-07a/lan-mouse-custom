@@ -243,7 +243,9 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   PC e do outro, no tamanho real. Arraste o outro PC para o lado onde ele fica;
   ele gruda na borda mais próxima.
 - **Proporcional** (o padrão, como sempre foi): saindo no meio desta borda, o
-  cursor entra no meio da outra tela, seja qual for o tamanho delas.
+  cursor entra no meio da outra tela, seja qual for o tamanho delas. Conta só
+  o trecho da borda coberto pelos monitores que ficam de frente para o outro
+  PC: o topo dessa borda leva ao topo da outra, a base à base.
 - **Literal**: as telas se encontram exatamente como no desenho, pixel por
   pixel. Arraste o outro PC ao longo da borda para escolher onde; o trecho
   verde é por onde o cursor passa, e além das pontas ele entra na ponta mais
