@@ -22,7 +22,9 @@ mod connect_async;
 mod listen;
 pub mod service_files;
 
-pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, try_connect};
+pub use connect::{
+    FrontendEventReader, FrontendRequestWriter, connect, shutdown_service_and_wait, try_connect,
+};
 #[cfg(unix)]
 pub use connect_async::connect_async_at;
 pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};

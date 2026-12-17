@@ -391,7 +391,9 @@ fn windows_installer_performs_a_reversible_clean_install_and_uninstall() {
         init.find("Call RememberRunningLanMouse") < init.find("!insertmacro StopLanMouse"),
         "remember the running Lan Mouse before stopping it"
     );
-    let success = &script[script.find("Function .onInstSuccess").expect(".onInstSuccess")..];
+    let success = &script[script
+        .find("Function .onInstSuccess")
+        .expect(".onInstSuccess")..];
     assert!(
         success[..success.find("FunctionEnd").unwrap()].contains("Call RelaunchLanMouse"),
         "start Lan Mouse again after a successful install"

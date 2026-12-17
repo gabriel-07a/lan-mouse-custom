@@ -93,6 +93,52 @@ pub fn connect() -> Result<(FrontendEventReader, FrontendRequestWriter), Connect
     make_connection(rx)
 }
 
+/// Ask the running service to shut down and wait until it is gone, at most
+/// `timeout`. Returns `true` when no service answers any more.
+///
+/// For an explicit Quit: the service may have been started by systemd, a
+/// logon task or an earlier launch whose window was only closed, so stopping
+/// the launcher's own child is not enough. The request is written on a fresh
+/// connection and synchronously, so it cannot die in a queue when the
+/// frontend exits right after.
+pub fn shutdown_service_and_wait(timeout: Duration) -> bool {
+    shutdown_and_wait(
+        || {
+            let (_reader, mut writer) = try_connect().ok()?;
+            Some(writer.request(FrontendRequest::Shutdown))
+        },
+        crate::is_service_running,
+        timeout,
+        Duration::from_millis(50),
+    )
+}
+
+/// [`shutdown_service_and_wait`] with its service access injected. `send`
+/// returns `None` when no service answered.
+fn shutdown_and_wait(
+    send: impl FnOnce() -> Option<io::Result<()>>,
+    mut running: impl FnMut() -> bool,
+    timeout: Duration,
+    poll: Duration,
+) -> bool {
+    match send() {
+        None => return true,
+        Some(Err(e)) => log::warn!("could not ask the service to shut down: {e}"),
+        Some(Ok(())) => log::info!("asked the service to shut down"),
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !running() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            log::warn!("the service is still running {timeout:?} after the shutdown request");
+            return false;
+        }
+        thread::sleep(poll);
+    }
+}
+
 /// Retry `attempt` with capped exponential backoff until it succeeds or
 /// `timeout` elapses, then report [`ConnectionError::Timeout`].
 fn retry_until<T>(
@@ -200,6 +246,45 @@ fn exponential_back_off(duration: &mut Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_quit_waits_until_the_service_is_gone() {
+        use std::cell::Cell;
+        let poll = Duration::from_millis(1);
+        // Nothing running: nothing to wait for.
+        assert!(super::shutdown_and_wait(
+            || None,
+            || panic!("no service, no probe"),
+            Duration::from_secs(1),
+            poll
+        ));
+        // The service exits a few probes after the request.
+        let sent = Cell::new(false);
+        let probes = Cell::new(0);
+        assert!(super::shutdown_and_wait(
+            || {
+                sent.set(true);
+                Some(Ok(()))
+            },
+            || {
+                assert!(sent.get(), "the request goes out before waiting");
+                probes.set(probes.get() + 1);
+                probes.get() < 3
+            },
+            Duration::from_secs(5),
+            poll
+        ));
+        assert_eq!(probes.get(), 3);
+        // A service that never exits is given up on after the timeout.
+        let started = Instant::now();
+        assert!(!super::shutdown_and_wait(
+            || Some(Ok(())),
+            || true,
+            Duration::from_millis(30),
+            poll
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(30));
+    }
     use super::*;
 
     #[test]

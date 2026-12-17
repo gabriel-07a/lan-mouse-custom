@@ -159,6 +159,32 @@ impl Pc {
         }
     }
 
+    /// Open Lan Mouse like its shortcut does (`lan-mouse` without arguments),
+    /// with `frontend` standing in for the window.
+    pub fn launch(&self, frontend: &std::path::Path) -> Output {
+        let output = self
+            .command()
+            .env("LAN_MOUSE_GPUI", frontend)
+            .output()
+            .expect("run lan-mouse");
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).expect("UTF-8");
+        Output {
+            ok: output.status.success(),
+            out: text(output.stdout),
+            err: text(output.stderr),
+        }
+    }
+
+    /// A stand-in window that exits at once with `code`.
+    pub fn frontend_exiting_with(&self, code: i32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.env.root().join(format!("frontend-{code}"));
+        std::fs::write(&path, format!("#!/bin/sh\nexit {code}\n")).expect("frontend");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("frontend mode");
+        path
+    }
+
     pub fn cli(&self, args: &[&str]) -> Output {
         self.run(&[&["cli"], args].concat())
     }

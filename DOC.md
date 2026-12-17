@@ -148,7 +148,13 @@ over IPC (Unix socket on Linux, loopback TCP on Windows).
   when the daemon it started exits, or no service answers on two checks in a
   row (e.g. Lan Mouse was reopened while the old service was still shutting
   down), it starts one, waiting 1 s, 2 s, … up to 30 s between attempts that
-  do not last. On Quit the launcher stops the daemon it started.
+  do not last.
+- **Quit stops every process, on every OS.** Quit (Settings or tray) asks
+  the service to shut down over the IPC on a fresh connection and waits for
+  it to go (window up to 5 s, launcher up to 3 s), so a service started by
+  systemd, a logon task or an earlier launch whose window was only closed
+  stops too; then the launcher stops and reaps its own daemon child. Closing
+  the window keeps the service and the connection running.
 
 ## Problems
 The general Idea is to have a bidirectional connection by default, meaning

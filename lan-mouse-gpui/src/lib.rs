@@ -54,6 +54,9 @@ fn set_ui_scale(scale: f32) {
 /// service (and the LAN connection) running, an explicit quit must stop it.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// How long an explicit quit waits for the service to exit.
+const QUIT_SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn request_quit() {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
 }
@@ -5399,7 +5402,12 @@ pub fn run(local_commit: [u8; 8]) -> Result<FrontendExit, GpuiError> {
     // destroyed. The window close must keep the service alive, so the two
     // cases are distinguished by the quit flag set by those explicit paths.
     if QUIT_REQUESTED.load(Ordering::SeqCst) {
-        log::info!("GPUI frontend quit requested; the launcher stops the service");
+        // The Shutdown queued by the Quit button can die with this process
+        // before its writer thread sends it, and the service may not belong to
+        // the launcher (systemd, a logon task, an earlier launch whose window
+        // was only closed): ask again, synchronously, and wait for it to go.
+        log::info!("GPUI frontend quit requested; stopping the service");
+        lan_mouse_ipc::shutdown_service_and_wait(QUIT_SERVICE_TIMEOUT);
         Ok(FrontendExit::Quit)
     } else {
         log::info!("GPUI window closed; keeping the service and the LAN connection running");

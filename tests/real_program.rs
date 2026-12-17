@@ -279,6 +279,36 @@ fn shutdown_stops_the_service_and_keeps_the_settings() {
     assert!(pc.ok(&["list"]).contains("sala"));
 }
 
+/// Quit in the window stops the service even when Lan Mouse did not start
+/// it (systemd, a logon task, an earlier launch whose window was only
+/// closed); closing the window leaves it running.
+#[test]
+fn quit_stops_a_service_lan_mouse_did_not_start() {
+    let mut pc = Pc::new("quit-foreign-service");
+    pc.start();
+    let closed = pc.launch(&pc.frontend_exiting_with(lan_mouse_ipc::FRONTEND_EXIT_KEEP_SERVICE));
+    assert!(closed.ok, "{}", closed.err);
+    pc.ok(&["list"]);
+
+    let quit = pc.launch(&pc.frontend_exiting_with(lan_mouse_ipc::FRONTEND_EXIT_QUIT));
+    assert!(quit.ok, "{}", quit.err);
+    let mut service = pc.service.take().expect("running");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = service.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the service survived Quit\n{}",
+            pc.log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{}", pc.log());
+    pc.refused(&["list"], "is the service running?");
+}
+
 /// A second service finds the first and leaves it alone.
 #[test]
 fn a_second_service_does_not_disturb_the_first() {

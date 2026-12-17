@@ -170,6 +170,12 @@ fn run() -> Result<(), LanMouseError> {
                         // reaped before this process exits. Cleanup is
                         // infallible and bounded: a stuck daemon must never
                         // hang the window close.
+                        if matches!(res, Ok(FrontendExit::Quit)) {
+                            // A quit stops the service whoever started it
+                            // (systemd, a logon task, an earlier launch whose
+                            // window was only closed), not just our child.
+                            lan_mouse_ipc::shutdown_service_and_wait(SERVICE_SHUTDOWN_GRACE);
+                        }
                         shutdown_service(service.as_mut());
                     }
                 }
