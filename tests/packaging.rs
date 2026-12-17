@@ -398,6 +398,23 @@ fn windows_installer_performs_a_reversible_clean_install_and_uninstall() {
         success[..success.find("FunctionEnd").unwrap()].contains("Call RelaunchLanMouse"),
         "start Lan Mouse again after a successful install"
     );
+    // FileOpen "a" starts at the beginning of the file: every log line must
+    // seek to its end first, or it overwrites the lines before it.
+    assert_eq!(
+        script.matches("FileOpen $R2 \"${INSTALL_LOG}\" a").count(),
+        script.matches("FileSeek $R2 0 END").count(),
+        "append to the install log instead of overwriting it"
+    );
+    // tasklist prints a blank line before its rows: a test of the first
+    // character never saw a running Lan Mouse.
+    assert!(
+        !script.contains("StrCmp $R5 \"$\\\"\"") && !script.contains("StrCmp $1 \"$\\\"\""),
+        "never detect a process by the first character of tasklist's output"
+    );
+    assert!(
+        script.contains("/NH /FO CSV | find /I \"${EXENAME}\""),
+        "search tasklist's output for the image name"
+    );
     assert!(
         script.contains("/Run /TN \"${TASKNAME}\""),
         "relaunch through the elevated logon task when it exists"

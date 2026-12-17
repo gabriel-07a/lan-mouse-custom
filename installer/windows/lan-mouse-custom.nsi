@@ -82,6 +82,9 @@ Var /GLOBAL ElevatedTask    ; 1 = the elevated logon task was created
 Function LogInstallLine
   FileOpen $R2 "${INSTALL_LOG}" a
   IfErrors log_install_line_done
+  ; "a" opens without truncating but at the start: without the seek every
+  ; line overwrote the beginning of the log.
+  FileSeek $R2 0 END
   FileWrite $R2 "$0$\r$\n"
   FileClose $R2
   log_install_line_done:
@@ -91,6 +94,9 @@ FunctionEnd
 Function un.LogInstallLine
   FileOpen $R2 "${INSTALL_LOG}" a
   IfErrors un_log_install_line_done
+  ; "a" opens without truncating but at the start: without the seek every
+  ; line overwrote the beginning of the log.
+  FileSeek $R2 0 END
   FileWrite $R2 "$0$\r$\n"
   FileClose $R2
   un_log_install_line_done:
@@ -167,24 +173,25 @@ FunctionEnd
   StrCpy $0 "graceful shutdown attempt: exit=$R3 $1"
   Call ${logfn}
 
-  ; 2. wait up to 6 x 500 ms for the daemon to exit. tasklist CSV output starts
-  ; with a quote only when a process matched (the "no tasks" message is
-  ; localized, so a prefix test on the message would not be portable).
+  ; 2. wait up to 6 x 500 ms for the daemon to exit. tasklist prints a blank
+  ; line before its rows and a localized message when nothing matched, so the
+  ; output is searched for the image name (find exits with 0 when found); a
+  ; test of its first character never saw a match, so this never waited and
+  ; the force-kill below never ran.
   StrCpy $R4 "0"
   stop_lan_mouse_wait:
   IntCmp $R4 6 stop_lan_mouse_kill
   Sleep 500
   IntOp $R4 $R4 + 1
   StrCmp $R1 "" stop_lan_mouse_plain_check
-  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${EXENAME}" /FI "USERNAME eq $R1" /NH /FO CSV'
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq ${EXENAME}" /FI "USERNAME eq $R1" /NH /FO CSV | find /I "${EXENAME}"'
   Goto stop_lan_mouse_check_result
   stop_lan_mouse_plain_check:
-  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${EXENAME}" /NH /FO CSV'
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq ${EXENAME}" /NH /FO CSV | find /I "${EXENAME}"'
   stop_lan_mouse_check_result:
   Pop $0
   Pop $1
-  StrCpy $R5 "$1" 1
-  StrCmp $R5 "$\"" stop_lan_mouse_wait
+  StrCmp $0 "0" stop_lan_mouse_wait
   StrCpy $0 "lan-mouse is no longer running (checked $R4 x 500 ms)"
   Call ${logfn}
   Goto stop_lan_mouse_done
@@ -305,23 +312,23 @@ FunctionEnd
 !macroend
 
 ; Sets $R5 to "1" when the GUI or the daemon of the installing user runs.
-; tasklist CSV output starts with a quote only when a process matched.
+; tasklist prints a blank line before its rows and a localized message when
+; nothing matched, so its output is searched for the image name (find exits
+; with 0 when it is there).
 Function LanMouseRunning
   StrCpy $R5 "0"
   ReadEnvStr $R6 "USERNAME"
   StrCpy $R7 ""
   StrCmp $R6 "" +2
   StrCpy $R7 ' /FI "USERNAME eq $R6"'
-  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${EXENAME}"$R7 /NH /FO CSV'
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq ${EXENAME}"$R7 /NH /FO CSV | find /I "${EXENAME}"'
   Pop $0
   Pop $1
-  StrCpy $1 "$1" 1
-  StrCmp $1 "$\"" lan_mouse_running_yes
-  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${FRONTENDEXENAME}"$R7 /NH /FO CSV'
+  StrCmp $0 "0" lan_mouse_running_yes
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq ${FRONTENDEXENAME}"$R7 /NH /FO CSV | find /I "${FRONTENDEXENAME}"'
   Pop $0
   Pop $1
-  StrCpy $1 "$1" 1
-  StrCmp $1 "$\"" lan_mouse_running_yes
+  StrCmp $0 "0" lan_mouse_running_yes
   Return
   lan_mouse_running_yes:
   StrCpy $R5 "1"
