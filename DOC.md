@@ -202,6 +202,19 @@ guessing firewall/DNS/approval), `Connected` (outgoing link; amber with
 only; input is applied only after the peer enters this screen). The row offers
 a single action per state (Connect / Cancel / Disconnect / Also connect).
 
+Why a dial gets no answer is told apart where the evidence exists:
+- `peer_port_closed` (with `unreachable_since`): the other PC answered the
+  dial with ICMP "port unreachable", so it is on but Lan Mouse is not running
+  there. The DTLS stack swallows that answer and times out like a PC that is
+  off, so the dialing socket is wrapped (`ObservedUdp` in `src/connect.rs`) to
+  note it; the dial then fails with `PortClosed` instead of `Timeout`. The card
+  says "o outro PC está ligado, mas o Lan Mouse não está aberto nele" at once.
+- silence: the PC is off, out of the network, or Lan Mouse is closed behind a
+  firewall that drops the datagram (Windows by default does not answer). The
+  card says so after `PEER_OFFLINE_AFTER_MS` without guessing among them.
+- a certificate seen but this PC refused: pairing code, or "no longer accepts
+  this PC" (`LAST_ERROR_NOT_ACCEPTED`).
+
 Freshness of the last heartbeat (last `Pong`), explicit failure reasons and a
 `remote_entered` flag need new optional fields in the IPC. The audit, the
 remaining gaps and the recommended `ConnectionPhase` are documented in

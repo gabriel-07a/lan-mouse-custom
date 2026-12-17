@@ -549,6 +549,7 @@ impl ClientManager {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             if addr.is_some() {
                 s.unreachable_since = None;
+                s.peer_port_closed = false;
             } else if s.active_addr.is_some() && s.active && s.unreachable_since.is_none() {
                 // The link dropped: the peer has been silent since now.
                 s.unreachable_since = Some(unix_ms_now());
@@ -558,10 +559,15 @@ impl ClientManager {
     }
 
     /// A dial to `handle` got no answer at all (no certificate seen).
-    pub(crate) fn note_peer_unanswered(&self, handle: ClientHandle) {
+    /// `port_closed`: the other PC answered "port unreachable" (it is up,
+    /// Lan Mouse is not running there); the latest dial decides.
+    pub(crate) fn note_peer_unanswered(&self, handle: ClientHandle, port_closed: bool) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
-            if s.active && s.active_addr.is_none() && s.unreachable_since.is_none() {
-                s.unreachable_since = Some(unix_ms_now());
+            if s.active && s.active_addr.is_none() {
+                if s.unreachable_since.is_none() {
+                    s.unreachable_since = Some(unix_ms_now());
+                }
+                s.peer_port_closed = port_closed;
             }
         }
     }
@@ -571,6 +577,7 @@ impl ClientManager {
     pub(crate) fn clear_unreachable(&self, handle: ClientHandle) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             s.unreachable_since = None;
+            s.peer_port_closed = false;
         }
     }
 
@@ -1447,13 +1454,13 @@ mod tests {
         let handle = manager.add_client();
         let since = |m: &ClientManager| m.get_state(handle).expect("client").1.unreachable_since;
         // Off: nothing to report.
-        manager.note_peer_unanswered(handle);
+        manager.note_peer_unanswered(handle, false);
         assert_eq!(since(&manager), None);
 
         manager.activate_client(handle);
-        manager.note_peer_unanswered(handle);
+        manager.note_peer_unanswered(handle, false);
         let first = since(&manager).expect("an unanswered dial starts the clock");
-        manager.note_peer_unanswered(handle);
+        manager.note_peer_unanswered(handle, false);
         assert_eq!(since(&manager), Some(first), "later dials keep the start");
 
         // An answer, even a refusal, means the PC is up.
@@ -1473,5 +1480,24 @@ mod tests {
         manager.set_active_addr(handle, None);
         manager.deactivate_client(handle);
         assert_eq!(since(&manager), None);
+    }
+
+    #[test]
+    fn a_closed_port_is_reported_until_the_peer_answers() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        let closed = |m: &ClientManager| m.get_state(handle).expect("client").1.peer_port_closed;
+        manager.activate_client(handle);
+        manager.note_peer_unanswered(handle, true);
+        assert!(closed(&manager), "up, but Lan Mouse is not running there");
+        // The latest dial decides: silence now means it may be off.
+        manager.note_peer_unanswered(handle, false);
+        assert!(!closed(&manager));
+        manager.note_peer_unanswered(handle, true);
+        manager.clear_unreachable(handle);
+        assert!(!closed(&manager), "it answered");
+        manager.note_peer_unanswered(handle, true);
+        manager.set_active_addr(handle, Some(SocketAddr::new(ip(10), 4242)));
+        assert!(!closed(&manager), "linked");
     }
 }

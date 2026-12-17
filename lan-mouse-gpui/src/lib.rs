@@ -377,6 +377,9 @@ struct PeerAggregate {
     /// [`lan_mouse_ipc::PEER_OFFLINE_AFTER_MS`]; the latest
     /// `unreachable_since` among them otherwise `None`.
     offline_since: Option<u64>,
+    /// No link, and the last dial got "port unreachable" back: the other PC
+    /// is up, but Lan Mouse is not running on it.
+    lan_mouse_closed: bool,
     rtt_ms: Option<u32>,
     /// the link runs over a direct cable (IPv6 link-local, see the service's
     /// `src/wired.rs`)
@@ -545,6 +548,11 @@ fn aggregate_peer(members: &[(ClientHandle, ClientConfig, ClientState)]) -> Opti
             .filter_map(|(_, _, state)| state.last_pong_at)
             .max(),
         offline_since: offline_since(members, unix_ms_now()),
+        lan_mouse_closed: !has_outgoing
+            && !has_incoming
+            && members.iter().any(|(_, _, state)| {
+                state.active && state.unreachable_since.is_some() && state.peer_port_closed
+            }),
         rtt_ms: link_state
             .rtt_ms
             .or_else(|| members.iter().find_map(|(_, _, state)| state.rtt_ms)),
@@ -2356,8 +2364,11 @@ impl Dashboard {
         let detail = match self.language {
             Language::English => match state {
                 LinkState::Disabled => "offline".to_string(),
+                LinkState::Offline | LinkState::Connecting if peer.lan_mouse_closed => {
+                    "the other PC is on, but Lan Mouse is not running on it — open Lan Mouse there; this PC connects by itself".to_string()
+                }
                 LinkState::Offline => format!(
-                    "the other PC has not answered for {offline_secs}s (off or unreachable) — it reconnects by itself when it is back"
+                    "the other PC has not answered for {offline_secs}s: it is off, out of the network or Lan Mouse is closed on it — it reconnects by itself when it is back"
                 ),
                 LinkState::Connecting if peer.has_outgoing => {
                     format!("link to {display_endpoint} up — waiting for a reply")
@@ -2386,8 +2397,11 @@ impl Dashboard {
             },
             Language::PortugueseBrazil => match state {
                 LinkState::Disabled => "offline".to_string(),
+                LinkState::Offline | LinkState::Connecting if peer.lan_mouse_closed => {
+                    "o outro PC está ligado, mas o Lan Mouse não está aberto nele — abra o Lan Mouse lá; este PC conecta sozinho".to_string()
+                }
                 LinkState::Offline => format!(
-                    "o outro PC não responde há {offline_secs}s (desligado ou fora da rede) — reconecta sozinho quando voltar"
+                    "o outro PC não responde há {offline_secs}s: está desligado, fora da rede ou com o Lan Mouse fechado — reconecta sozinho quando voltar"
                 ),
                 LinkState::Connecting if peer.has_outgoing => {
                     format!("link para {display_endpoint} ativo — aguardando resposta")
@@ -2716,10 +2730,12 @@ impl Dashboard {
                                 ),
                         )
                     })
-                    // Offline already explains the timeouts in plain words.
+                    // Offline and a closed port already explain the dial in
+                    // plain words.
                     .when(
                         peer.last_error.is_some()
                             && peer.pairing_code.is_none()
+                            && !peer.lan_mouse_closed
                             && state != LinkState::Offline,
                         |this| {
                         // The other PC no longer accepts this one and nobody
@@ -5676,6 +5692,28 @@ mod tests {
         pairing.pairing_code = Some("123456".into());
         let pairing = vec![member(0, config(Some("pc"), Some("aa")), pairing)];
         assert_eq!(offline_since(&pairing, now), None);
+    }
+
+    #[test]
+    fn a_pc_without_lan_mouse_running_is_told_apart_from_one_that_is_off() {
+        let dialed = |port_closed: bool| ClientState {
+            active: true,
+            unreachable_since: Some(NOW),
+            peer_port_closed: port_closed,
+            ..Default::default()
+        };
+        let card = |state: ClientState| {
+            aggregate_peer(&[member(0, config(Some("pc"), Some("aa")), state)]).expect("card")
+        };
+        assert!(card(dialed(true)).lan_mouse_closed, "on, Lan Mouse closed");
+        assert!(!card(dialed(false)).lan_mouse_closed, "silent: maybe off");
+        // Only for a client this PC dials, and only without any link.
+        let mut off = dialed(true);
+        off.active = false;
+        assert!(!card(off).lan_mouse_closed);
+        let mut linked = dialed(true);
+        linked.incoming_addr = Some("192.168.0.2:4242".parse().unwrap());
+        assert!(!card(linked).lan_mouse_closed);
     }
 
     #[test]

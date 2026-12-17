@@ -15,7 +15,10 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     rc::Rc,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -41,6 +44,10 @@ pub(crate) enum LanMouseConnectionError {
     TargetEmulationDisabled,
     #[error("Connection timed out")]
     Timeout,
+    /// The dial timed out, and the other PC answered it with "port
+    /// unreachable": the PC is up, but nothing listens on the Lan Mouse port.
+    #[error("the other PC is up, but Lan Mouse is not running on it (nothing listens on {0})")]
+    PortClosed(SocketAddr),
     #[error("peer certificate mismatch: expected {expected}, got {actual}")]
     CertificateMismatch { expected: String, actual: String },
 }
@@ -817,6 +824,11 @@ async fn connect_observed(
     conn.connect(addr).await.map_err(|e| (addr, e.into()))?;
     // Needs the connected destination, so it comes after `connect`.
     crate::net_tuning::prioritize_socket(conn.clone());
+    let conn = Arc::new(ObservedUdp {
+        socket: conn,
+        refused: Default::default(),
+    });
+    let refused = conn.refused.clone();
     let mut config = Config {
         certificates: vec![cert],
         server_name: "ignored".to_owned(),
@@ -871,11 +883,83 @@ async fn connect_observed(
     }
     let timeout = tokio::time::sleep(timeout);
     tokio::select! {
-        _ = timeout => Err((addr, LanMouseConnectionError::Timeout)),
+        _ = timeout => Err((addr, if refused.load(Ordering::Relaxed) {
+            LanMouseConnectionError::PortClosed(addr)
+        } else {
+            LanMouseConnectionError::Timeout
+        })),
         result = DTLSConn::new(conn, config, true, None) => match result {
             Ok(dtls_conn) => Ok((Arc::new(dtls_conn), addr)),
             Err(e) => Err((addr, e.into())),
         }
+    }
+}
+
+/// The dialing UDP socket, noting whether the other PC answered "port
+/// unreachable".
+///
+/// The DTLS stack swallows that ICMP answer (its read loop just goes on) and
+/// the dial ends in a plain timeout, exactly like a PC that is off. The
+/// answer is the only evidence that the PC is up while Lan Mouse is not
+/// running there, so it is kept to tell the two apart. A PC whose firewall
+/// drops the datagram (Windows by default) stays silent instead.
+struct ObservedUdp {
+    socket: Arc<UdpSocket>,
+    refused: Arc<AtomicBool>,
+}
+
+impl ObservedUdp {
+    fn observe<T>(&self, result: io::Result<T>) -> webrtc_util::Result<T> {
+        if let Err(e) = &result {
+            // Linux reports the ICMP answer as ConnectionRefused, Windows as
+            // ConnectionReset (WSAECONNRESET), on a receive or the next send.
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+            ) {
+                self.refused.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(result?)
+    }
+}
+
+#[async_trait::async_trait]
+impl Conn for ObservedUdp {
+    async fn connect(&self, addr: SocketAddr) -> webrtc_util::Result<()> {
+        self.observe(self.socket.connect(addr).await)
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> webrtc_util::Result<usize> {
+        self.observe(self.socket.recv(buf).await)
+    }
+
+    async fn recv_from(&self, buf: &mut [u8]) -> webrtc_util::Result<(usize, SocketAddr)> {
+        self.observe(self.socket.recv_from(buf).await)
+    }
+
+    async fn send(&self, buf: &[u8]) -> webrtc_util::Result<usize> {
+        self.observe(self.socket.send(buf).await)
+    }
+
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> webrtc_util::Result<usize> {
+        self.observe(self.socket.send_to(buf, target).await)
+    }
+
+    fn local_addr(&self) -> webrtc_util::Result<SocketAddr> {
+        Ok(self.socket.local_addr()?)
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    async fn close(&self) -> webrtc_util::Result<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
     }
 }
 
@@ -986,7 +1070,13 @@ async fn connect_first(
             Ok(connected) => return Ok(connected),
             Err((addr, e)) => {
                 log::warn!("failed to connect to {addr}: `{e}`");
-                last_error = e;
+                // Of several silent addresses, one that answered "port
+                // unreachable" says the most: the PC is up there.
+                let keep = matches!(last_error, LanMouseConnectionError::PortClosed(_))
+                    && matches!(e, LanMouseConnectionError::Timeout);
+                if !keep {
+                    last_error = e;
+                }
             }
         }
     }
@@ -1024,7 +1114,10 @@ const MAX_UNFINISHED_DIALS: u32 = 3;
 ///
 /// `unfinished` counts those dials in a row.
 fn is_refusal(error: &LanMouseConnectionError, unfinished: &mut u32) -> bool {
-    if !matches!(error, LanMouseConnectionError::Timeout) {
+    if !matches!(
+        error,
+        LanMouseConnectionError::Timeout | LanMouseConnectionError::PortClosed(_)
+    ) {
         return true;
     }
     *unfinished += 1;
@@ -1490,7 +1583,10 @@ async fn connect_to_handle(
             if presented.is_some() {
                 ctx.client_manager.clear_unreachable(handle);
             } else {
-                ctx.client_manager.note_peer_unanswered(handle);
+                ctx.client_manager.note_peer_unanswered(
+                    handle,
+                    matches!(error, LanMouseConnectionError::PortClosed(_)),
+                );
             }
             pairing_code_after_refusal(
                 &crypto::certificate_fingerprint(&ctx.cert),
@@ -2258,7 +2354,7 @@ mod tests {
     use lan_mouse_ipc::Position as IpcPosition;
     use lan_mouse_proto::Position as ProtoPosition;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::atomic::AtomicU16;
     use std::sync::{Arc, RwLock};
     use tokio::task::LocalSet;
     use webrtc_dtls::config::{Config as DtlsConfig, ExtendedMasterSecretType};
@@ -2271,6 +2367,41 @@ mod tests {
         let path = dir.join(format!("cert-{}-{name}.pem", std::process::id()));
         let _ = std::fs::remove_file(&path);
         crypto::generate_key_and_cert(&path).expect("generate certificate")
+    }
+
+    /// A PC that is up without Lan Mouse answers the dial with "port
+    /// unreachable": the dial says so instead of timing out like a PC that is
+    /// off, and it is no refusal of this PC.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dial_to_a_closed_port_says_lan_mouse_is_not_running() {
+        let closed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_udp_port());
+        let error = connect_first(
+            [closed],
+            unique_cert("closed-port"),
+            ADDRESS_TIMEOUT,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("nothing listens there");
+        assert!(
+            matches!(error, LanMouseConnectionError::PortClosed(addr) if addr == closed),
+            "{error:?}"
+        );
+        assert!(!is_refusal(&error, &mut 0), "not a refusal of this PC");
+    }
+
+    #[test]
+    fn a_closed_port_counts_like_a_timeout() {
+        let closed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+        let mut unfinished = 0;
+        let error = LanMouseConnectionError::PortClosed(closed);
+        assert!(error.to_string().contains("Lan Mouse is not running"));
+        for _ in 1..MAX_UNFINISHED_DIALS {
+            assert!(!is_refusal(&error, &mut unfinished));
+        }
+        assert!(is_refusal(&error, &mut unfinished), "counts like a timeout");
     }
 
     static PORT_COUNTER: AtomicU16 = AtomicU16::new(0);

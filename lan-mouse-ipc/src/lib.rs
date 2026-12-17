@@ -315,6 +315,13 @@ pub struct ClientState {
     /// while the client is off.
     #[serde(default)]
     pub unreachable_since: Option<u64>,
+    /// The last unanswered dial got "port unreachable" back: the other PC is
+    /// up, but Lan Mouse is not running on it (or listens on another port).
+    /// `false` when it stayed silent, which a PC that is off and a firewall
+    /// that drops the dial (Windows with Lan Mouse closed) look like alike.
+    /// Only meaningful while [`Self::unreachable_since`] is set.
+    #[serde(default)]
+    pub peer_port_closed: bool,
     /// ips from dns
     pub dns_ips: Vec<IpAddr>,
     /// all ip addresses associated with a particular client
@@ -1343,6 +1350,7 @@ mod tests {
             pairing_code: Some("482913".to_string()),
             last_pong_at: Some(1_700_000_000_123),
             unreachable_since: None,
+            peer_port_closed: true,
             dns_ips: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))],
             ips: HashSet::from([IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))]),
             has_pressed_keys: true,
@@ -1382,6 +1390,7 @@ mod tests {
         assert_eq!(decoded.jitter_ms, Some(2));
         assert_eq!(decoded.loss_percent, Some(0));
         assert_eq!(decoded.last_pong_at, Some(1_700_000_000_123));
+        assert!(decoded.peer_port_closed);
         assert_eq!(decoded.peer_proto_version, 1);
         assert_eq!(decoded.peer_capabilities, 0b101);
     }
