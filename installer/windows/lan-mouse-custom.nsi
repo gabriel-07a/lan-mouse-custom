@@ -80,6 +80,9 @@ Var /GLOBAL ElevatedTask    ; 1 = the elevated logon task was created
 
 ; Append the line in $0 to the install log. Installer-side copy.
 Function LogInstallLine
+  ; The error flag is sticky: a failure before (a locked file the wipe could
+  ; not delete) would make IfErrors below drop this and every later line.
+  ClearErrors
   FileOpen $R2 "${INSTALL_LOG}" a
   IfErrors log_install_line_done
   ; "a" opens without truncating but at the start: without the seek every
@@ -92,6 +95,9 @@ FunctionEnd
 
 ; Uninstaller-side copy (uninstaller code cannot call installer functions).
 Function un.LogInstallLine
+  ; The error flag is sticky: a failure before (a locked file the wipe could
+  ; not delete) would make IfErrors below drop this and every later line.
+  ClearErrors
   FileOpen $R2 "${INSTALL_LOG}" a
   IfErrors un_log_install_line_done
   ; "a" opens without truncating but at the start: without the seek every

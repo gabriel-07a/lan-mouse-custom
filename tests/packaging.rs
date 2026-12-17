@@ -405,6 +405,15 @@ fn windows_installer_performs_a_reversible_clean_install_and_uninstall() {
         script.matches("FileSeek $R2 0 END").count(),
         "append to the install log instead of overwriting it"
     );
+    // IfErrors after FileOpen sees any earlier failure too: without a
+    // ClearErrors, one locked file silenced the rest of the log.
+    assert_eq!(
+        script
+            .matches("ClearErrors\n  FileOpen $R2 \"${INSTALL_LOG}\" a")
+            .count(),
+        2,
+        "clear the sticky error flag before opening the log"
+    );
     // tasklist prints a blank line before its rows: a test of the first
     // character never saw a running Lan Mouse.
     assert!(
