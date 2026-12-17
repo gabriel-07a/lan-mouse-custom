@@ -257,6 +257,24 @@ jobs:
           }
           $gui.Refresh()
           if (-not $gui.HasExited) { throw "the installer left the GUI running" }
+          # Lan Mouse ran before the update, so the installer starts it again
+          # (regression: the PC stayed unreachable, "connecting" on the peer).
+          $log = Get-Content (Join-Path $env:TEMP "lan-mouse-install.log") -Raw -ErrorAction SilentlyContinue
+          if ($log -notmatch "Lan Mouse running before the install: 1") { throw "the installer did not notice that Lan Mouse was running" }
+          if ($log -notmatch "relaunch through the") { throw "the installer did not start Lan Mouse again after the update" }
+          $relaunched = $null
+          foreach ($i in 1..20) {
+            $relaunched = Get-Process -Name "lan-mouse", "lan-mouse-gpui" -ErrorAction SilentlyContinue
+            if ($relaunched) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if ($relaunched) {
+            Write-Host "relaunched after the update: $($relaunched.ProcessName -join ', ')"
+          } elseif (Get-Process -Name "explorer" -ErrorAction SilentlyContinue) {
+            throw "Lan Mouse was not running again 10 s after the update"
+          } else {
+            Write-Host "::warning::no desktop shell on this runner; the relaunch request is checked in the install log only"
+          }
           foreach ($name in @("lan-mouse.exe", "lan-mouse-gpui.exe")) {
             $path = Join-Path $dir $name
             if (-not (Test-Path $path)) { throw "$name missing after the update" }

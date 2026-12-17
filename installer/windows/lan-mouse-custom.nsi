@@ -69,6 +69,8 @@ Var /GLOBAL CleanUserData   ; 1 = /CLEANUSERDATA was passed
 Var /GLOBAL PurgeUserData   ; 1 = /PURGEUSERDATA was passed
 Var /GLOBAL HasOldUserData  ; 1 = per-user data from an older build exists
 Var /GLOBAL BackupStamp     ; yyyyMMdd-HHmmss suffix for the backup directory
+Var /GLOBAL WasRunning      ; 1 = Lan Mouse ran for this user before the install
+Var /GLOBAL ElevatedTask    ; 1 = the elevated logon task was created
 
 ; --- Diagnostics ---------------------------------------------------------
 ; Best-effort installer/uninstaller log. The release workflow uploads it when a
@@ -302,9 +304,74 @@ FunctionEnd
   RMDir /r "${ROAMING_USERDATA}"
 !macroend
 
+; Sets $R5 to "1" when the GUI or the daemon of the installing user runs.
+; tasklist CSV output starts with a quote only when a process matched.
+Function LanMouseRunning
+  StrCpy $R5 "0"
+  ReadEnvStr $R6 "USERNAME"
+  StrCpy $R7 ""
+  StrCmp $R6 "" +2
+  StrCpy $R7 ' /FI "USERNAME eq $R6"'
+  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${EXENAME}"$R7 /NH /FO CSV'
+  Pop $0
+  Pop $1
+  StrCpy $1 "$1" 1
+  StrCmp $1 "$\"" lan_mouse_running_yes
+  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${FRONTENDEXENAME}"$R7 /NH /FO CSV'
+  Pop $0
+  Pop $1
+  StrCpy $1 "$1" 1
+  StrCmp $1 "$\"" lan_mouse_running_yes
+  Return
+  lan_mouse_running_yes:
+  StrCpy $R5 "1"
+FunctionEnd
+
+; Remember whether Lan Mouse ran before it is stopped for the install, so an
+; update (in-app or manual) brings it back instead of leaving the PC
+; unreachable until the next logon.
+Function RememberRunningLanMouse
+  Call LanMouseRunning
+  StrCmp $R5 "1" 0 +2
+  StrCpy $WasRunning "1"
+  StrCpy $0 "Lan Mouse running before the install: $R5"
+  Call LogInstallLine
+FunctionEnd
+
+; Start Lan Mouse again after an install that had to stop it. The installer
+; is elevated and a child would inherit that token, so it is started like at
+; logon: through the elevated logon task when the user chose it, otherwise
+; through the shell (explorer.exe starts it with the user's normal rights).
+Function RelaunchLanMouse
+  StrCmp $WasRunning "1" 0 relaunch_done
+  StrCmp $ElevatedTask "1" 0 relaunch_shell
+  nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Run /TN "${TASKNAME}"'
+  Pop $0
+  Pop $1
+  StrCpy $R3 "$0"
+  StrCpy $0 "relaunch through the logon task: exit=$R3 $1"
+  Call LogInstallLine
+  StrCmp $R3 "0" 0 relaunch_shell
+  StrCpy $R4 "0"
+  relaunch_wait:
+  Sleep 500
+  IntOp $R4 $R4 + 1
+  Call LanMouseRunning
+  StrCmp $R5 "1" relaunch_done
+  IntCmp $R4 10 relaunch_shell relaunch_wait relaunch_shell
+  relaunch_shell:
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${EXENAME}"'
+  StrCpy $0 "relaunch through the shell: $INSTDIR\${EXENAME}"
+  Call LogInstallLine
+  relaunch_done:
+FunctionEnd
+
 Function .onInit
   StrCpy $0 "=== Lan Mouse installer ${APPVERSION} ==="
   Call LogInstallLine
+  StrCpy $WasRunning "0"
+  StrCpy $ElevatedTask "0"
+  Call RememberRunningLanMouse
   !insertmacro StopLanMouse LogInstallLine
 
   ; --- command line flags (interactive/silent deployments) ---
@@ -358,6 +425,7 @@ Section "Lan Mouse" SEC_MAIN
   ; with the new ones. A custom/foreign directory is left alone.
   ; The wizard may have stood open for minutes since .onInit: Lan Mouse can
   ; have been opened again (or started by the logon task) in the meantime.
+  Call RememberRunningLanMouse
   !insertmacro StopLanMouse LogInstallLine
 
   ReadRegStr $0 HKLM "Software\${APPID}" "InstallDir"
@@ -462,6 +530,7 @@ Section "Start with Windows" SEC_STARTUP
     Pop $0
     Pop $1
     ${If} $0 == "0"
+      StrCpy $ElevatedTask "1"
       StrCpy $0 "autostart: elevated logon task created"
       Call LogInstallLine
       Goto lan_mouse_startup_done
@@ -484,6 +553,7 @@ SectionEnd
 Function .onInstSuccess
   ; Refresh the shell so the new shortcuts get their icon immediately.
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+  Call RelaunchLanMouse
 FunctionEnd
 
 Section "Uninstall"

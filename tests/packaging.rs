@@ -383,6 +383,28 @@ fn windows_installer_performs_a_reversible_clean_install_and_uninstall() {
     // Stop the GUI *and* the daemon it spawned before touching files.
     assert!(script.contains("taskkill /F /T /IM"), "stop GUI and daemon");
 
+    // An update must not leave the PC unreachable: what ran before the install
+    // is remembered before it is stopped and started again afterwards, with
+    // the user's rights rather than the installer's elevated token.
+    let init = &script[script.find("Function .onInit").expect(".onInit")..];
+    assert!(
+        init.find("Call RememberRunningLanMouse") < init.find("!insertmacro StopLanMouse"),
+        "remember the running Lan Mouse before stopping it"
+    );
+    let success = &script[script.find("Function .onInstSuccess").expect(".onInstSuccess")..];
+    assert!(
+        success[..success.find("FunctionEnd").unwrap()].contains("Call RelaunchLanMouse"),
+        "start Lan Mouse again after a successful install"
+    );
+    assert!(
+        script.contains("/Run /TN \"${TASKNAME}\""),
+        "relaunch through the elevated logon task when it exists"
+    );
+    assert!(
+        script.contains("Exec '\"$WINDIR\\explorer.exe\" \"$INSTDIR\\${EXENAME}\"'"),
+        "otherwise relaunch unelevated through the shell"
+    );
+
     // Do not mix binaries from older builds with the new ones.
     assert!(
         script.contains("StrCmp $0 \"$INSTDIR\""),
