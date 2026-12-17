@@ -527,6 +527,8 @@ fn an_offered_update_opens_its_page(cx: &mut TestAppContext) {
 
     let release = update::Release {
         tag: "v9.0.0".into(),
+        version: update::Version::parse("v9.0.0"),
+        notes: "- Uma novidade.".into(),
         prerelease: false,
         published: 0,
         page: "the page".into(),
@@ -537,6 +539,10 @@ fn an_offered_update_opens_its_page(cx: &mut TestAppContext) {
         cx.notify();
     });
     ui.cx.run_until_parked();
+    assert!(
+        ui.find("update-notes").is_some(),
+        "the notes of the offered version"
+    );
     ui.click("update-install");
     if update::method() == update::Method::Page {
         assert_eq!(update::tests::OPENED.take(), ["the page"]);

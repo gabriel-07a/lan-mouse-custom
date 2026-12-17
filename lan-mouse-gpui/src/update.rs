@@ -1,12 +1,13 @@
 //! Update check against the project's GitHub releases.
 //!
-//! The Release workflow publishes two kinds of releases:
-//! - a `v*` tag publishes an official release, offered to everyone;
-//! - a manual run publishes a pre-release named `<name>-<short sha>`, offered
-//!   only with "Receive test versions" on.
+//! The Release workflow publishes two channels (see `scripts/release.py`):
+//! - stable releases `vX.Y.Z`, offered to everyone;
+//! - betas `vX.Y.Z-beta.N`, offered only with "Receive test versions" on.
 //!
-//! A pre-release is newer when its commit differs from this build's and it was
-//! published after this build's commit. The installer is downloaded, checked
+//! Versions compare as SemVer, a beta before the release of its version. The
+//! newest newer one is offered, with the summary of its notes (what comes
+//! before [`NOTES_MARKER`]). Older test builds (`<name>-<sha>`) are not
+//! releases of either channel and are ignored. The installer is downloaded, checked
 //! against the release's `SHA256SUMS.txt` and handed to the system: the NSIS
 //! wizard on Windows (keeping the user data), the package installer for a
 //! `.deb` install on Linux. Other Linux installs get the release page.
@@ -25,25 +26,130 @@ const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
 const MAX_JSON: u64 = 4 * 1024 * 1024;
 /// How often the frontend looks for a new version on its own.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Where the hand-written summary of release notes ends.
+pub(crate) const NOTES_MARKER: &str = "<!-- changes -->";
+/// Longest summary shown in the app.
+const MAX_NOTES: usize = 2000;
+
+/// A released version: `0.3.0`, or its beta `0.3.0-beta.2`, which comes
+/// before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Version {
+    pub(crate) major: u64,
+    pub(crate) minor: u64,
+    pub(crate) patch: u64,
+    /// `None` for a stable release
+    pub(crate) beta: Option<u64>,
+}
+
+impl Version {
+    /// `vX.Y.Z`, `X.Y.Z` or either with `-beta.N`.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().trim_start_matches('v');
+        let (core, suffix) = match text.split_once('-') {
+            Some((core, suffix)) => (core, Some(suffix)),
+            None => (text, None),
+        };
+        let mut parts = core.split('.');
+        let mut number = || parts.next()?.parse::<u64>().ok();
+        let (major, minor, patch) = (number()?, number()?, number()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let beta = match suffix {
+            None => None,
+            Some(suffix) => Some(suffix.strip_prefix("beta.")?.parse().ok()?),
+        };
+        Some(Self {
+            major,
+            minor,
+            patch,
+            beta,
+        })
+    }
+
+    fn key(&self) -> (u64, u64, u64, bool, u64) {
+        // a stable release sorts after every beta of its version
+        (
+            self.major,
+            self.minor,
+            self.patch,
+            self.beta.is_none(),
+            self.beta.unwrap_or(0),
+        )
+    }
+
+    /// `0.3.0` or `0.3.0 beta 2`.
+    pub(crate) fn label(&self) -> String {
+        let core = format!("{}.{}.{}", self.major, self.minor, self.patch);
+        match self.beta {
+            Some(beta) => format!("{core} beta {beta}"),
+            None => core,
+        }
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
 
 /// This build, as releases are compared against it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Build {
-    pub(crate) version: (u64, u64, u64),
-    /// short commit hash (7 characters) the build was made from
-    pub(crate) commit: Option<String>,
-    /// commit time, Unix seconds
-    pub(crate) commit_time: Option<i64>,
+    pub(crate) version: Version,
+    /// whether the Release workflow made it (a local build has no release)
+    pub(crate) released: bool,
 }
 
 impl Build {
     pub(crate) fn current() -> Self {
-        Self {
-            version: parse_version(env!("CARGO_PKG_VERSION")).unwrap_or_default(),
-            commit: option_env!("LAN_MOUSE_BUILD_COMMIT")
-                .filter(|c| !c.is_empty())
-                .map(|c| c.chars().take(7).collect()),
-            commit_time: option_env!("LAN_MOUSE_BUILD_COMMIT_TIME").and_then(|t| t.parse().ok()),
+        Self::from_release(
+            option_env!("LAN_MOUSE_RELEASE_VERSION"),
+            env!("CARGO_PKG_VERSION"),
+        )
+    }
+
+    /// The build of `release` (set by the Release workflow), else a local
+    /// build of `cargo_version`: it counts as older than every release of
+    /// that version (beta 0), so any beta or the stable release is offered.
+    fn from_release(release: Option<&str>, cargo_version: &str) -> Self {
+        match release.and_then(Version::parse) {
+            Some(version) => Self {
+                version,
+                released: true,
+            },
+            None => Self {
+                version: Version {
+                    beta: Some(0),
+                    ..Version::parse(cargo_version).unwrap_or_default()
+                },
+                released: false,
+            },
+        }
+    }
+
+    /// How the app names this build: `0.3.0`, `0.3.0 beta 2`, or
+    /// `0.3.0 (local build)`.
+    pub(crate) fn label(&self, pt: bool) -> String {
+        if self.released {
+            return self.version.label();
+        }
+        let base = Version {
+            beta: None,
+            ..self.version
+        };
+        if pt {
+            format!("{} (compilação local)", base.label())
+        } else {
+            format!("{} (local build)", base.label())
         }
     }
 }
@@ -58,6 +164,10 @@ pub(crate) struct Asset {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Release {
     pub(crate) tag: String,
+    /// `None` for anything that is not a release of either channel
+    pub(crate) version: Option<Version>,
+    /// the hand-written summary of its notes
+    pub(crate) notes: String,
     pub(crate) prerelease: bool,
     /// Unix seconds
     pub(crate) published: i64,
@@ -75,6 +185,8 @@ struct ApiRelease {
     published_at: Option<String>,
     html_url: String,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     assets: Vec<ApiAsset>,
 }
 
@@ -86,15 +198,15 @@ struct ApiAsset {
     size: u64,
 }
 
-/// `vX.Y.Z` or `X.Y.Z`.
-pub(crate) fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = text.trim().trim_start_matches('v').split('.');
-    let version = (
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    );
-    parts.next().is_none().then_some(version)
+/// The hand-written summary of release notes: what comes before
+/// [`NOTES_MARKER`], at most [`MAX_NOTES`] characters.
+pub(crate) fn notes_summary(body: &str) -> String {
+    let summary = body.split(NOTES_MARKER).next().unwrap_or_default().trim();
+    if summary.chars().count() <= MAX_NOTES {
+        return summary.to_string();
+    }
+    let cut: String = summary.chars().take(MAX_NOTES).collect();
+    format!("{}…", cut.trim_end())
 }
 
 /// `2026-11-30T00:45:59Z` as Unix seconds.
@@ -119,36 +231,16 @@ pub(crate) fn parse_time(text: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
-/// The commit a test release was built from: the tag ends with `-<sha>`.
-fn tag_commit(tag: &str) -> Option<&str> {
-    let (_, sha) = tag.rsplit_once('-')?;
-    (sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit())).then_some(sha)
-}
-
-/// Whether `release` is a newer build than `build`.
-fn is_newer(release: &Release, build: &Build) -> bool {
-    if !release.prerelease {
-        return parse_version(&release.tag).is_some_and(|v| v > build.version);
-    }
-    let Some(sha) = tag_commit(&release.tag) else {
-        return false;
-    };
-    let same_commit = build
-        .commit
-        .as_deref()
-        .is_some_and(|ours| sha.starts_with(ours) || ours.starts_with(sha));
-    !same_commit && build.commit_time.is_some_and(|t| release.published > t)
-}
-
-/// The release to offer, if any: the most recently published newer one,
-/// test releases only when asked for.
+/// The release to offer, if any: the newest version newer than this build,
+/// betas only when asked for.
 pub(crate) fn choose(releases: &[Release], build: &Build, test_versions: bool) -> Option<Release> {
     releases
         .iter()
-        .filter(|r| test_versions || !r.prerelease)
-        .filter(|r| is_newer(r, build))
-        .max_by_key(|r| r.published)
-        .cloned()
+        .filter_map(|r| Some((r.version?, r)))
+        .filter(|(version, _)| test_versions || version.beta.is_none())
+        .filter(|(version, _)| *version > build.version)
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, r)| r.clone())
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -229,6 +321,8 @@ fn fetch_releases_from(source: &Source) -> Result<Vec<Release>, String> {
         .filter(|r| !r.draft)
         .map(|r| Release {
             published: r.published_at.as_deref().and_then(parse_time).unwrap_or(0),
+            version: Version::parse(&r.tag_name),
+            notes: notes_summary(r.body.as_deref().unwrap_or_default()),
             tag: r.tag_name,
             prerelease: r.prerelease,
             page: r.html_url,
@@ -508,7 +602,7 @@ pub(crate) mod tests {
             downloads: downloads.clone(),
         })?;
         SERVER.set(downloads);
-        choose(&releases, &build(), false).ok_or("nothing offered".into())
+        choose(&releases, &build("0.0.1"), false).ok_or("nothing offered".into())
     }
 
     fn sums_of(installer: &[u8]) -> String {
@@ -585,18 +679,16 @@ pub(crate) mod tests {
         assert!(fetch_releases().is_err());
     }
 
-    fn build() -> Build {
-        Build {
-            version: (0, 2, 22),
-            commit: Some("ca2e271".into()),
-            commit_time: parse_time("2026-11-29T21:40:00Z"),
-        }
+    fn build(release: &str) -> Build {
+        Build::from_release(Some(release), "0.0.0")
     }
 
-    fn release(tag: &str, prerelease: bool, published: &str) -> Release {
+    fn release(tag: &str, published: &str) -> Release {
         Release {
             tag: tag.into(),
-            prerelease,
+            version: Version::parse(tag),
+            notes: String::new(),
+            prerelease: tag.contains('-'),
             published: parse_time(published).unwrap(),
             page: String::new(),
             assets: Vec::new(),
@@ -608,43 +700,118 @@ pub(crate) mod tests {
         assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_time("2026-11-30T00:45:59Z"), Some(1_795_999_559));
         assert_eq!(parse_time("2026-11-30T00:45:59+03:00"), None);
-        assert_eq!(parse_version("v0.2.23"), Some((0, 2, 23)));
-        assert_eq!(parse_version("main-ca2e271"), None);
-        assert_eq!(parse_version("1.2.3.4"), None);
-    }
-
-    #[test]
-    fn everyone_gets_only_newer_official_releases() {
-        let releases = [
-            release("main-1234abc", true, "2026-12-02T10:00:00Z"),
-            release("v0.2.23", false, "2026-12-01T10:00:00Z"),
-            release("v0.2.22", false, "2026-11-20T10:00:00Z"),
+        let v = |text| Version::parse(text);
+        assert_eq!(
+            v("v0.3.0-beta.2"),
+            Some(Version {
+                major: 0,
+                minor: 3,
+                patch: 0,
+                beta: Some(2)
+            })
+        );
+        for nonsense in [
+            "main-ca2e271",
+            "1.2.3.4",
+            "v0.3.0-rc.1",
+            "v0.3.0-beta.x",
+            "v0.3",
+        ] {
+            assert_eq!(v(nonsense), None, "{nonsense}");
+        }
+        // betas count up and come before the release of their version
+        let order = [
+            "0.2.24",
+            "0.3.0-beta.1",
+            "0.3.0-beta.2",
+            "0.3.0-beta.10",
+            "0.3.0",
+            "0.3.1-beta.1",
         ];
-        let offer = choose(&releases, &build(), false).unwrap();
-        assert_eq!(offer.tag, "v0.2.23");
-        // Nothing newer: nothing offered.
-        assert_eq!(choose(&releases[2..], &build(), false), None);
+        let parsed: Vec<_> = order.iter().map(|t| v(t).unwrap()).collect();
+        let mut sorted = parsed.clone();
+        sorted.sort();
+        assert_eq!(sorted, parsed);
+        assert_eq!(v("v0.3.0-beta.2").unwrap().label(), "0.3.0 beta 2");
+        assert_eq!(v("v0.3.0").unwrap().label(), "0.3.0");
     }
 
     #[test]
-    fn test_versions_add_newer_pre_releases_of_other_commits() {
+    fn a_local_build_is_older_than_every_release_of_its_version() {
+        let local = Build::from_release(None, "0.3.0");
+        assert!(!local.released);
+        assert_eq!(local.label(true), "0.3.0 (compilação local)");
+        let releases = [release("v0.3.0-beta.1", "2026-12-18T10:00:00Z")];
+        assert_eq!(
+            choose(&releases, &local, true).unwrap().tag,
+            "v0.3.0-beta.1"
+        );
+        let released = build("0.3.0-beta.1");
+        assert!(released.released);
+        assert_eq!(released.label(false), "0.3.0 beta 1");
+        assert_eq!(choose(&releases, &released, true), None);
+    }
+
+    #[test]
+    fn everyone_gets_only_newer_stable_releases() {
         let releases = [
-            release("main-1234abc", true, "2026-12-02T10:00:00Z"),
-            release("v0.2.23", false, "2026-12-01T10:00:00Z"),
+            release("v0.3.0-beta.1", "2026-12-18T10:00:00Z"),
+            release("main-1234abc", "2026-12-19T10:00:00Z"),
+            release("v0.2.24", "2026-12-08T10:00:00Z"),
+            release("v0.2.23", "2026-12-01T10:00:00Z"),
+        ];
+        let offer = choose(&releases, &build("0.2.23"), false).unwrap();
+        assert_eq!(offer.tag, "v0.2.24");
+        // Nothing newer: nothing offered.
+        assert_eq!(choose(&releases, &build("0.2.24"), false), None);
+        // A beta user who turned test versions off waits for the release.
+        assert_eq!(choose(&releases, &build("0.3.0-beta.1"), false), None);
+        let stable = [release("v0.3.0", "2026-12-20T10:00:00Z")];
+        assert_eq!(
+            choose(&stable, &build("0.3.0-beta.1"), false).unwrap().tag,
+            "v0.3.0"
+        );
+    }
+
+    #[test]
+    fn test_versions_add_newer_betas_by_version_not_by_date() {
+        let releases = [
+            // published later, but an older version (a fix on an old line)
+            release("v0.2.25", "2026-12-21T10:00:00Z"),
+            release("v0.3.0-beta.2", "2026-12-19T10:00:00Z"),
+            release("v0.3.0-beta.1", "2026-12-18T10:00:00Z"),
+            // old test builds are not releases of either channel
+            release("main-55bea18", "2026-12-22T10:00:00Z"),
+        ];
+        let offer = choose(&releases, &build("0.2.24"), true).unwrap();
+        assert_eq!(offer.tag, "v0.3.0-beta.2");
+        assert_eq!(choose(&releases, &build("0.3.0-beta.2"), true), None);
+        // The stable release outranks its betas.
+        let with_stable = [
+            releases[1].clone(),
+            release("v0.3.0", "2026-12-20T10:00:00Z"),
         ];
         assert_eq!(
-            choose(&releases, &build(), true).unwrap().tag,
-            "main-1234abc"
+            choose(&with_stable, &build("0.3.0-beta.1"), true)
+                .unwrap()
+                .tag,
+            "v0.3.0"
         );
-        // The build this PC already runs, or one older than it, is not offered.
-        let same = [release("layout-ca2e271", true, "2026-11-29T22:00:00Z")];
-        assert_eq!(choose(&same, &build(), true), None);
-        let older = [release("main-0000aaa", true, "2026-11-28T10:00:00Z")];
-        assert_eq!(choose(&older, &build(), true), None);
-        // Without a known build commit, test releases cannot be compared.
-        let mut unknown = build();
-        unknown.commit_time = None;
-        assert_eq!(choose(&releases[..1], &unknown, true), None);
+    }
+
+    #[test]
+    fn only_the_summary_of_the_notes_is_shown() {
+        let body = format!(
+            "- Cursor mais suave.\n- Sair fecha tudo.\n\n{NOTES_MARKER}\n\n## Mudanças\n- feat: x"
+        );
+        assert_eq!(
+            notes_summary(&body),
+            "- Cursor mais suave.\n- Sair fecha tudo."
+        );
+        assert_eq!(notes_summary("no marker"), "no marker");
+        assert_eq!(notes_summary(""), "");
+        let long = "a".repeat(MAX_NOTES + 10);
+        assert_eq!(notes_summary(&long).chars().count(), MAX_NOTES + 1);
     }
 
     #[test]

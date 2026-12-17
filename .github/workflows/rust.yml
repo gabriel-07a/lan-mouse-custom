@@ -9,6 +9,8 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  # The Release workflow runs this whole CI and publishes nothing if it fails.
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,6 +32,56 @@ jobs:
           persist-credentials: false
       - name: cargo fmt
         run: cargo fmt --check
+      - name: cargo fmt (GPUI frontend)
+        run: cargo fmt --check --manifest-path lan-mouse-gpui/Cargo.toml
+
+  gpui:
+    # The window is its own workspace (lan-mouse-gpui/): test and lint it
+    # with every commit, not only when a release builds it.
+    name: GPUI frontend (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig1-dev libfreetype-dev
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          workspaces: lan-mouse-gpui -> target
+      - name: cargo test
+        working-directory: lan-mouse-gpui
+        run: cargo test --locked
+      - name: cargo clippy
+        working-directory: lan-mouse-gpui
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  packaging:
+    # The Windows installer script and the release planner, checked on every
+    # commit (the installer itself is exercised on Windows by the Release
+    # workflow's smoke tests before anything is published).
+    name: Installer script and release planner
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Release planner self-test
+        run: python3 scripts/release.py --self-test
+      - name: Compile the installer (warnings are errors)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nsis
+          mkdir -p lan-mouse-windows
+          touch lan-mouse-windows/lan-mouse.exe lan-mouse-windows/lan-mouse-gpui.exe
+          makensis -WX -V2 installer/windows/lan-mouse-custom.nsi
 
   coverage:
     # Line-coverage floor (ratchet): .github/coverage-floor holds the minimum.

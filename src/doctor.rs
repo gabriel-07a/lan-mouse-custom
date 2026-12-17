@@ -494,7 +494,10 @@ pub async fn run(config: Config, args: DoctorArgs) -> Result<(), DoctorError> {
     let recent_audit_events = audit.recent(20).len();
 
     let report = Report {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        // the release (`0.3.0-beta.2`) when the Release workflow built it
+        version: option_env!("LAN_MOUSE_RELEASE_VERSION")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string(),
         commit: String::from_utf8_lossy(&crate::config::local_commit()).to_string(),
         config_path: config.config_path().display().to_string(),
         service_running,

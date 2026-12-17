@@ -12,7 +12,10 @@ target="${2:-target}"
 binary="$target/release/lan-mouse"
 frontend="$target/release/lan-mouse-gpui"
 deb_arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-out="lan-mouse-custom_${version}_${deb_arch}.deb"
+# A beta is `0.3.0~beta.1` inside the package (`~` sorts it before 0.3.0),
+# but GitHub renames `~` in release file names, which would no longer match
+# SHA256SUMS.txt: the file name uses `-` instead.
+out="lan-mouse-custom_${version//\~/-}_${deb_arch}.deb"
 
 [ -x "$binary" ] || {
     echo "missing $binary: run 'cargo build --release' first" >&2

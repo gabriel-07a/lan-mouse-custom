@@ -1,15 +1,22 @@
 name: "Release"
 
+# Releases are published from here only, by hand (Actions > Release > Run
+# workflow), in one of two channels (see scripts/release.py):
+#   beta   -> v<Cargo.toml version>-beta.N, a pre-release ("test versions");
+#   stable -> v<Cargo.toml version>, only for a commit already published as
+#             the latest beta of that version.
+# Nothing is published unless the whole CI passes on the same commit, the
+# Windows installer smoke tests pass and docs/releases/<version>.md exists.
 on:
-  push:
-    tags:
-      - v**
   workflow_dispatch:
     inputs:
-      name:
-        description: "Development release name"
-        required: false
-        default: ""
+      channel:
+        description: "beta (test version) or stable"
+        type: choice
+        options:
+          - beta
+          - stable
+        default: beta
 
 permissions:
   contents: read
@@ -18,13 +25,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Plan the version and notes
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      title: ${{ steps.plan.outputs.title }}
+      debian_version: ${{ steps.plan.outputs.debian_version }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # every tag, to number the beta and find the previous release
+          fetch-depth: 0
+      - name: Plan
+        id: plan
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          python3 scripts/release.py --self-test
+          python3 scripts/release.py plan --channel "$CHANNEL" \
+            --notes-out release-notes.md --github-output "$GITHUB_OUTPUT"
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  # The whole commit CI (all OS, tests, clippy, coverage, e2e): a version that
+  # does not pass it is not published.
+  ci:
+    name: CI
+    uses: ./.github/workflows/rust.yml
+
   linux-release-build:
+    needs: prepare
     # The hosted Ubuntu runner's apt step is currently failing/hanging before
     # the build starts. Build inside a Debian bookworm Rust container instead:
     # dependencies come from the container image's own apt, independent of the
     # runner's package state.
     runs-on: ubuntu-24.04
     container: rust:bookworm
+    env:
+      LAN_MOUSE_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -46,9 +92,9 @@ jobs:
           cp target/release/lan-mouse-gpui lan-mouse-gpui-linux-x86_64
           tar -czf lan-mouse-custom-linux-x86_64.tar.gz -C target/release lan-mouse lan-mouse-gpui
       - name: Build .deb
-        run: |
-          version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          ./scripts/package-deb.sh "$version"
+        env:
+          DEBIAN_VERSION: ${{ needs.prepare.outputs.debian_version }}
+        run: ./scripts/package-deb.sh "$DEBIAN_VERSION"
       - name: Upload build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -60,7 +106,10 @@ jobs:
             lan-mouse-custom_*.deb
 
   windows-gpui-frontend:
+    needs: prepare
     runs-on: windows-2025
+    env:
+      LAN_MOUSE_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -78,9 +127,10 @@ jobs:
           path: lan-mouse-gpui/target/release/lan-mouse-gpui.exe
 
   windows-release-build:
-    needs: windows-gpui-frontend
+    needs: [prepare, windows-gpui-frontend]
     runs-on: windows-latest
     env:
+      LAN_MOUSE_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       # Optional Authenticode signing. Set both repository secrets to sign the
       # shipped exes and the installer; when absent the steps are skipped and
       # the release is published unsigned (SmartScreen will warn on first run).
@@ -144,8 +194,8 @@ jobs:
         shell: pwsh
         run: |
           choco install nsis -y --no-progress
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          & "C:\Program Files (x86)\NSIS\makensis.exe" /DAPPVERSION=$version installer\windows\lan-mouse-custom.nsi
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DAPPVERSION=$env:LAN_MOUSE_RELEASE_VERSION installer\windows\lan-mouse-custom.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed (exit $LASTEXITCODE)" }
       - name: Sign the installer (optional)
         if: env.WINDOWS_CODESIGN_PFX_BASE64 != ''
         shell: pwsh
@@ -353,8 +403,8 @@ jobs:
             lan-mouse-custom-setup-x86_64.exe
 
   release:
-    name: "Release"
-    needs: [linux-release-build, windows-release-build]
+    name: "Publish"
+    needs: [prepare, ci, linux-release-build, windows-release-build]
     runs-on: ubuntu-latest
     # the only job that writes: it publishes the GitHub release
     permissions:
@@ -368,33 +418,16 @@ jobs:
           ( cd lan-mouse-linux-x86_64 && sha256sum * ) > SHA256SUMS.txt
           ( cd lan-mouse-windows-x86_64 && sha256sum * ) >> SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Get short SHA
-        id: vars
-        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-      - name: Publish pre-release (branch build)
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Publish
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ format('{0}-{1}', github.event.inputs.name || github.ref_name, steps.vars.outputs.short_sha) }}
-          name: ${{ format('{0}-{1}', github.event.inputs.name || github.ref_name, steps.vars.outputs.short_sha) }}
-          prerelease: true
-          generate_release_notes: true
-          files: |
-            lan-mouse-linux-x86_64/lan-mouse-linux-x86_64
-            lan-mouse-linux-x86_64/lan-mouse-gpui-linux-x86_64
-            lan-mouse-linux-x86_64/lan-mouse-custom-linux-x86_64.tar.gz
-            lan-mouse-linux-x86_64/lan-mouse-custom_*.deb
-            lan-mouse-windows-x86_64/lan-mouse-windows-x86_64.zip
-            lan-mouse-windows-x86_64/lan-mouse-custom-setup-x86_64.exe
-            SHA256SUMS.txt
-      - name: Publish tagged release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          name: ${{ github.ref_name }}
-          generate_release_notes: true
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.prepare.outputs.title }}
+          body_path: release-notes/release-notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease == 'true' && 'false' || 'true' }}
           files: |
             lan-mouse-linux-x86_64/lan-mouse-linux-x86_64
             lan-mouse-linux-x86_64/lan-mouse-gpui-linux-x86_64

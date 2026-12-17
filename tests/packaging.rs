@@ -306,6 +306,50 @@ fn release_workflow_builds_both_platforms() {
     assert!(workflow.contains("--json"));
 }
 
+/// A version is published only by hand, in the beta or stable channel, and
+/// only when the whole CI passed on the same commit and its notes exist.
+#[test]
+fn releases_are_planned_and_gated_by_the_whole_ci() {
+    let workflow = read(".github/workflows/release.yml");
+    assert!(
+        !workflow.contains("tags:\n      - v**"),
+        "no release from a pushed tag"
+    );
+    for option in ["- beta", "- stable"] {
+        assert!(workflow.contains(option), "channel {option}");
+    }
+    assert!(workflow.contains("scripts/release.py plan --channel"));
+    assert!(
+        workflow.contains("fetch-depth: 0"),
+        "the planner needs the tags"
+    );
+    assert!(workflow.contains("uses: ./.github/workflows/rust.yml"));
+    assert!(
+        workflow.contains("needs: [prepare, ci, linux-release-build, windows-release-build]"),
+        "publish only after the plan, the CI and both builds"
+    );
+    assert!(workflow.contains("body_path: release-notes/release-notes.md"));
+    assert!(
+        workflow.contains("LAN_MOUSE_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}"),
+        "the builds know their release"
+    );
+    assert!(read(".github/workflows/rust.yml").contains("workflow_call:"));
+
+    let version = read("Cargo.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("version = "))
+        .expect("version")
+        .trim_matches('"')
+        .to_string();
+    assert!(
+        exists(&format!("docs/releases/{version}.md")),
+        "the summary of {version} is written before it is released"
+    );
+    // GitHub renames `~` in release file names: the .deb of a beta must not
+    // carry it, or it no longer matches SHA256SUMS.txt.
+    assert!(read("scripts/package-deb.sh").contains("${version//\\~/-}"));
+}
+
 #[test]
 fn ci_workflow_tests_windows_generations_with_msys2() {
     let workflow = read(".github/workflows/rust.yml");

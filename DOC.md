@@ -533,8 +533,41 @@ Testing combinations across Linux, Windows 10, and Windows 11 uses three layers:
 2. **Real Windows kernel & session CI (`.github/workflows/rust.yml` and `release.yml`):**
    - Runs on both `windows-2022` (Windows 10 / Server 2022 kernel) and `windows-2025` (Windows 11 24H2 / Server 2025 kernel) using MSYS2 `UCRT64`.
    - `tests/windows_input.rs` exercises real `SendInput`, `GetCursorPos`, `WH_MOUSE_LL`, and `WH_KEYBOARD_LL` hooks on the runner's desktop session, and checks that the local pointer is hidden while a capture is active and restored after release (`GetCursorInfo`).
-   - `release.yml` runs the silent install (`/S`), the `lan-mouse.exe doctor --probe --json` probe and the silent uninstaller in separate steps, checks every exit code, uploads stdout/stderr plus the installer log as diagnostics, and publishes SHA-256 checksums for all artifacts.
+   - `release.yml` runs the silent install (`/S`), the `lan-mouse.exe doctor --probe --json` probe, an update over a running install (the installer must start Lan Mouse again) and the silent uninstaller in separate steps, checks every exit code, uploads stdout/stderr plus the installer log as diagnostics, and publishes SHA-256 checksums for all artifacts.
 3. **Local KVM/QEMU lab (`scripts/vm-test-lab.sh`):**
    - Generates `quickemu`/QEMU configurations for Windows 10 and Windows 11 (with virtual TPM 2.0, Secure Boot, and QXL multi-head virtual monitors for mixed-DPI testing) plus pre-paired `config.toml` files using `trusted_ips`.
 
+## Releases
+
+Versions follow SemVer with a beta channel: `v0.3.0-beta.1 < v0.3.0-beta.2 <
+v0.3.0`. The version being worked on is the one in `Cargo.toml` (kept equal in
+`lan-mouse-gpui/Cargo.toml` and the installer's `APPVERSION` fallback).
+
+- **Publishing** is manual: Actions → Release → Run workflow, channel `beta` or
+  `stable`. `scripts/release.py plan` (job `prepare`) picks the tag:
+  - `beta`: the next `v<version>-beta.N`, published as a pre-release;
+  - `stable`: `v<version>`, refused unless HEAD is the commit of the latest
+    beta of that version, and refused once that version is released (bump
+    `Cargo.toml` first).
+- **Gate:** the `Publish` job needs the plan, the whole commit CI
+  (`rust.yml`, called as a reusable workflow: every OS, tests, clippy,
+  coverage floor, e2e, the GPUI frontend, the installer script) and both
+  builds, including the Windows installer smoke tests (install, update over a
+  running install with relaunch, uninstall).
+- **Notes:** `docs/releases/<version>.md` holds the hand-written summary in
+  Portuguese (required). The planner appends, after `<!-- changes -->`, the
+  commits since the previous release in this history (for a stable release,
+  the previous stable one), grouped by conventional-commit type. The app shows
+  only the summary.
+- **Builds** get `LAN_MOUSE_RELEASE_VERSION` (e.g. `0.3.0-beta.2`): the window
+  and `doctor` show it and the updater compares against it. A build without it
+  (local `cargo build`) counts as older than every release of its version.
+  The `.deb` is versioned `0.3.0~beta.2` (sorts before `0.3.0`), but its file
+  name uses `-` because GitHub renames `~` in release assets.
+- **Updater** (`lan-mouse-gpui/src/update.rs`): offers the newest newer
+  version, betas only with "Receive test versions" on. Old test builds named
+  `<name>-<sha>` belong to no channel and are ignored.
+- Run the planner in CI or in a clone with this fork's tags only: a clone that
+  also fetched upstream's tags (`v0.3.0` … `v0.11.0`, 2023) sees those
+  numbers as released.
 

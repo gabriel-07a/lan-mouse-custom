@@ -226,16 +226,25 @@ aditivas e negociadas por capability, para não quebrar peers antigos.
   `/KEEPUSERDATA`, então configurações e pareamentos ficam. No Linux, uma
   instalação pelo `.deb` abre o instalador de pacotes do sistema; uma cópia
   instalada à mão abre a página da versão no navegador.
-- **Quem vê o quê:**
-  - uma tag `vX.Y.Z` (versão oficial, com o número maior que o instalado)
-    aparece para todo mundo;
-  - rodar o workflow **Release** manualmente publica uma pre-release
-    (`nome-<commit>`), que só aparece com **Receber versões de teste** ligado;
-  - para liberar para todos, suba a versão no `Cargo.toml` e crie a tag
-    `vX.Y.Z` no mesmo commit; o workflow publica a versão oficial. Uma
-    pre-release só vira oficial se também tiver nome `vX.Y.Z`.
-- Uma versão de teste conta como nova quando o commit dela é outro e ela foi
-  publicada depois do commit da versão instalada.
+- **Versões estáveis e de teste:**
+  - as estáveis se chamam `0.3.0`, `0.3.1`… e aparecem para todo mundo;
+  - as de teste (betas) se chamam `0.3.0 beta 1`, `beta 2`… e só aparecem
+    com **Receber versões de teste** ligado;
+  - o app compara pelo número: a beta 1 vem antes da beta 2, que vem antes da
+    0.3.0. Antes de atualizar, ele mostra o resumo do que muda.
+- **Como publicar** (Actions → **Release** → *Run workflow*, escolhendo o
+  canal):
+  - **beta:** publica a próxima beta da versão do `Cargo.toml`;
+  - **stable:** publica a versão do `Cargo.toml`, mas só a partir do mesmo
+    commit da última beta dela (o que foi testado é o que sai);
+  - nada é publicado sem o resumo em `docs/releases/<versão>.md` e sem a CI
+    inteira passando no mesmo commit, incluindo os testes do instalador no
+    Windows;
+  - depois de uma estável, suba o `Cargo.toml` (e o `lan-mouse-gpui/Cargo.toml`
+    e o `APPVERSION` do instalador) para a próxima versão antes da próxima beta.
+  - Detalhes em [DOC.md](DOC.md#releases).
+- Versões de teste antigas (com nome tipo `main-55bea18`) não são de nenhum
+  canal: quem está nelas instala a próxima versão à mão uma vez.
 
 ### Telas: onde o outro PC fica na mesa
 
@@ -438,8 +447,7 @@ que o fork está público. Só não trate como suporte oficial.
 
 1. Baixe a release mais recente em
    [Releases](https://github.com/gabriel-07a/lan-mouse-custom/releases).
-   A release de teste mais recente deste fork é
-   [`v0.2.14-handoff-coord2-ee9cee0`](https://github.com/gabriel-07a/lan-mouse-custom/releases/tag/v0.2.14-handoff-coord2-ee9cee0).
+   As versões de teste aparecem marcadas como *Pre-release*.
    Há artefatos para Linux (`.tar.gz`, `.deb`) e Windows (`.zip` e instalador
    `lan-mouse-custom-setup-x86_64.exe`), além de `SHA256SUMS.txt`.
 2. Instale/extraia os binários e abra o app nas duas máquinas.

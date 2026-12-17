@@ -107,11 +107,7 @@ impl Dashboard {
 
     pub(crate) fn render_updates(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pt = self.language == Language::PortugueseBrazil;
-        let kind = |release: &Release| match (release.prerelease, pt) {
-            (true, true) => format!("versão de teste {}", release.tag),
-            (true, false) => format!("test version {}", release.tag),
-            (false, _) => release.tag.trim_start_matches('v').to_string(),
-        };
+        let kind = |release: &Release| release_label(release, pt);
         let (colour, line) = match &self.update_status {
             UpdateStatus::Idle => (
                 MUTED,
@@ -182,6 +178,10 @@ impl Dashboard {
             ),
         };
         let available = self.available_update().cloned();
+        let notes = available
+            .as_ref()
+            .map(|release| release.notes.clone())
+            .filter(|notes| !notes.is_empty());
         let busy = matches!(
             self.update_status,
             UpdateStatus::Checking | UpdateStatus::Downloading(_)
@@ -219,6 +219,29 @@ impl Dashboard {
                     .child(if pt { "Atualizações" } else { "Updates" }),
             )
             .child(div().text_sm().text_color(rgb(colour)).child(line))
+            .when_some(notes, |this, notes| {
+                this.child(
+                    div()
+                        .debug_selector(|| crate::test_name("update-notes"))
+                        .id("update-notes")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(if pt { "O que muda:" } else { "What changes:" }),
+                        )
+                        .children(notes_lines(&notes).into_iter().map(|line| {
+                            div().text_xs().text_color(rgb(TEXT)).child(line)
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -298,5 +321,66 @@ impl Dashboard {
                     "Test versions can be broken. Keep this on only on test PCs."
                 }))
             })
+    }
+}
+
+/// How a release is named: `0.3.0`, or `versão de teste 0.3.0 beta 2`.
+pub(crate) fn release_label(release: &Release, pt: bool) -> String {
+    let name = release
+        .version
+        .map(|version| version.label())
+        .unwrap_or_else(|| release.tag.trim_start_matches('v').to_string());
+    match (release.version.is_some_and(|v| v.beta.is_some()), pt) {
+        (true, true) => format!("versão de teste {name}"),
+        (true, false) => format!("test version {name}"),
+        (false, _) => name,
+    }
+}
+
+/// The summary as plain lines: Markdown headings and emphasis dropped,
+/// list items shown with a bullet.
+fn notes_lines(notes: &str) -> Vec<String> {
+    notes
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let line = line.trim_start_matches('#').trim().replace("**", "");
+            match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                Some(item) => format!("• {item}"),
+                None => line,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_are_shown_as_plain_lines() {
+        assert_eq!(
+            notes_lines("## Destaques\n\n- **Sair** fecha tudo.\n* Outra.\nTexto."),
+            ["Destaques", "• Sair fecha tudo.", "• Outra.", "Texto."]
+        );
+    }
+
+    #[test]
+    fn betas_are_named_as_test_versions() {
+        let release = |tag: &str| Release {
+            tag: tag.into(),
+            version: crate::update::Version::parse(tag),
+            notes: String::new(),
+            prerelease: tag.contains('-'),
+            published: 0,
+            page: String::new(),
+            assets: Vec::new(),
+        };
+        assert_eq!(
+            release_label(&release("v0.3.0-beta.2"), true),
+            "versão de teste 0.3.0 beta 2"
+        );
+        assert_eq!(release_label(&release("v0.3.0"), false), "0.3.0");
     }
 }

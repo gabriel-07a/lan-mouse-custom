@@ -2245,16 +2245,17 @@ impl Dashboard {
             )
             .child(div().text_xs().text_color(rgb(MUTED)).child(links))
             .when_some(self.available_update(), |this, release| {
-                let name = release.tag.trim_start_matches('v').to_string();
+                let pt = self.language == Language::PortugueseBrazil;
+                let name = update_view::release_label(release, pt);
                 this.child(
                     div()
                         .text_xs()
                         .text_color(rgb(ACCENT))
                         .child(match self.language {
                             Language::PortugueseBrazil => {
-                                format!("Nova versão {name} · veja em Configurações")
+                                format!("Disponível: {name} · veja em Configurações")
                             }
-                            Language::English => format!("New version {name} · see Settings"),
+                            Language::English => format!("Available: {name} · see Settings"),
                         }),
                 )
             })
@@ -4652,12 +4653,12 @@ impl Dashboard {
                     .text_color(rgb(MUTED))
                     .child(match self.language {
                         Language::PortugueseBrazil => format!(
-                            "compilação {commit} · interface {} · {platform}",
-                            env!("CARGO_PKG_VERSION")
+                            "versão {} · compilação {commit} · {platform}",
+                            update::Build::current().label(true)
                         ),
                         Language::English => format!(
-                            "build {commit} · frontend {} · {platform}",
-                            env!("CARGO_PKG_VERSION")
+                            "version {} · build {commit} · {platform}",
+                            update::Build::current().label(false)
                         ),
                     }),
             )
