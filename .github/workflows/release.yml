@@ -90,7 +90,9 @@ jobs:
         run: |
           cp target/release/lan-mouse lan-mouse-linux-x86_64
           cp target/release/lan-mouse-gpui lan-mouse-gpui-linux-x86_64
-          tar -czf lan-mouse-custom-linux-x86_64.tar.gz -C target/release lan-mouse lan-mouse-gpui
+          # GPL-3.0: the license and the credits travel with the binaries.
+          tar -czf lan-mouse-custom-linux-x86_64.tar.gz -C target/release lan-mouse lan-mouse-gpui \
+            -C "$PWD" LICENSE NOTICE
       - name: Build .deb
         env:
           DEBIAN_VERSION: ${{ needs.prepare.outputs.debian_version }}
@@ -161,6 +163,9 @@ jobs:
         run: |
           mkdir -p lan-mouse-windows
           cp target/release/lan-mouse.exe lan-mouse-windows/
+          # GPL-3.0: the license and the credits travel with the binaries
+          # (in the zip and, through `File /r`, in the installer).
+          cp LICENSE NOTICE lan-mouse-windows/
           ldd target/release/lan-mouse.exe \
             | awk '/\/ucrt64\/bin\// {print $3}' \
             | sort -u \

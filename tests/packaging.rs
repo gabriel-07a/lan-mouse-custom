@@ -289,6 +289,34 @@ fn menu_offers_a_way_to_quit() {
     );
 }
 
+/// GPL-3.0: every package carries the license and the credits to the
+/// original Lan Mouse (NOTICE), which must name its author.
+#[test]
+fn every_package_carries_the_license_and_the_credits() {
+    let notice = read("NOTICE");
+    assert!(notice.contains("GPL-3.0-or-later"));
+    assert!(notice.contains("Ferdinand Schober and the Lan Mouse contributors"));
+    assert!(notice.contains("https://github.com/feschber/lan-mouse"));
+
+    let deb = read("scripts/package-deb.sh");
+    assert!(deb.contains("install -Dm644 LICENSE"));
+    assert!(deb.contains("install -Dm644 NOTICE"));
+
+    let workflow = read(".github/workflows/release.yml");
+    assert!(
+        workflow.contains("-C \"$PWD\" LICENSE NOTICE"),
+        "the Linux archive"
+    );
+    assert!(
+        workflow.contains("cp LICENSE NOTICE lan-mouse-windows/"),
+        "the Windows zip and installer"
+    );
+    assert!(
+        read("installer/windows/lan-mouse-custom.nsi")
+            .contains("File /r \"..\\..\\lan-mouse-windows\\*.*\"")
+    );
+}
+
 #[test]
 fn release_workflow_builds_both_platforms() {
     let workflow = read(".github/workflows/release.yml");
